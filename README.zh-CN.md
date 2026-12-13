@@ -43,6 +43,7 @@
 - [解决了哪些痛点问题](#解决了哪些痛点问题)
 - [尚未解决的问题与能力边界](#尚未解决的问题与能力边界)
 - [典型调用方式与命令示例](#典型调用方式与命令示例)
+  - [后台无抢焦启动与录屏规范（自动化与 Agent 推荐）](#1-后台无抢焦启动与录屏规范自动化与-agent-推荐)
 - [直接通过命名管道 JSON RPC 调用](#直接通过命名管道-json-rpc-调用)
 - [源码编译与离线门禁校验](#源码编译与离线门禁校验)
 - [开源协议与第三方声明](#开源协议与第三方声明)
@@ -222,14 +223,62 @@ UECapture 坚持**诚实遥测、不掩盖边界**原则。使用前请了解当
 > - 下方含内嵌 JSON 的命令行示例需在 **PowerShell 7.3+（`pwsh`）** 默认 `Windows` 或 `Standard` 原生参数传递模式下执行。**Windows PowerShell 5.1（`powershell.exe`）在调用 `python.exe` 时会剥掉单引号内 JSON 的双引号导致解析报错**——若使用 5.1，请改用 `pwsh`、对内部双引号做 `\"` 转义，或直接通过 Python 调用 `pipe_rpc`。
 > - 目标选择参数（`--pid <PID>`、`--pipe \\.\pipe\ue4ss_capture_<PID>`、`--launch-mode`、`--exe`）须写在子命令（`doctor`、`status`、`record`、`camera-ctl` 等）**之前**。
 
-### 1. 环境体检与硬件编码器探测
+### 1. 后台无抢焦启动与录屏规范（自动化与 Agent 推荐）
+
+以下参数已在多款 UE4/UE5 发行版实机自动化录屏中交叉验证，适合无人值守脚本与 Agent 直接复用。
+
+#### 第一步：后台无抢焦启动（`--launch-mode background`）
+```powershell
+python -X utf8 .\host\uecap_agent.py `
+  --launch-mode background `
+  --exe "C:\Games\MyUEGame\MyGame\Binaries\Win64\MyGame-Win64-Shipping.exe" `
+  --launch-args "-Windowed -ResX=3840 -ResY=2160 -NoVSync" `
+  --wait-pipe 120 `
+  status
+```
+- **直接指向 Shipping 主程序**：`--exe` 优先指向 `<Project>-Win64-Shipping.exe`，避免经由平台启动器壳程序（可能丢弃 `STARTUPINFO` 的 `SW_SHOWNOACTIVATE` 或触发平台确认弹窗）。Steam 作品补充 `--steam-app-id <AppId>`（或依赖自动检测 `steam_appid.txt`），即可在不重启客户端的情况下接入已运行的 Steam。
+- **窗口化参数与 `GameUserSettings.ini`**：建议传 `-Windowed -ResX=... -ResY=... -NoVSync`（若游戏忽略分辨率参数可追加 `-ForceRes`）。同时需留意游戏配置 `GameUserSettings.ini` 若保存了无边框全屏（`FullscreenMode=1`），即便传了 `-Windowed` 仍可能创建铺满整屏的 `WS_POPUP` 窗口并在 Z 序变动时遮挡桌面；无人值守后台录制建议设为真窗口化（`FullscreenMode=2`）。
+- **进程静音策略（单条命令 vs 多步会话）**：
+  - *单条命令“启动并录制”*：纯视频可加 `--mute-boot`（启动与录制期静音，结束后自动还原）；需要录声音时将 `--mute-boot` 改为 `--mute-until-record` 并配合 `record ... --capture-audio`（启动期静音、开录前自动取消会话静音；确定性 `virtual_wasapi` 录制期默认仍会静默物理扬声器，除非显式传 `--no-suppress-speakers`）。
+  - *多步会话（先 `status` 拉起、再准备场景、再多次 `record`/`start`）*：注意在独立 `status` 子命令上使用 `--mute-boot` 会在 `status` 退出时立刻还原静音。若需跨命令持续保持安静：纯视频多步会话可在启动时加 `--no-sound`，或在启动后执行 `uecap_agent.py --pid <PID> mute-process --mode mute`（持续生效至 `mute-process --mode restore`）；需要录声音的多步会话禁止传 `--no-sound` / `-nosound`，启动后先用 `mute-process --mode mute` 静音准备场景，开录时传 `--mute-until-record` 或显式 `mute-process --mode unmute`，段间再 `mute-process --mode mute`，结束时 `mute-process --mode restore`。
+
+#### 第二步：按录制目标选择模式（后台模式不传 `--restore-window`）
+
+- **模式 A — 常规后台预览 / 画面实拍（`every_present`，`Level 0 / 1 / 2` 通用）**：
+  轻量低侵入，无 GameThread `FixedFrameRate` 握手等待：
+  ```powershell
+  python -X utf8 .\host\uecap_agent.py --pid <PID> record `
+    -o ".\captures\bg_preview.mp4" --duration 10 --fps 60 `
+    --window-mode unocclude_bottom
+  ```
+- **模式 B — 后台确定性慢渲染与可选 `Tier 1` 锁步音频（`game_tick`，需已激活 `Level 2`）**：
+  在 `--engine-opts-json` 中加入 `"unfocused_fps_limit":0`（关闭后台失焦限帧 / `t.IdleWhenNotForeground=0`），若游戏开启了 DLSS 帧生成或 FSR3 可按需追加 `"disable_frame_gen":true`：
+  ```powershell
+  python -X utf8 .\host\uecap_agent.py --pid <PID> record `
+    -o ".\captures\bg_slowrender_4k60.mp4" `
+    --pacing game_tick --fps 60 --duration 15 `
+    --codec hevc --qp 20 --faststart `
+    --window-mode unocclude_bottom `
+    --capture-audio --audio-mode deterministic --audio-delivery mux --audio-codec aac `
+    --engine-opts-json '{"fixed_fps":60,"max_fps":0,"vsync":0,"unfocused_fps_limit":0}'
+  ```
+  *（纯视频录制直接去掉 `--capture-audio` 与 `--audio-*` 即可；本机仅运行单个 UE 游戏时 `--pid <PID>` 可省略。若需配合外部脚本触发或录制超长重负载慢镜头超过 `record` 约 15 倍墙钟等待上限，请改用 `start` + `wait`/`stop`。也可把第一步与第二步合并为单条命令，将 `--launch-mode background --exe ... --mute-until-record` 写在 `record` 之前。）*
+
+#### 后台自动化避坑红线
+1. **后台 `record` / `start` 勿传 `--restore-window`**：`--restore-window` 会在停录时还原窗口先前的 Z 序，可能把游戏窗口重新带回前台打断用户；仅在确实需要还原窗口时手动调用 `window-ctl --mode restore`。
+2. **禁止循环轮询 `window-ctl --mode unocclude_bottom --force-if-foreground`，也不要自写高频单窗口 `SetWindowPos` 定时器**：`window-ctl` 在命名管道 RPC 线程跨线程执行，带 `SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS`（返回 `zorder_applied: false`）且仅作用于主游戏句柄；单句柄定时器同样会漏压同进程树内的 UE4SS 调试/控制台副窗且不归还原前台焦点 `fg_before`。直接依赖启动期 `--launch-mode background` 与录制期 `--window-mode unocclude_bottom` 即可。
+3. **开启 UE4SS 调试窗时避免随意注入 `-NoSplash`，且切勿传入 `-UseFixedTimeStep`**：`-NoSplash` 可能让游戏 SwapChain 抢在晚创建的 UE4SS 副窗之前初始化，导致 `--launch-mode background` 提前返回而漏压副窗（按正常启动时序即可，无需通过改 `UE4SS-settings.ini` 关调试窗来规避）；`-UseFixedTimeStep` 会把 UE Shipping 锁死在 `1/30 s` 并破坏 `FixedFrameRate`。
+4. **默认省略 `--clear-camera-fade`**：部分 UE Shipping 构建的 `PlayerCameraManager` 淡入淡出字段缺少 `UPROPERTY` 反射元数据，传 `true` / `assert_not_fading` 会直接拒绝启动；仅当过场或传送黑屏淡出实际影响画面时再按需传入 `--clear-camera-fade force_clear`。
+5. **按完整进程树校验后台无遮挡与音频状态**：不要只拿 `GetForegroundWindow() == <主游戏句柄>` 作为未抢焦依据；应确认当前前台窗口不属于目标进程树的**任何**窗口（含 UE4SS 调试窗/控制台）、目标进程树不存在盖在当前活动窗口之上的全屏无边框窗口，且录音频时遥测 `silent_due_to_session_mute` 为 `false`。
+
+### 2. 环境体检与硬件编码器探测
 ```powershell
 python -X utf8 .\host\uecap_agent.py doctor
 python -X utf8 .\host\uecap_agent.py status
 python -X utf8 .\host\uecap_agent.py probe
 ```
 
-### 2. 招牌慢渲染：原生 4K 60 FPS 高画质 + `Tier 1` 锁步音频直出成片
+### 3. 招牌慢渲染：原生 4K 60 FPS 高画质 + `Tier 1` 锁步音频直出成片
 需已激活的 UE4SS **`Level 2`**、`--pacing game_tick`、已观测到的可虚拟化 WASAPI 音频流（如 `AudioMixerXAudio2`），并通过 `r.OneFrameThreadLag=0` 回读与逐帧绑定校验：
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
@@ -243,7 +292,7 @@ python -X utf8 .\host\uecap_agent.py record `
 > - 加上 `--no-suppress-speakers` 可在录制期保留本机监听；需要无损归档可使用默认的 `--audio-delivery wav`（产出 `<output>.master.wav`）或 `--audio-delivery both --audio-codec flac`（`.mkv`，无损压缩）。
 > - `record` 对普通定长会话按目标片长约 `15×` 墙钟时间等待；极低实时帧率录制超长高帧率成片（如实时 `5 FPS` 录 `120 FPS`）请改用 `start` + 轮询 `wait`。
 
-### 3. 快渲染：3 倍速超实时批量视频采集（仅视频，`Level 2`）
+### 4. 快渲染：3 倍速超实时批量视频采集（仅视频，`Level 2`）
 在 `--pacing game_tick` 下解除垂直同步与 `t.MaxFPS` 限制（后台录制可按需补充 `"unfocused_fps_limit":0`；若场景中发现 `MovieSceneSlomoTrack` 对象，有效倍率会回退至 `1.0×`）：
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
@@ -253,7 +302,7 @@ python -X utf8 .\host\uecap_agent.py record `
   --engine-opts-json '{"fixed_fps":60,"super_realtime":"on","super_realtime_mult":3.0,"vsync":0,"max_fps":0}'
 ```
 
-### 4. 实时游玩零拷贝录屏（请求 HDR10 直通 + `Tier 3` 进程音频）
+### 5. 实时游玩零拷贝录屏（请求 HDR10 直通 + `Tier 3` 进程音频）
 源画面判为 HDR10 且 10-bit 编码器启动成功时保留 ST.2084 PQ（`BT.2020`），请在终态 JSON 顶层 `active_encoder` 核对实际编码器，并在 `ffprobe` 字段核对 `bt2020` / `smpte2084` / 10-bit 像素格式（`Tier 3` 进程回环需 Windows 11 / Server 2022 `Build 20348+`）：
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
@@ -261,19 +310,6 @@ python -X utf8 .\host\uecap_agent.py record `
   --pacing realtime --fps 60 --duration 30 `
   --codec hevc --preserve-hdr10 `
   --capture-audio --audio-mode realtime --audio-delivery mux --audio-codec aac --allow-unverified-audio-mux
-```
-
-### 5. 后台拉起游戏并录制（不抢占桌面焦点）
-`--engine-opts-json` 需已激活 UE4SS `Level 2`；若目标游戏未提供标准可读 `AHUD`，请移除 `"hide_hud":true`：
-```powershell
-python -X utf8 .\host\uecap_agent.py `
-  --launch-mode background --exe "C:\Games\MyUE5Game\MyGame\Binaries\Win64\MyGame-Win64-Shipping.exe" `
-  --mute-until-record `
-  record -o ".\captures\bg_take.mp4" `
-  --window-mode unocclude_bottom --restore-window `
-  --pacing game_tick --fps 60 --duration 15 `
-  --capture-audio --audio-mode deterministic --audio-delivery wav `
-  --engine-opts-json '{"fixed_fps":60,"hide_hud":true}'
 ```
 
 ### 6. 锁定机位、Sequencer 区间裁剪与状态还原（`Level 2`）

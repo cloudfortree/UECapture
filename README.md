@@ -43,6 +43,7 @@ Unlike external screen recorders that passively sample wall-clock frames at what
 - [Problems UECapture Solves](#problems-uecapture-solves)
 - [Current Limitations & Unsolved Problems](#current-limitations--unsolved-problems)
 - [Usage & Invocation Recipes](#usage--invocation-recipes)
+  - [Non-Intrusive Background Launch and Capture (Recommended for Agents)](#1-non-intrusive-background-launch-and-capture-recommended-for-agents)
 - [Direct Named Pipe JSON RPC](#direct-named-pipe-json-rpc)
 - [Building from Source & Verification](#building-from-source--verification)
 - [License & Third-Party Notices](#license--third-party-notices)
@@ -222,14 +223,62 @@ UECapture reports **honest telemetry** instead of masking edge cases. Review wha
 > - Inline JSON examples below require **PowerShell 7.3+ (`pwsh`)** using its default `Windows` or `Standard` native argument-passing mode. **Windows PowerShell 5.1 (`powershell.exe`) strips double quotes inside single-quoted JSON strings** when invoking `python.exe` — if you are on PowerShell 5.1, either switch to `pwsh`, escape internal quotes as `\"`, or call `pipe_rpc` from Python.
 > - Global target flags (`--pid <PID>`, `--pipe \\.\pipe\ue4ss_capture_<PID>`, `--launch-mode`, `--exe`) must appear **before** the subcommand (`doctor`, `status`, `record`, `camera-ctl`, etc.).
 
-### 1. Health Audit & Hardware Encoder Probe
+### 1. Non-Intrusive Background Launch and Capture (Recommended for Agents)
+
+This workflow is cross-verified across UE4/UE5 Shipping builds for unattended background automation and coding/testing agents.
+
+#### Step 1 — Background Launch (`--launch-mode background`)
+```powershell
+python -X utf8 .\host\uecap_agent.py `
+  --launch-mode background `
+  --exe "C:\Games\MyUEGame\MyGame\Binaries\Win64\MyGame-Win64-Shipping.exe" `
+  --launch-args "-Windowed -ResX=3840 -ResY=2160 -NoVSync" `
+  --wait-pipe 120 `
+  status
+```
+- **Target the Shipping binary directly**: Point `--exe` at `<Project>-Win64-Shipping.exe` rather than a launcher stub wrapper (stubs can strip `STARTUPINFO` `SW_SHOWNOACTIVATE` or show launcher confirmation dialogs). For Steam games, pass `--steam-app-id <AppId>` (or rely on `steam_appid.txt` auto-detection) so Steamworks attaches to the running client without relaunching.
+- **Windowed args & `GameUserSettings.ini`**: Pass `-Windowed -ResX=... -ResY=... -NoVSync` (add `-ForceRes` if the game ignores resolution flags). Check whether the game's `GameUserSettings.ini` saves borderless fullscreen (`FullscreenMode=1`), which can create a desktop-sized `WS_POPUP` window that covers the screen if Z-order shifts; prefer true windowed mode (`FullscreenMode=2`) for unattended background runs.
+- **Process audio muting (single-command vs. multi-step)**:
+  - *Single-command launch + capture*: pass `--mute-boot` for video-only runs (mutes during boot/capture and restores on exit) or `--mute-until-record` together with `record ... --capture-audio` (mutes during boot, unmutes before recording starts; deterministic `virtual_wasapi` still silences physical speakers by default unless `--no-suppress-speakers` is passed).
+  - *Multi-step sessions (launch via `status`, prepare scene, then run multiple `record`/`start` calls)*: `--mute-boot` on a standalone `status` call automatically restores WASAPI mute when `status` exits. For persistent silence across commands, either pass `--no-sound` at launch for strictly video-only runs, or run `uecap_agent.py --pid <PID> mute-process --mode mute` after launch (then unmute before audio capture via `--mute-until-record` or `mute-process --mode unmute`, re-mute between takes, and finish with `mute-process --mode restore`). Never pass `--no-sound` / `-nosound` if the session will capture audio.
+
+#### Step 2 — Choose Recording Mode (Omit `--restore-window`)
+
+- **Mode A — Standard Background Preview / Live Capture (`every_present`, works at `Level 0 / 1 / 2`)**:
+  Lightweight, no GameThread `FixedFrameRate` handshake wait:
+  ```powershell
+  python -X utf8 .\host\uecap_agent.py --pid <PID> record `
+    -o ".\captures\bg_preview.mp4" --duration 10 --fps 60 `
+    --window-mode unocclude_bottom
+  ```
+- **Mode B — Deterministic Slow-Render & Optional `Tier 1` Audio in Background (`game_tick`, requires active `Level 2`)**:
+  Include `"unfocused_fps_limit":0` (`t.IdleWhenNotForeground=0`) so Unreal does not throttle background rendering, and add `"disable_frame_gen":true` if the game has DLSS-G/FSR3 enabled:
+  ```powershell
+  python -X utf8 .\host\uecap_agent.py --pid <PID> record `
+    -o ".\captures\bg_slowrender_4k60.mp4" `
+    --pacing game_tick --fps 60 --duration 15 `
+    --codec hevc --qp 20 --faststart `
+    --window-mode unocclude_bottom `
+    --capture-audio --audio-mode deterministic --audio-delivery mux --audio-codec aac `
+    --engine-opts-json '{"fixed_fps":60,"max_fps":0,"vsync":0,"unfocused_fps_limit":0}'
+  ```
+  *(Omit `--capture-audio` and `--audio-*` for video-only capture; `--pid <PID>` can be omitted when only one UE game is running. For scripted triggers or heavy slow-render clips exceeding `record`'s ~15× wall-clock wait budget, use `start` + `wait`/`stop` instead. You can also combine Step 1 and Step 2 into one command by putting `--launch-mode background --exe ... --mute-until-record` before `record`.)*
+
+#### Background Automation Guardrails
+1. **Omit `--restore-window` on background `record` / `start`**: `--restore-window` restores prior Z-order when capture stops, which can bring the game window back over the desktop between takes. Call `window-ctl --mode restore` explicitly only when you want the window restored.
+2. **Do not poll `window-ctl --mode unocclude_bottom --force-if-foreground` in a loop or run a custom single-HWND `SetWindowPos` timer**: `window-ctl` runs on the Named Pipe RPC thread (cross-thread with `SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS`, returning `zorder_applied: false`) and only targets the main game HWND, while single-HWND timers miss sibling UE4SS debug/console windows and do not restore the user's prior foreground window (`fg_before`). Rely on `--launch-mode background` at launch and `--window-mode unocclude_bottom` on `record`/`start`.
+3. **Avoid `-NoSplash` with enabled UE4SS debug windows, and never pass `-UseFixedTimeStep`**: `-NoSplash` can let SwapChain initialize before late-spawning sibling UE4SS debug windows finish creating, causing `--launch-mode background` to return before those windows are pushed to `HWND_BOTTOM` (with default launch timing, UE4SS debug windows can stay enabled without editing `UE4SS-settings.ini`). `-UseFixedTimeStep` locks UE Shipping to `1/30 s` and breaks `FixedFrameRate`.
+4. **Keep `--clear-camera-fade` omitted by default**: Some UE Shipping builds lack `UPROPERTY` reflection metadata on `PlayerCameraManager` fade fields, causing `true` / `assert_not_fading` to fail start. Only pass `--clear-camera-fade force_clear` when an actual cutscene/teleport camera fade dims the capture.
+5. **Verify real background isolation across the full process tree**: Do not check only `GetForegroundWindow() == <MainGameHWND>`; confirm `GetForegroundWindow()` does not belong to **any** window in the game's process tree (including UE4SS debug/console windows), no desktop-sized borderless window from that tree covers the active window in Z-order, and (when capturing audio) `silent_due_to_session_mute` is `false`.
+
+### 2. Health Audit & Hardware Encoder Probe
 ```powershell
 python -X utf8 .\host\uecap_agent.py doctor
 python -X utf8 .\host\uecap_agent.py status
 python -X utf8 .\host\uecap_agent.py probe
 ```
 
-### 2. Flagship Slow-Render: Native 4K 60 FPS Ultra + `Tier 1` Lockstep Audio Mux
+### 3. Flagship Slow-Render: Native 4K 60 FPS Ultra + `Tier 1` Lockstep Audio Mux
 Requires active UE4SS **`Level 2`**, `--pacing game_tick`, an observed virtualizable WASAPI audio stream (e.g., `AudioMixerXAudio2`), and verified `r.OneFrameThreadLag=0` readback + per-frame binding:
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
@@ -243,7 +292,7 @@ python -X utf8 .\host\uecap_agent.py record `
 > - Pass `--no-suppress-speakers` to monitor live audio during capture; use `--audio-delivery wav` (default, outputs `<output>.master.wav`) or `--audio-delivery both` with `--audio-codec flac` (`.mkv`, lossless compressed) for archival.
 > - `record` waits up to ~`15×` target clip duration in wall-clock time; for ultra-long or very slow takes (e.g., `5 FPS` live → `120 FPS` output), use `start` + repeated `wait` polling instead.
 
-### 3. Fast-Render: Super-Realtime 3× Batch Video Capture (Video-Only, `Level 2`)
+### 4. Fast-Render: Super-Realtime 3× Batch Video Capture (Video-Only, `Level 2`)
 Unlocks VSync and `t.MaxFPS` under `--pacing game_tick` (add `"unfocused_fps_limit":0` when running in background; effective multiplier falls back to `1.0×` if a `MovieSceneSlomoTrack` object is found):
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
@@ -253,7 +302,7 @@ python -X utf8 .\host\uecap_agent.py record `
   --engine-opts-json '{"fixed_fps":60,"super_realtime":"on","super_realtime_mult":3.0,"vsync":0,"max_fps":0}'
 ```
 
-### 4. Real-Time Zero-Copy Gameplay Capture (HDR10 Passthrough Request + `Tier 3` Audio)
+### 5. Real-Time Zero-Copy Gameplay Capture (HDR10 Passthrough Request + `Tier 3` Audio)
 Requests ST.2084 PQ (`BT.2020`) when the SwapChain is classified as HDR10 and a 10-bit encoder initializes (verify actual encoder in top-level `active_encoder` and final `bt2020` / `smpte2084` / 10-bit pixel format in the output JSON `ffprobe` block; `Tier 3` process loopback requires Windows 11 / Server 2022 `Build 20348+`):
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
@@ -261,19 +310,6 @@ python -X utf8 .\host\uecap_agent.py record `
   --pacing realtime --fps 60 --duration 30 `
   --codec hevc --preserve-hdr10 `
   --capture-audio --audio-mode realtime --audio-delivery mux --audio-codec aac --allow-unverified-audio-mux
-```
-
-### 5. Non-Intrusive Background Launch & Capture
-Launches a UE game in background mode without activating focus (`--engine-opts-json` requires active UE4SS `Level 2`; remove `"hide_hud":true` if the game does not expose a standard readable `AHUD`):
-```powershell
-python -X utf8 .\host\uecap_agent.py `
-  --launch-mode background --exe "C:\Games\MyUE5Game\MyGame\Binaries\Win64\MyGame-Win64-Shipping.exe" `
-  --mute-until-record `
-  record -o ".\captures\bg_take.mp4" `
-  --window-mode unocclude_bottom --restore-window `
-  --pacing game_tick --fps 60 --duration 15 `
-  --capture-audio --audio-mode deterministic --audio-delivery wav `
-  --engine-opts-json '{"fixed_fps":60,"hide_hud":true}'
 ```
 
 ### 6. Camera Lock, Sequencer Range Clipping & State Restoration (`Level 2`)
