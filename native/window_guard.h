@@ -2,14 +2,27 @@
 
 #include <windows.h>
 #include <stdint.h>
+#include <atomic>
+#include <mutex>
 #include <string>
 
 namespace uecap {
+
+class LaunchWindowScope {
+public:
+    LaunchWindowScope();
+    ~LaunchWindowScope();
+private:
+    HWINEVENTHOOK m_watch = nullptr;
+    bool m_pending = false;
+};
 
 struct WindowStatus {
     bool        found         = false;
     bool        actionOk      = true;
     bool        zorderApplied = false;
+    bool        stickyBottom  = false;
+    bool        cloaked       = false;
     uint64_t    hwnd          = 0;
     bool        visible    = false;
     bool        iconic     = false;
@@ -21,28 +34,52 @@ struct WindowStatus {
     std::string appliedMode = "keep";
 };
 
-// Parameterized, zero-intrusion-by-default game window helper (`USER32.dll` only):
+// Window control is opt-in. In background mode, DWM hides the surface without
+// changing its client area, region, layered attributes or swap-chain visibility.
 //   - "keep" / "query": inspect window state only without touching visibility or z-order.
 //   - "unocclude_noactivate": un-minimize / show hidden game window via `SW_SHOWNOACTIVATE` without stealing focus.
-//   - "unocclude_bottom": un-minimize via `SW_SHOWNOACTIVATE` and push to `HWND_BOTTOM` so DWM never throttles
-//     `Present` with `DXGI_STATUS_OCCLUDED` while keeping the user's desktop completely undisturbed.
-//   - "restore": restore pre-session iconic/hidden state if modified by `unocclude_*` in this process.
+//   - "unocclude_bottom": un-minimize without activation and lower the window.
+//     Sticky requests additionally protect against later shows and activation.
+//   - "restore": disarm sticky-bottom and restore pre-session iconic/hidden/z-order state if modified in this process.
 class WindowGuard {
 public:
     WindowStatus Query(HWND preferredSwapChainHwnd = nullptr, uint32_t pid = 0) const;
-    WindowStatus ApplyMode(const std::string& mode, HWND preferredSwapChainHwnd = nullptr, bool forceEvenIfForeground = false);
+    WindowStatus ApplyMode(
+        const std::string& mode,
+        HWND preferredSwapChainHwnd = nullptr,
+        bool forceEvenIfForeground = false,
+        bool enableStickyBottom = false,
+        HWND restoreForegroundHwnd = nullptr,
+        bool includeSiblingWindows = false,
+        bool disarmStickyOnKeep = false);
+
+    bool IsStickyBottomActive() const { return m_stickyBottomActive.load(std::memory_order_acquire); }
+    void Initialize();
+    void UpdateEventHookOnWorker(bool shutdown = false);
+    bool DisarmStickyBottom();
+    // Non-blocking (cross-thread `SWP_ASYNCWINDOWPOS`) periodic & post-resize enforcement while sticky-bottom is armed.
+    // Returns true if any target window was re-pushed or yielded foreground.
+    bool MaintainStickyBottom(HWND preferredSwapChainHwnd = nullptr, bool forceNow = false);
 
 private:
     HWND ResolveTargetWindow(HWND preferredHwnd, uint32_t pid) const;
 
-    mutable SRWLOCK m_lock              = SRWLOCK_INIT;
-    HWND            m_savedHwnd         = nullptr;
-    bool            m_hasSavedState     = false;
-    HWND            m_precedingWindow   = nullptr;
-    bool            m_wasTopmost       = false;
-    bool            m_changedZOrder     = false;
-    bool            m_wasIconic         = false;
-    bool            m_wasVisible        = true;
+    bool DisarmLocked();
+    std::mutex            m_operations;
+    HWND                  m_savedHwnd             = nullptr;
+    bool                  m_hasSavedState         = false;
+    HWND                  m_precedingWindow       = nullptr;
+    bool                  m_wasTopmost            = false;
+    bool                  m_changedZOrder         = false;
+    bool                  m_wasIconic             = false;
+    bool                  m_wasVisible            = true;
+
+    std::atomic<bool>     m_stickyBottomActive{ false };
+    HWND                  m_stickyPreferredHwnd   = nullptr;
+    HWND                  m_stickyRestoreFgHwnd   = nullptr;
+    bool                  m_stickyIncludeSiblings = false;
+    uint64_t              m_stickyLastCheckMs     = 0;
+    HWINEVENTHOOK         m_windowEvents          = nullptr; // worker thread only
 };
 
 } // namespace uecap

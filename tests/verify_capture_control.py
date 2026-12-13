@@ -495,6 +495,292 @@ def check_host_long_probe_and_stop_budget(out):
     }
 
 
+def check_sticky_bottom_real_dll(out: Path) -> dict:
+    """Check real DWM visibility independently of Z order, including late raises and restore."""
+    root = Path(__file__).resolve().parents[1]
+    dll_path = root / "Mods/UECapture/dlls/main.dll"
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    u.CreateWindowExW.restype = wintypes.HWND
+    u.DestroyWindow.argtypes = [wintypes.HWND]
+    u.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+    u.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    u.GetWindow.restype = wintypes.HWND
+    u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.GetWindowLongW.restype = ctypes.c_long
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+
+    def is_below(target_hwnd: int, ref_hwnd: int) -> bool:
+        seen = set()
+        prev = u.GetWindow(target_hwnd, 3)  # GW_HWNDPREV
+        while prev and prev not in seen:
+            if prev == ref_hwnd:
+                return True
+            seen.add(prev)
+            prev = u.GetWindow(prev, 3)
+        return False
+
+    dwm = ctypes.WinDLL("dwmapi")
+    dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD]
+    u.GetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.LPVOID, wintypes.LPVOID, wintypes.LPVOID]
+    u.GetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+
+    def cloaked(hwnd: int) -> bool:
+        flags = wintypes.DWORD()
+        assert dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(flags), 4) == 0
+        return bool(flags.value & 1)
+
+    def assert_clean(hwnd: int) -> None:
+        assert not cloaked(hwnd) and not u.GetPropW(hwnd, "UECapture.BackgroundMask")
+        assert not u.GetPropW(hwnd, "UECapture.TaskbarStyle")
+        assert not u.GetPropW(hwnd, "UECapture.TaskbarRemoved")
+        assert u.GetWindowLongW(hwnd, -20) & 0x08040000 == 0x40000
+        alpha = ctypes.c_ubyte()
+        assert u.GetLayeredWindowAttributes(hwnd, None, ctypes.byref(alpha), None)
+        assert alpha.value == 1 and u.IsWindowVisible(hwnd)
+
+    def wait_until(pred, timeout_s: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if pred():
+                return True
+            time.sleep(0.03)
+        return pred()
+
+    # On-monitor, alpha=1 normal external reference window (visually invisible, passes IsNormalExternalWindow).
+    WS_POPUP = 0x80000000
+    WS_VISIBLE = 0x10000000
+    WS_EX_LAYERED = 0x00080000
+    LWA_ALPHA = 0x2
+    ref_hwnd = u.CreateWindowExW(
+        WS_EX_LAYERED, "Static", "UECapStickyRef", WS_POPUP | WS_VISIBLE,
+        40, 40, 120, 80, None, None, None, None,
+    )
+    assert ref_hwnd, "Failed to create sticky-bottom reference window"
+    u.SetLayeredWindowAttributes(ref_hwnd, 0, 1, LWA_ALPHA)
+
+    child_code = r'''
+import ctypes, json, os, sys, threading, time
+from ctypes import wintypes
+
+dll_path, out_dir = sys.argv[1], sys.argv[2]
+u = ctypes.WinDLL("user32", use_last_error=True)
+k = ctypes.WinDLL("kernel32", use_last_error=True)
+
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+u.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+u.DefWindowProcW.restype = ctypes.c_ssize_t
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT), ("style", wintypes.UINT), ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON), ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR), ("hIconSm", wintypes.HICON),
+    ]
+
+@WNDPROC
+def wndproc(hwnd, msg, wp, lp):
+    return u.DefWindowProcW(hwnd, msg, wp, lp)
+
+k.GetModuleHandleW.restype = wintypes.HINSTANCE
+hinst = k.GetModuleHandleW(None)
+u.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+for cname in ("UnrealWindow", "UECapTestSibling"):
+    wc = WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    wc.lpfnWndProc = wndproc
+    wc.hInstance = hinst
+    wc.lpszClassName = cname
+    u.RegisterClassExW(ctypes.byref(wc))
+
+u.CreateWindowExW.argtypes = [
+    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+]
+u.CreateWindowExW.restype = wintypes.HWND
+u.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+u.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+u.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+u.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+u.DestroyWindow.argtypes = [wintypes.HWND]
+
+WS_POPUP = 0x80000000
+WS_VISIBLE = 0x10000000
+WS_EX_LAYERED = 0x00080000
+WS_EX_APPWINDOW = 0x40000
+os.environ["UECAP_BACKGROUND"] = "1"
+dll = ctypes.WinDLL(dll_path)
+dll.uecap_initialize.argtypes = [wintypes.LPCWSTR]
+dll.uecap_initialize.restype = ctypes.c_bool
+assert dll.uecap_initialize(out_dir)
+u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+u.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+def new_window(cls, title):
+    hwnd = u.CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, cls, title, WS_POPUP, 60, 60, 120, 80, None, None, hinst, None)
+    assert hwnd
+    u.SetLayeredWindowAttributes(hwnd, 0, 1, 2)
+    u.ShowWindow(hwnd, 4)
+    assert u.GetWindowLongW(hwnd, -20) & 0x08040000 == 0x08000000
+    # Rewrite style as a game would during a borderless mode transition.
+    u.SetWindowLongW(hwnd, -20, WS_EX_LAYERED | WS_EX_APPWINDOW | 0x20)
+    assert u.GetWindowLongW(hwnd, -20) & 0x08040020 == 0x08000020
+    return hwnd
+sib_hwnd = new_window("UECapTestSibling", "SimSibling")
+main_hwnd = new_window("UnrealWindow", "SimGame")
+
+cmds = []
+cmds_lock = threading.Lock()
+stop_flag = [False]
+
+def reader():
+    for line in sys.stdin:
+        c = line.strip()
+        with cmds_lock:
+            cmds.append(c)
+        if c == "quit":
+            break
+    stop_flag[0] = True
+
+threading.Thread(target=reader, daemon=True).start()
+print(json.dumps({"pid": os.getpid(), "main_hwnd": int(main_hwnd), "sib_hwnd": int(sib_hwnd)}), flush=True)
+
+msg = wintypes.MSG()
+SWP_NOACTIVATE = 0x0010
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+HWND_TOPMOST = ctypes.c_void_p(-1)
+HWND_TOP = ctypes.c_void_p(0)
+try:
+    while not stop_flag[0]:
+        while u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+            u.TranslateMessage(ctypes.byref(msg))
+            u.DispatchMessageW(ctypes.byref(msg))
+        batch = []
+        with cmds_lock:
+            if cmds:
+                batch, cmds[:] = list(cmds), []
+        for c in batch:
+            if c == "raise_topmost":
+                u.SetWindowPos(main_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                print("ack:raise_topmost", flush=True)
+            elif c == "raise_top":
+                u.SetWindowPos(main_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                print("ack:raise_top", flush=True)
+            elif c == "raise_sibling":
+                u.SetWindowPos(sib_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                print("ack:raise_sibling", flush=True)
+            elif c == "quit":
+                stop_flag[0] = True
+                break
+        time.sleep(0.01)
+finally:
+    dll.uecap_shutdown()
+    u.DestroyWindow(sib_hwnd)
+    u.DestroyWindow(main_hwnd)
+'''
+    child_dir = out / "sticky_child"
+    child_dir.mkdir(exist_ok=True, parents=True)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(dll_path), str(child_dir)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    try:
+        ready_line = proc.stdout.readline()
+        assert ready_line, f"Sticky child failed to start: {proc.stderr.read()}"
+        info = json.loads(ready_line)
+        cpid, main_hwnd, sib_hwnd = int(info["pid"]), int(info["main_hwnd"]), int(info["sib_hwnd"])
+        pipe = rf"\\.\pipe\ue4ss_capture_{cpid}"
+        assert cloaked(main_hwnd) and cloaked(sib_hwnd), "cold start exposed a window before the first RPC"
+
+        def send_cmd(cmd: str) -> None:
+            proc.stdin.write(cmd + "\n")
+            proc.stdin.flush()
+            if cmd != "quit":
+                ack = proc.stdout.readline().strip()
+                assert ack == f"ack:{cmd}", (cmd, ack)
+
+        # 1. Arm sticky-bottom with include_siblings=True and reference restore target
+        res_arm = host.pipe_rpc(pipe, {
+            "op": "window_ctl",
+            "mode": "unocclude_bottom",
+            "force_if_foreground": True,
+            "sticky": True,
+            "include_siblings": True,
+            "restore_fg_hwnd": int(ref_hwnd),
+        }, timeout_s=5.0)
+        assert res_arm.get("ok") and res_arm.get("sticky_bottom") is True and res_arm.get("hwnd") == main_hwnd, res_arm
+        assert res_arm["cloaked"] and cloaked(main_hwnd) and cloaked(sib_hwnd), res_arm
+        assert u.IsWindowVisible(main_hwnd) and not u.IsIconic(main_hwnd)
+        assert wait_until(lambda: is_below(main_hwnd, ref_hwnd) and not (u.GetWindowLongW(main_hwnd, -20) & 8)), \
+            "Initial sticky unocclude_bottom failed to place UnrealWindow below reference"
+
+        # 2. Simulate late game self-raise (e.g. WindowedFullscreen / HDR ApplySettings -> HWND_TOPMOST)
+        send_cmd("raise_topmost")
+        assert cloaked(main_hwnd)
+        assert wait_until(lambda: is_below(main_hwnd, ref_hwnd) and not (u.GetWindowLongW(main_hwnd, -20) & 8)), \
+            "In-process sticky-bottom failed to suppress late HWND_TOPMOST self-raise"
+
+        # 3. A raised peer must remain invisible even ABOVE the reference.
+        # Repeatedly alternating two HWND_BOTTOM writes used to flash the console.
+        send_cmd("raise_sibling")
+        for _ in range(24):
+            assert cloaked(main_hwnd) and cloaked(sib_hwnd)
+            time.sleep(0.01)
+
+        # 4. Explicit keep disarm + re-arm + restore disarm
+        res_keep = host.pipe_rpc(pipe, {"op": "window_ctl", "mode": "keep", "sticky": False}, timeout_s=5.0)
+        assert res_keep.get("ok") and res_keep.get("sticky_bottom") is False, res_keep
+        assert_clean(main_hwnd)
+        assert_clean(sib_hwnd)
+        assert all(u.GetWindowLongW(h, -20) & 0x20 for h in (main_hwnd, sib_hwnd))
+        res_rearm = host.pipe_rpc(pipe, {
+            "op": "window_ctl", "mode": "unocclude_bottom", "force_if_foreground": True, "sticky": True,
+        }, timeout_s=5.0)
+        assert res_rearm.get("ok") and res_rearm.get("sticky_bottom") is True, res_rearm
+        assert cloaked(main_hwnd) and not cloaked(sib_hwnd)
+        if u.FindWindowW("Shell_TrayWnd", None):
+            assert wait_until(lambda: u.GetPropW(main_hwnd, "UECapture.TaskbarRemoved"))
+        res_restore = host.pipe_rpc(pipe, {"op": "window_ctl", "mode": "restore"}, timeout_s=5.0)
+        assert res_restore.get("ok") and res_restore.get("sticky_bottom") is False, res_restore
+        assert_clean(main_hwnd)
+        assert_clean(sib_hwnd)
+        # Let restore's cross-thread SWP_ASYNCWINDOWPOS finish delivering on child's GUI thread first.
+        time.sleep(0.1)
+
+        # 5. After restore disarm, identical self-raise (HWND_TOPMOST) MUST NOT be suppressed anymore
+        send_cmd("raise_topmost")
+        assert (u.GetWindowLongW(main_hwnd, -20) & 8) and not is_below(main_hwnd, ref_hwnd), \
+            "raise_topmost itself failed to move main_hwnd above ref_hwnd"
+        time.sleep(0.35)
+        assert (u.GetWindowLongW(main_hwnd, -20) & 8) and not is_below(main_hwnd, ref_hwnd), \
+            "Sticky-bottom continued suppressing window after restore disarm!"
+
+        send_cmd("quit")
+        assert proc.wait(timeout=8) == 0, proc.stderr.read()
+        return {
+            "sticky_armed": True,
+            "late_topmost_suppressed": True,
+            "late_sibling_suppressed": True,
+            "taskbar_boot_attach_restore": True,
+            "keep_disarm_ok": True,
+            "restore_disarm_non_interference_ok": True,
+        }
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        u.DestroyWindow(ref_hwnd)
+
+
 if __name__ == "__main__":
     target = Path(sys.argv[1]).resolve()
     target.mkdir(exist_ok=True, parents=True)
@@ -502,9 +788,10 @@ if __name__ == "__main__":
     dll_size = main_dll.stat().st_size if main_dll.is_file() else 0
     descendants = process_tree()
     long_probe = check_host_long_probe_and_stop_budget(target)
+    sticky_probe = check_sticky_bottom_real_dll(target)
     data = {"dll_path": str(main_dll), "dll_size": dll_size,
             "blocked_read_ms": blocked_rpc(16), "blocked_write_ms": blocked_rpc(2**20),
             "descendant_filter": True, "observed_descendants": descendants,
-            "host_long_probe": long_probe, "audio": check_audio(target)}
+            "host_long_probe": long_probe, "sticky_bottom": sticky_probe, "audio": check_audio(target)}
     (target / "control.verification.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
     print(json.dumps(data, ensure_ascii=False))

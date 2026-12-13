@@ -23,13 +23,16 @@
 
 ---
 
+> [!TIP]
+> **Two Signature Capabilities Built for Automated & High-Fidelity Unreal Engine Capture:**
+> - **Agent-First Non-Intrusive Background Control**: Cold-launch, orchestrate, and capture Unreal Engine games end-to-end from AI agents or CLI scripts without disturbing your desktop — in-process DWM cloaking, activation interception, and taskbar button suppression keep game and debug windows from stealing foreground focus, covering the desktop, or cluttering the taskbar (with lossless explicit `restore`).
+> - **Deterministic Slow-Render & Fast-Render (`1–240 FPS`)**: Lock GameThread simulation to frame presentation so even a laptop or mid-range GPU can output smooth native 4K (or higher) footage when VRAM fits the scene and the game can create the target main SwapChain (via a 4K display, NVIDIA DSR / AMD VSR, a 4K virtual display, or oversized-window support) — or accelerate lightweight batch captures faster than real time.
+
 > [!IMPORTANT]
 > **In-Process Mod / DLL Loader Required**: **UECapture is an in-process pure C++ DLL (`Mods/UECapture/dlls/main.dll`)**, not a standalone desktop `.exe` recorder.
 > - **Recommended (`Level 2`, full features)**: Load into the target Unreal Engine game via a **16-slot [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) v3 dev/experimental or v4.0+ build** that passes reflection symbol and callback registration checks — this enables built-in GameThread slow-render/fast-render lockstep (`engine_capture_options`), Camera (`camera_ctl`), and Sequencer (`sequence_ctl`) reflection.
 > - **Compatible fallback (`Level 1`, video/audio capture)**: Official 10-slot RE-UE4SS `v3.0.1` (or 16-slot builds missing required reflection symbols) loads in `Level 1` mode for DXGI SwapChain video & audio capture without GameThread reflection.
 > - **Standalone C API via custom plugin / proxy DLL (`bridge_level = 0`)**: Because `main.dll` has no static `UE4SS.dll` import coupling, another custom x64 plugin or proxy DLL with equivalent in-process loading capability can load it directly for **standalone DXGI SwapChain video/audio capture & RPC** (see [Custom Loader / Proxy DLL C API](#option-c--standalone-c-api-via-custom-plugin--proxy-dll-bridge_level--0); note that standalone C loading does **not** attach the built-in UE4SS `Level 2` reflection bridge).
-
-> **Capture native 4K (or higher) high-quality Unreal Engine footage at target framerates from `1` to `240 FPS` even on a laptop or mid-range GPU — as long as VRAM fits the scene — or accelerate lightweight batch captures above real-time speed.**
 
 Unlike external screen recorders that passively sample wall-clock frames at whatever speed your GPU runs in real time, **UECapture** runs inside the UE4/UE5 process to bind fixed-step simulation (`FixedFrameRate`), RHI presentation (`--pacing game_tick`), and deterministic virtual audio (`virtual_wasapi`) when running on a `Level 2` RE-UE4SS host — turning shipped games into controllable capture pipelines without game source code or `.pdb` symbols.
 
@@ -44,6 +47,7 @@ Unlike external screen recorders that passively sample wall-clock frames at what
 - [Current Limitations & Unsolved Problems](#current-limitations--unsolved-problems)
 - [Usage & Invocation Recipes](#usage--invocation-recipes)
   - [Non-Intrusive Background Launch and Capture (Recommended for Agents)](#1-non-intrusive-background-launch-and-capture-recommended-for-agents)
+  - [Resolution and Shipping console settings](#resolution-and-shipping-console-settings)
 - [Direct Named Pipe JSON RPC](#direct-named-pipe-json-rpc)
 - [Building from Source & Verification](#building-from-source--verification)
 - [License & Third-Party Notices](#license--third-party-notices)
@@ -68,7 +72,7 @@ Unlike external screen recorders that passively sample wall-clock frames at what
 Run `deploy.ps1` pointing to either your game's root folder or its `ue4ss` directory:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameOrUe4ssDir "C:\Games\MyUE5Game"
+powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameOrUe4ssDir "<GameOrUE4SSDirectory>"
 ```
 
 What `deploy.ps1` does automatically:
@@ -138,7 +142,7 @@ Confirm `"capture_ready": true` and check `"bridge_level"` (`2` for full GameThr
 - **HDR10 vs. 10-Bit SDR Signal Priority**: Resolves source color space in strict priority order: manual `--source-color-space` override → observed `IDXGISwapChain3::SetColorSpace1` → engine HDR CVar probe (when available) → pixel-format default. `--preserve-hdr10` requests ST.2084 PQ (`BT.2020`) preservation when the source is classified as HDR10 and a 10-bit encoder initializes (readback falls back to NV12 SDR if 10-bit encoder init fails).
 
 ### 5. Non-Intrusive Background Automation, Director Controls & Reversible LIFO Restore
-- **Background Launch & Window Guard**: `--launch-mode background` starts the game without activating foreground focus; `--window-mode unocclude_bottom` applies `SW_SHOWNOACTIVATE` + `HWND_BOTTOM` (note that `HWND_BOTTOM` alone does not guarantee an unobstructed window if another maximized foreground window covers it; combine with `t.IdleWhenNotForeground=0` in `Level 2` sessions).
+- **Background launch and window control.** Use the matching CLI and DLL with `--launch-mode background --exe <path>`. The DLL cloaks game and debug windows through DWM while the game continues presenting. It suppresses taskbar buttons before the first show and restores the original taskbar style bits on explicit restore. On attachment, `--window-mode unocclude_bottom` skips the tree when the main window is in front. For Level 2 sessions, set `t.IdleWhenNotForeground=0` to limit background throttling.
 - **Camera & Sequencer Director API (`Level 2`)**: Supports `tripod` (automatically suppresses camera cuts), `wide`, `fixed`, `follow`, piecewise keyframe interpolation with optional `ease` curves, and `LevelSequence` `[start_frame, end_frame)` clipping (matching via `filter` / `sequence` / `actor_name` / `asset_name`, both on currently playing matched sequences and on future plays when `on_new_play: true`). Session-scoped `--camera-ctl-json` / `--sequence-ranges-json` auto-restore on session end; standalone `camera-ctl` / `sequence-ctl` overrides persist until explicitly restored.
 - **Reversible LIFO Restore**: Session stop and `restore-all` restore EngineGT and Camera/Sequencer overrides in strict LIFO order while the GameThread is active (`restore-all` returns camera/sequencer status and fails with `restore_all_incomplete` if incomplete; query `status` for session-level `host_restored`, `engine_restore_pending`, and `camseq_restore_failed`; `clear_camera_fade: "force_clear"` invokes `StopCameraFade` and restores readable pre-override fields). Window placement and host-saved WASAPI process mute are restored separately via `window-ctl --mode restore` and `mute-process --mode restore`.
 
@@ -188,7 +192,7 @@ sequenceDiagram
 | **UE 5.4+ mid-session `tick_delta=2` coalescing** | Under GPU saturation with `r.VSync=0` & `r.GTSyncType=0`, `r.OneFrameThreadLag=0` only waits on RenderThread, allowing RHIThread overlap where 2 GameTicks coalesce into 1 Present. | Layer-1 bounded `NotifyGameTick ↔ OnPresent` catch-up gate (in `game_tick` mode) + Layer-2 conditional `r.GTSyncType=1` CVar guard. |
 | **DLSS Frame Gen / FSR3 dual-queue capture errors** | Streamline (`sl.interposer`) & FSR3 introduce a second active `DIRECT` queue after late mod attach, breaking naive SwapChain queue assumptions. | Binds queues via creation / `ResizeBuffers1` / live `Present` proof and fails explicitly with `ambiguous_multi_active_direct_queues` if ownership cannot be proven. |
 | **Dim/dark recordings on Windows HDR desktops** | Many games create `R10G10B10A2_UNORM` 10-bit SDR SwapChains while Windows HDR is enabled; blind format heuristics falsely tag them as HDR10 PQ. | Evaluates explicit `--source-color-space` → `SetColorSpace1` → engine HDR probe → format default before requesting PQ (`--preserve-hdr10`). |
-| **Background capture throttles or steals focus** | Minimizing/occluding a DXGI window triggers `DXGI_STATUS_OCCLUDED` and `t.IdleWhenNotForeground`, slowing rendering. | `--launch-mode background` + `--window-mode unocclude_bottom` + `t.IdleWhenNotForeground=0` avoids focus stealing while keeping rendering active. |
+| **Background capture throttles or steals focus** | Minimizing/occluding a DXGI window triggers `DXGI_STATUS_OCCLUDED` and `t.IdleWhenNotForeground`, slowing rendering. | Launch with `--launch-mode background --exe <path>`. Check `host_window` on an attached `--window-mode unocclude_bottom` request. Set `t.IdleWhenNotForeground=0` for background rendering. |
 | **Dirty game state left after recording** | Manual console commands (`r.SetRes`, `FixedFrameRate`, HUD toggle, camera overrides) stay stuck after recording stops. | LIFO undo stack restores EngineGT and Camera/Sequencer overrides on live GameThread stop or `restore-all` (reporting `host_restored` / `engine_restore_pending`). |
 
 ---
@@ -213,6 +217,10 @@ UECapture reports **honest telemetry** instead of masking edge cases. Review wha
    - Custom game logic reading OS wall clocks (`QueryPerformanceCounter` / `std::chrono::steady_clock`) directly instead of Unreal's `WorldDeltaSeconds` will advance at real wall-clock speed during slow-render.
 6. **HUD / Custom Slate Overlays**:
    - Captures the final presented SwapChain backbuffer. `hide_hud: true` requires a readable standard Unreal `AHUD` (missing/unreadable `AHUD` fails start when `hide_hud: true` is requested), and custom Slate/UMG widgets bypassing `AHUD::bShowHUD` remain visible unless disabled in-game.
+7. **Above-desktop resolutions and Shipping console allowlists**
+   - UECapture reads the game's main SwapChain. It does not render an offscreen `SceneCapture`. On a `2560×1600` desktop, `WindowedFullscreen` normally follows the desktop size. Even a regular window can be capped by the game or the window manager. For native 4K, select a supported 4K display mode before capture or verify that the game accepts an oversized window. UECapture does not change the system desktop resolution.
+   - Automatic desktop resizing during a remote session can switch between 2K and 4K and trigger a SwapChain resize or rebuild. Keep the desktop size fixed throughout the take. A requested size that never appears on the SwapChain fails the start handshake with `swapchain_res_pending`.
+   - Some Shipping builds silently discard console commands. Optional profile tuning such as Lumen tolerates read-only or clamped values. Required profile settings can still cause `cvar_mismatch`. Start with the [minimal settings below](#resolution-and-shipping-console-settings) and add overrides one at a time.
 
 ---
 
@@ -225,19 +233,19 @@ UECapture reports **honest telemetry** instead of masking edge cases. Review wha
 
 ### 1. Non-Intrusive Background Launch and Capture (Recommended for Agents)
 
-This workflow is cross-verified across UE4/UE5 Shipping builds for unattended background automation and coding/testing agents.
+Use this workflow to launch in the background and attach for subsequent takes.
 
 #### Step 1 — Background Launch (`--launch-mode background`)
 ```powershell
 python -X utf8 .\host\uecap_agent.py `
   --launch-mode background `
-  --exe "C:\Games\MyUEGame\MyGame\Binaries\Win64\MyGame-Win64-Shipping.exe" `
+  --exe "<GameRoot>\<Project>\Binaries\Win64\<Project>-Win64-Shipping.exe" `
   --launch-args "-Windowed -ResX=3840 -ResY=2160 -NoVSync" `
   --wait-pipe 120 `
   status
 ```
-- **Target the Shipping binary directly**: Point `--exe` at `<Project>-Win64-Shipping.exe` rather than a launcher stub wrapper (stubs can strip `STARTUPINFO` `SW_SHOWNOACTIVATE` or show launcher confirmation dialogs). For Steam games, pass `--steam-app-id <AppId>` (or rely on `steam_appid.txt` auto-detection) so Steamworks attaches to the running client without relaunching.
-- **Windowed args & `GameUserSettings.ini`**: Pass `-Windowed -ResX=... -ResY=... -NoVSync` (add `-ForceRes` if the game ignores resolution flags). Check whether the game's `GameUserSettings.ini` saves borderless fullscreen (`FullscreenMode=1`), which can create a desktop-sized `WS_POPUP` window that covers the screen if Z-order shifts; prefer true windowed mode (`FullscreenMode=2`) for unattended background runs.
+- **Launch the Shipping executable directly.** Wrappers can discard the initial `SW_HIDE` setting or create their own windows before the mod loads. Use `--steam-app-id <AppId>` or auto-detection with a running client. Pass UE arguments as one string. Keep quotes around values with spaces, e.g. `-basedir="<Root With Spaces>\Binaries\Win64"`. The host expands resolvable absolute 8.3 base directories to avoid missing localized content.
+- **Check the actual back buffer.** `-Windowed -ResX=... -ResY=... -NoVSync` sets the initial request. The game may later apply its own borderless or HDR settings. Check `swapchain_width`, `swapchain_height` and `swapchain_colorspace` again after the menu loads.
 - **Process audio muting (single-command vs. multi-step)**:
   - *Single-command launch + capture*: pass `--mute-boot` for video-only runs (mutes during boot/capture and restores on exit) or `--mute-until-record` together with `record ... --capture-audio` (mutes during boot, unmutes before recording starts; deterministic `virtual_wasapi` still silences physical speakers by default unless `--no-suppress-speakers` is passed).
   - *Multi-step sessions (launch via `status`, prepare scene, then run multiple `record`/`start` calls)*: `--mute-boot` on a standalone `status` call automatically restores WASAPI mute when `status` exits. For persistent silence across commands, either pass `--no-sound` at launch for strictly video-only runs, or run `uecap_agent.py --pid <PID> mute-process --mode mute` after launch (then unmute before audio capture via `--mute-until-record` or `mute-process --mode unmute`, re-mute between takes, and finish with `mute-process --mode restore`). Never pass `--no-sound` / `-nosound` if the session will capture audio.
@@ -265,11 +273,17 @@ python -X utf8 .\host\uecap_agent.py `
   *(Omit `--capture-audio` and `--audio-*` for video-only capture; `--pid <PID>` can be omitted when only one UE game is running. For scripted triggers or heavy slow-render clips exceeding `record`'s ~15× wall-clock wait budget, use `start` + `wait`/`stop` instead. You can also combine Step 1 and Step 2 into one command by putting `--launch-mode background --exe ... --mute-until-record` before `record`.)*
 
 #### Background Automation Guardrails
-1. **Omit `--restore-window` on background `record` / `start`**: `--restore-window` restores prior Z-order when capture stops, which can bring the game window back over the desktop between takes. Call `window-ctl --mode restore` explicitly only when you want the window restored.
-2. **Do not poll `window-ctl --mode unocclude_bottom --force-if-foreground` in a loop or run a custom single-HWND `SetWindowPos` timer**: `window-ctl` runs on the Named Pipe RPC thread (cross-thread with `SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS`, returning `zorder_applied: false`) and only targets the main game HWND, while single-HWND timers miss sibling UE4SS debug/console windows and do not restore the user's prior foreground window (`fg_before`). Rely on `--launch-mode background` at launch and `--window-mode unocclude_bottom` on `record`/`start`.
-3. **Avoid `-NoSplash` with enabled UE4SS debug windows, and never pass `-UseFixedTimeStep`**: `-NoSplash` can let SwapChain initialize before late-spawning sibling UE4SS debug windows finish creating, causing `--launch-mode background` to return before those windows are pushed to `HWND_BOTTOM` (with default launch timing, UE4SS debug windows can stay enabled without editing `UE4SS-settings.ini`). `-UseFixedTimeStep` locks UE Shipping to `1/30 s` and breaks `FixedFrameRate`.
+1. **Choose when to restore windows.** Omit `--restore-window` between background takes. Run `window-ctl --mode restore` for explicit restore, or use `record --restore-window`. Follow `start --restore-window` with the CLI's `stop` or `wait` for the same session.
+   - `uninstall_mod` unloads the UE4SS bridge and may leave the process-level window guard active to prevent flashes during hot reload. Use `window-ctl --mode restore` to disarm the guard and restore windows and taskbar buttons. `uecap_shutdown()` shuts down the capture manager and its window guard directly.
+   - Native `WindowGuard` alone restores the main window. It queues Z-order changes with `SWP_ASYNCWINDOWPOS` and visibility changes with `ShowWindowAsync`. The CLI restores only sibling windows it pushed or minimized. It samples their predecessors before the native RPC, so the main HWND can be a reference without being a host restore target. The RPC can return while native changes are pending. Main and sibling Z-order changes are not atomic across processes.
+   - Automatic restore requires matching `request_id` and `session_id`, including after an aborted capture. If a sibling is hidden or cannot be restored, `host_window_restore` reports failure and the CLI retains that window and its dependents. Retry `window-ctl --mode restore` once the window is available.
+2. **Use one window command per operation.** Sticky `unocclude_bottom` keeps the main HWND drawable and cloaked. Cross-thread positioning is asynchronous and reports `zorder_applied: false`. The CLI lowers remaining eligible windows in the launch tree and reports DWM-protected siblings in `host_window.cloaked_hwnds`. It leaves their placement to the application.
+   - On attachment, a foreground main window protects the **entire tree**, including debug windows. A successful response with `host_window.skipped_foreground_main: true` means the tree was left in place. This includes `--launch-mode background --pid <PID>` without `--exe`. Only an actual background launch enables forced positioning for `start` / `record`. For `window-ctl`, the override is `--force-if-foreground`.
+   - A short take can finish just after `start` reports `recording`. The CLI checks the session before pushing and skips the push if recording has ended (`host_window.skipped_completed: true`). If verification fails during the push, the CLI checks once more. Only a successful `completed` result for that same session supersedes the failure (`completed_during_push: true`).
+   - Check `host_window` for moved, minimized and failed HWNDs and final focus. During active recording, a failed push or focus remaining in the tree outside the protected skip produces `ok: false` and a nonzero exit code. The CLI also requests a stop scoped to that session. Avoid polling or single-HWND timers.
+3. **Keep the game on the active desktop.** On background launch the DLL guards same-process window creation and activation, including later shows and resizes. Other processes and windows shown before the mod loads still depend on the launcher. `window-ctl --mode restore` releases the guard and restores saved placement. `window-ctl --mode keep` releases protection without replaying placement. A separate inactive Windows desktop can cause `DXGI_STATUS_OCCLUDED`. Avoid `-UseFixedTimeStep` because it can override `FixedFrameRate` with a fixed 1/30 s step.
 4. **Keep `--clear-camera-fade` omitted by default**: Some UE Shipping builds lack `UPROPERTY` reflection metadata on `PlayerCameraManager` fade fields, causing `true` / `assert_not_fading` to fail start. Only pass `--clear-camera-fade force_clear` when an actual cutscene/teleport camera fade dims the capture.
-5. **Verify real background isolation across the full process tree**: Do not check only `GetForegroundWindow() == <MainGameHWND>`; confirm `GetForegroundWindow()` does not belong to **any** window in the game's process tree (including UE4SS debug/console windows), no desktop-sized borderless window from that tree covers the active window in Z-order, and (when capturing audio) `silent_due_to_session_mute` is `false`.
+5. **Verify isolation through menu transitions and recording.** Check `window-ctl --mode query` for `sticky_bottom` and `cloaked` alongside `visible: true` and `iconic: false`. Confirm that `total_presents` advances, the cumulative `occluded_presents` count stays flat and no target window takes foreground. For audio, check that `silent_due_to_session_mute` is false.
 
 ### 2. Health Audit & Hardware Encoder Probe
 ```powershell
@@ -277,6 +291,26 @@ python -X utf8 .\host\uecap_agent.py doctor
 python -X utf8 .\host\uecap_agent.py status
 python -X utf8 .\host\uecap_agent.py probe
 ```
+
+#### Resolution and Shipping console settings
+
+With an active `Level 2` bridge, pass the inner `engine_capture_options` object to `--engine-opts-json`. For a Shipping build with a console allowlist, first set the resolution and frame cap in the game menu. This video-only example keeps the current SwapChain and requests a 60 Hz fixed step without applying a profile.
+
+```powershell
+python -X utf8 .\host\uecap_agent.py record `
+  -o ".\captures\current_size.mp4" --pacing game_tick --fps 60 --duration 10 `
+  --engine-opts-json '{"fixed_fps":60,"strict_cvars":false}'
+```
+
+| Goal | Parameter or check |
+|---|---|
+| Request a specific game resolution | `"res_cmd":"r.SetRes 1920x1080w"` requests windowed mode. Use `wf` for borderless desktop or `f` for fullscreen. To request a 4K window without a profile, use `{"fixed_fps":60,"res_cmd":"r.SetRes 3840x2160w"}`. |
+| Use the 4K profile at the current size | `{"profile":"master_4k_native","set_res_4k":false,"fixed_fps":60}` suppresses the profile's default `r.SetRes 3840x2160w`. An explicit `res_cmd` takes precedence. Other profile settings still apply. |
+| Allow optional tuning to be clamped | `"strict_cvars":false` relaxes eligible entries in the caller's `cvars` map. Required profile values and dedicated options such as `max_fps` still need to match. Thread-lag and frame-generation checks stay strict when requested. Omit `max_fps` and the profile if `t.MaxFPS` is locked. |
+| Verify native 4K | During capture, check `status` for `swapchain_width=3840` and `swapchain_height=2160`. For native scene detail, also check the game's render scale, dynamic resolution and upscaling settings. |
+| Scale the encoded file only | Put `"output_width":3840,"output_height":2160` at the top level of the `start` RPC, outside `engine_capture_options`. The GPU scaling path resamples the existing backbuffer. A 4K file from a smaller source adds no native scene detail. Check `output_width` / `output_height` separately. |
+
+The bridge tries the console first on apply and restore. If dispatch fails or `r.SetRes` reads back a different mode, it tries `UGameUserSettings`. If readback is unavailable and the SwapChain is still the wrong size on verification, the bridge tries reflection once and checks the SwapChain again on a later tick. This path calls `ApplyResolutionSettings(false)`, restores the menu cache and never calls `SaveSettings()`. If you explicitly launch with `-SaveWinPos` and the reflected resize moves the window, Unreal's window-move callback may write the current settings to `GameUserSettings.ini`.
 
 ### 3. Flagship Slow-Render: Native 4K 60 FPS Ultra + `Tier 1` Lockstep Audio Mux
 Requires active UE4SS **`Level 2`**, `--pacing game_tick`, an observed virtualizable WASAPI audio stream (e.g., `AudioMixerXAudio2`), and verified `r.OneFrameThreadLag=0` readback + per-frame binding:
@@ -351,6 +385,7 @@ In Python, import `pipe_rpc` from `host/uecap_agent.py` directly:
 
 ```python
 import time
+from pathlib import Path
 from host.uecap_agent import pipe_rpc
 
 PIPE = r"\\.\pipe\ue4ss_capture_12345"  # Replace with target game PID
@@ -360,7 +395,7 @@ assert st.get("capture_ready"), f"Plugin not ready: {st}"
 
 start = pipe_rpc(PIPE, {
     "op": "start",
-    "output_path": r"C:\Captures\rpc_4k60.mp4",
+    "output_path": str(Path("rpc_4k60.mp4").resolve()),
     "fps": 60.0,
     "codec": "hevc",
     "pacing": "game_tick",

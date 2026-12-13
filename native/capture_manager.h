@@ -283,6 +283,7 @@ private:
     D3D11Backend          m_d3d11;
     EncoderPipe           m_encoder;
     WindowGuard           m_windowGuard;
+    std::atomic<bool>     m_stickyWindowCheckPending{ false };
     ProcessAudioRecorder       m_audioRecorder;
     HostSinkAdapter            m_hostSink{ this };
     CamSeqHookHostAdapter      m_camSeqHookHost{ this };
@@ -352,6 +353,7 @@ private:
     PrewarmSwapChainHint  m_prewarmHint{};
     std::atomic<IUnknown*> m_sessionScIdentity{nullptr};
     std::atomic<uint64_t> m_totalPresents{ 0 };
+    std::atomic<uint64_t> m_occludedPresents{ 0 };
     std::atomic<uint64_t> m_gameTickSeq{ 0 };
     std::atomic<uint64_t> m_lastGameTickQpcUs{ 0 };
     std::atomic<bool>     m_hasCommittedTickAnchorAtomic{ false };

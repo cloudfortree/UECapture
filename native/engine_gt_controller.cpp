@@ -24,7 +24,12 @@ bool EqualsIgnoreCaseAscii(const std::string& a, const std::string& b) {
     return ToLowerAscii(a) == ToLowerAscii(b);
 }
 
-bool NormalizeSetResSpec(const std::string& raw, std::string& outCmd) {
+std::string SetResModeSuffix(const std::string& normalized) {
+    const auto lastDigit = normalized.find_last_of("0123456789");
+    return lastDigit == std::string::npos ? std::string{} : normalized.substr(lastDigit + 1);
+}
+
+bool NormalizeSetResSpec(const std::string& raw, std::string& outCmd, const std::string& inheritedMode = {}) {
     size_t s = 0;
     while (s < raw.size() && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) ++s;
     size_t e = raw.size();
@@ -42,8 +47,8 @@ bool NormalizeSetResSpec(const std::string& raw, std::string& outCmd) {
     if (w <= 0 || i >= tok.size() || (tok[i] != 'x' && tok[i] != 'X')) return false;
     ++i;
     while (i < tok.size() && tok[i] >= '0' && tok[i] <= '9') { h = h * 10 + (tok[i++] - '0'); if (h > 65536) return false; }
-    if (h <= 0 || i >= tok.size()) return false;
-    std::string suf = ToLowerAscii(tok.substr(i));
+    if (h <= 0) return false;
+    const std::string suf = i == tok.size() ? inheritedMode : ToLowerAscii(tok.substr(i));
     if (suf != "f" && suf != "wf" && suf != "w") return false;
     char buf[64]{};
     std::snprintf(buf, sizeof(buf), "r.SetRes %dx%d%s", w, h, suf.c_str());
@@ -187,6 +192,8 @@ void EngineGtController::MergeSavedIntoDeferredLockedOnGt() {
         }
         if (!st.origResCmd.empty() && m_deferredRestore.origResCmd.empty()) {
             m_deferredRestore.origResCmd = st.origResCmd;
+            m_deferredRestore.activeSetResCmd = st.activeSetResCmd;
+            m_deferredRestore.resolutionRoute = st.resolutionRoute;
         }
         for (const auto& c : st.origCameraCuts) {
             m_deferredRestore.origCameraCuts.push_back(c);
@@ -636,6 +643,49 @@ bool EngineGtController::ParseOptionsJson(const std::string& json, ParsedEngineO
     return true;
 }
 
+bool EngineGtController::ApplyDisplayMode(
+    void* ksl, void* worldCtx, void* pc, EngineOverrideState& state, bool restoring)
+{
+    // ProcessEvent succeeding only proves dispatch. Shipping builds may silently
+    // discard console commands. Compare the full mode including w / wf / f.
+    const std::string cmd = restoring ? state.origResCmd : state.activeSetResCmd;
+    std::string target;
+    const bool recognized = NormalizeSetResSpec(cmd, target);
+    const bool dispatched = m_refl->ExecuteConsoleCommand(ksl, worldCtx, Utf8ToWide(cmd), pc);
+    if (m_unloadAbortCurrentGtOp) return false;
+    if (!recognized) return dispatched;
+
+    // A dimensions-only readback cannot confirm an explicit change of mode.
+    std::string inheritedMode = SetResModeSuffix(state.origResCmd);
+    if (SetResModeSuffix(state.activeSetResCmd) != inheritedMode) inheritedMode.clear();
+    auto readMode = [&](std::string& mode) {
+        std::string raw;
+        return m_refl->ReadCvarString(ksl, L"r.SetRes", raw) && NormalizeSetResSpec(raw, mode, inheritedMode);
+    };
+    std::string live;
+    if (dispatched) {
+        if (readMode(live)) {
+            if (live == target) return true;
+        } else if (!restoring) {
+            // Give a normal console resize a frame before trying a second route.
+            state.resolutionRoute = ResolutionRoute::UnverifiedConsole;
+            return true;
+        } else if (state.resolutionRoute != ResolutionRoute::GameSettings) {
+            return true;
+        }
+    }
+    if (m_unloadAbortCurrentGtOp) return false;
+    void* gusCdo = m_refl->FindGameUserSettingsCdo();
+    if (!m_refl->IsValidObject(gusCdo) || !m_refl->ApplyResolutionViaGus(gusCdo, target)) return false;
+    state.resolutionRoute = ResolutionRoute::GameSettings;
+    // Apply still has to pass the actual SwapChain dimensions on a later tick.
+    // Restore has no handshake, so keep a mismatched request queued for retry.
+    if (m_unloadAbortCurrentGtOp) return false;
+    if (!restoring) return true;
+    std::string restored;
+    return readMode(restored) ? restored == target : live.empty();
+}
+
 bool EngineGtController::PrepareDeterministicOnGameThread(
     const ParsedEngineOptions& opts,
     ActiveVerification&        outVerify,
@@ -692,11 +742,11 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
     m_hasSavedState       = true;
     m_savedState          = EngineOverrideState{};
     m_savedState.applySeq = m_sink ? m_sink->AllocateCrossModuleApplySeq() : 0;
-    m_savedState.activeSetResCmd = setResCmd;
 
     if (!setResCmd.empty()) {
         if (m_hasDeferredRestore && !m_deferredRestore.origResCmd.empty()) {
             m_savedState.origResCmd = m_deferredRestore.origResCmd;
+            m_savedState.resolutionRoute = m_deferredRestore.resolutionRoute;
         } else {
             void* gusCdo = m_refl->FindGameUserSettingsCdo();
             if (gusCdo) {
@@ -708,11 +758,18 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
             std::string liveSetRes;
             std::string liveNorm;
             if (m_refl->IsValidObject(ksl) && m_refl->ReadCvarString(ksl, L"r.SetRes", liveSetRes) &&
-                NormalizeSetResSpec(liveSetRes, liveNorm))
+                NormalizeSetResSpec(liveSetRes, liveNorm, SetResModeSuffix(m_savedState.origResCmd)))
             {
                 m_savedState.origResCmd = liveNorm;
             }
         }
+        // Resolve a bare WxH once, before any settings change. Both ApplyDisplayMode
+        // and VerifyActiveHandshake must use the same mode, even on a later tick.
+        std::string normalized;
+        if (NormalizeSetResSpec(setResCmd, normalized, SetResModeSuffix(m_savedState.origResCmd))) {
+            setResCmd = std::move(normalized);
+        }
+        m_savedState.activeSetResCmd = setResCmd;
     }
 
     const double effFps = opts.hasFixedFps ? opts.fixedFps : 60.0;
@@ -816,7 +873,7 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
         } else if (opts.profile == "balanced_hq") {
             pushCvar("r.MaterialQualityLevel", 3, false, false, false);
             pushCvar("r.SkeletalMeshLODBias", 0, false, false, false);
-            pushCvar("r.Lumen.Reflections.DownsampleFactor", 2, true, false, true);
+            pushCvar("r.Lumen.Reflections.DownsampleFactor", 2, true, true, true);
             pushCvar("r.ScreenPercentage", 67, false, false, false);
             if (!callerHasExplicitPool && IsLiveVramHeadroomTight(st, setResCmd)) {
                 pushCvar("r.Streaming.PoolSize", ComputeSafePoolSizeMib(ksl, st, setResCmd, 0.40, std::nullopt, false), true, true, true);
@@ -825,10 +882,10 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
             pushCvar("r.ScreenPercentage", 100, false, false, false);
             pushCvar("r.MaterialQualityLevel", 3, false, false, false);
             pushCvar("r.SkeletalMeshLODBias", 0, false, false, false);
-            pushCvar("r.Lumen.TraceMeshSDFs.Allow", 1, true, false, true);
-            pushCvar("r.Lumen.ScreenProbeGather.DownsampleFactor", 16, true, false, true);
-            pushCvar("r.Lumen.Reflections.DownsampleFactor", 2, true, false, true);
-            pushCvar("r.LumenScene.SurfaceCache.AtlasSize", 2048, true, false, true);
+            pushCvar("r.Lumen.TraceMeshSDFs.Allow", 1, true, true, true);
+            pushCvar("r.Lumen.ScreenProbeGather.DownsampleFactor", 16, true, true, true);
+            pushCvar("r.Lumen.Reflections.DownsampleFactor", 2, true, true, true);
+            pushCvar("r.LumenScene.SurfaceCache.AtlasSize", 2048, true, true, true);
             if (!callerHasExplicitPool && IsLiveVramHeadroomTight(st, setResCmd)) {
                 pushCvar("r.Streaming.PoolSize", ComputeSafePoolSizeMib(ksl, st, setResCmd, 0.40, std::nullopt, false), true, true, true);
             }
@@ -838,14 +895,14 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
             pushCvar("r.MaterialQualityLevel", 3, false, false, false);
             pushCvar("r.SkeletalMeshLODBias", 0, false, false, false);
             pushCvar("r.Streaming.PoolSize", safePool, false, true, false);
-            pushCvar("r.Lumen.TraceMeshSDFs.Allow", 1, true, false, true);
-            pushCvar("r.Lumen.ScreenProbeGather.DownsampleFactor", 16, true, false, true);
+            pushCvar("r.Lumen.TraceMeshSDFs.Allow", 1, true, true, true);
+            pushCvar("r.Lumen.ScreenProbeGather.DownsampleFactor", 16, true, true, true);
         } else if (opts.profile == "low_vram_safe") {
             double safePool = ComputeSafePoolSizeMib(ksl, st, setResCmd, 0.25, std::nullopt, false);
             pushCvar("r.MaterialQualityLevel", 3, false, false, false);
             pushCvar("r.SkeletalMeshLODBias", 0, false, false, false);
             pushCvar("r.Streaming.PoolSize", safePool, false, true, false);
-            pushCvar("r.Lumen.Reflections.DownsampleFactor", 2, true, false, true);
+            pushCvar("r.Lumen.Reflections.DownsampleFactor", 2, true, true, true);
             pushCvar("r.ScreenPercentage", 58, false, false, false);
         }
     }
@@ -861,7 +918,7 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
         } else if (EqualsIgnoreCaseAscii(cname, "r.Streaming.PoolSize")) {
             cval = ComputeSafePoolSizeMib(ksl, st, setResCmd, 0.0, cval, true);
         }
-        const bool allowClamp = !strictTrue && !fgCvar;
+        const bool allowClamp = !strictTrue && !fgCvar && !EqualsIgnoreCaseAscii(cname, "r.OneFrameThreadLag");
         pushCvar(cname, cval, true, allowClamp, allowClamp);
     }
 
@@ -891,7 +948,7 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
             cval = ComputeSafePoolSizeMib(ksl, st, setResCmd, 0.0, cval, true);
         }
         bool tolerateClamp = false;
-        if (strictFalse && !IsFrameGenCvar(cname)) {
+        if (strictFalse && !IsFrameGenCvar(cname) && !EqualsIgnoreCaseAscii(cname, "r.OneFrameThreadLag")) {
             tolerateClamp = true;
         } else if (!strictTrue && IsClampingTolerantVendorCvar(cname)) {
             tolerateClamp = true;
@@ -965,48 +1022,37 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
         }
 
         if (!appliedViaGus) {
-            std::wstring cmdW = Utf8ToWide(kv.name + " " + FormatCvarValue(kv.val));
-            if (!m_refl->ExecuteConsoleCommand(ksl, worldCtx, cmdW, pcArg)) {
+            const std::wstring cmdW = Utf8ToWide(kv.name + " " + FormatCvarValue(kv.val));
+            const bool dispatched = m_refl->ExecuteConsoleCommand(ksl, worldCtx, cmdW, pcArg);
+            // A read-only optional CVar may have a nonzero value. Don't acquire
+            // restore ownership on a no-op or discard an earlier baseline.
+            if (kv.isOptional && kv.allowClamped && !hadSavedOrig && !hadDeferredOrig && !m_unloadAbortCurrentGtOp) {
+                const auto post = m_refl->ReadCvarFloat(ksl, Utf8ToWide(kv.name));
+                if (post && *post == *prev) continue;
+                if (kv.allowZeroUnreg && std::fabs(*prev) <= 1e-6 && std::fabs(kv.val) > 0.001 &&
+                    (!post || std::fabs(*post) <= 0.001)) continue;
+            }
+            if (!dispatched) {
                 outErr = "Cannot apply " + kv.name;
                 return false;
             }
         }
 
-        bool skipOptionalUnreg = false;
-        if (kv.allowZeroUnreg && !hadSavedOrig && !hadDeferredOrig &&
-            std::fabs(*prev) <= 1e-6 && std::fabs(kv.val) > 0.001)
-        {
-            auto postVal = m_refl->ReadCvarFloat(ksl, Utf8ToWide(kv.name));
-            if (!postVal.has_value() || std::fabs(*postVal) <= 0.001) {
-                skipOptionalUnreg = true;
-            }
+        if (!hadSavedOrig) m_savedState.origCvars[kv.name] = *prev;
+        if (appliedViaGus) {
+            if (!hadSavedGus) m_savedState.origGusCvars[kv.name] = gusPrev;
+        } else {
+            m_savedState.origGusCvars.erase(kv.name);
         }
-        if (!skipOptionalUnreg) {
-            if (!hadSavedOrig) {
-                m_savedState.origCvars[kv.name] = *prev;
-            }
-            if (m_hasDeferredRestore) {
-                m_deferredRestore.origCvars.erase(kv.name);
-            }
-            if (appliedViaGus) {
-                if (!hadSavedGus) {
-                    m_savedState.origGusCvars[kv.name] = gusPrev;
-                }
-                if (m_hasDeferredRestore) {
-                    m_deferredRestore.origGusCvars.erase(kv.name);
-                }
-            } else {
-                m_savedState.origGusCvars.erase(kv.name);
-                if (m_hasDeferredRestore) {
-                    m_deferredRestore.origGusCvars.erase(kv.name);
-                }
-            }
-            if (!kv.allowClamped) {
-                expectedCvars[kv.name]     = kv.val;
-                strictLockedCvars[kv.name] = true;
-            } else if (!strictLockedCvars[kv.name]) {
-                expectedCvars.erase(kv.name);
-            }
+        if (m_hasDeferredRestore) {
+            m_deferredRestore.origCvars.erase(kv.name);
+            m_deferredRestore.origGusCvars.erase(kv.name);
+        }
+        if (!kv.allowClamped) {
+            expectedCvars[kv.name]     = kv.val;
+            strictLockedCvars[kv.name] = true;
+        } else if (!strictLockedCvars[kv.name]) {
+            expectedCvars.erase(kv.name);
         }
     }
 
@@ -1020,7 +1066,7 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
             return false;
         }
         void* pcArg = HasLiveWorld(activePc) ? activePc : nullptr;
-        if (!m_refl->ExecuteConsoleCommand(ksl, worldCtx, Utf8ToWide(setResCmd), pcArg)) {
+        if (!ApplyDisplayMode(ksl, worldCtx, pcArg, m_savedState, false)) {
             outErr = "Cannot set display mode";
             return false;
         }
@@ -1260,6 +1306,17 @@ bool EngineGtController::VerifyActiveHandshake(int verifyTick, std::string& outR
         int reqW = 0, reqH = 0;
         if (ParseWxH(av.setResCmd, reqW, reqH)) {
             if (static_cast<int>(st.swapchainWidth) != reqW || static_cast<int>(st.swapchainHeight) != reqH) {
+                if (m_hasSavedState && m_savedState.resolutionRoute == ResolutionRoute::UnverifiedConsole) {
+                    // No readable r.SetRes. Try GUS once, then require a fresh
+                    // observed SwapChain on a subsequent verification tick.
+                    m_savedState.resolutionRoute = ResolutionRoute::Console;
+                    std::string normalized;
+                    void* gusCdo = m_refl->FindGameUserSettingsCdo();
+                    if (m_refl->IsValidObject(gusCdo) && NormalizeSetResSpec(av.setResCmd, normalized)) {
+                        if (m_refl->ApplyResolutionViaGus(gusCdo, normalized))
+                            m_savedState.resolutionRoute = ResolutionRoute::GameSettings;
+                    }
+                }
                 outReason = "swapchain_res_pending";
                 return false;
             }
@@ -1405,7 +1462,7 @@ bool EngineGtController::FlushDeferredRestore() {
             st.origResCmd.clear();
         } else if (HasLiveWorld(worldCtx) && m_refl->IsValidObject(ksl)) {
             void* pcArg = HasLiveWorld(activePc) ? activePc : nullptr;
-            if (m_refl->ExecuteConsoleCommand(ksl, worldCtx, Utf8ToWide(st.origResCmd), pcArg)) {
+            if (ApplyDisplayMode(ksl, worldCtx, pcArg, st, true)) {
                 st.origResCmd.clear();
             }
         }

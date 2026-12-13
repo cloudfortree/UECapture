@@ -2119,6 +2119,15 @@ void __fastcall Mock_UObjectProcessEvent(void* obj, void* uFn, void* parms) {
         size_t sp = cmd.find(L' ');
         if (sp == std::wstring::npos) return;
         std::wstring key = cmd.substr(0, sp);
+        // A retail allowlist can drop commands after ProcessEvent dispatch.
+        // Keep the original CVars readable and the reflected setters available.
+        if (WEqualsIgnoreCase(key, L"r.SetRes") || WEqualsIgnoreCase(key, L"r.Lumen.Reflections.DownsampleFactor")) {
+            std::lock_guard lock(g_cvarMu);
+            if (g_cvars.count(L"mock.RetailAllowlist")) {
+                ++g_cvars[WEqualsIgnoreCase(key, L"r.SetRes") ? L"mock.DroppedRes" : L"mock.DroppedLumen"];
+                return;
+            }
+        }
         if (WEqualsIgnoreCase(key, L"r.SetRes")) {
             std::string narrow;
             for (wchar_t ch : cmd) narrow.push_back(static_cast<char>(ch & 0x7F));
@@ -2213,6 +2222,14 @@ void __fastcall Mock_UObjectProcessEvent(void* obj, void* uFn, void* parms) {
         g_state.fullscreenMode = static_cast<int32_t>(buf[0]);
     } else if (fn == &g_fnApplyRes) {
         std::lock_guard lock(g_cvarMu);
+        if (g_cvars.count(L"mock.RetailAllowlist")) {
+            ++g_cvars[L"mock.AppliedResolution"];
+            if (buf[0]) ++g_cvars[L"mock.CheckedOverrides"];
+            // Emulate the cache changes made by resolution quality updates.
+            g_state.gusResolutionQuality = 100.0f;
+            g_objGusInst.desiredScreenWidth = g_state.screenResX;
+            g_objGusInst.desiredScreenHeight = g_state.screenResY;
+        }
         ApplyMockResolutionSettingsLocked();
     } else if (fn == &g_fnIsVsync) {
         buf[0] = g_state.gusVSyncEnabled ? 1u : 0u;

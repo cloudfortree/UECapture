@@ -7,6 +7,7 @@ Win32 Named Pipe (`\\\\.\\pipe\\ue4ss_capture_<PID>`), with zero Lua script over
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from fractions import Fraction
@@ -32,10 +33,16 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 ERROR_MORE_DATA = 234
 ERROR_PIPE_BUSY = 231
 SW_SHOWNOACTIVATE = 4
+SW_MINIMIZE = 6
+SW_SHOWMINNOACTIVE = 7
+HWND_TOP = 0
 HWND_BOTTOM = 1
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
+SWP_NOOWNERZORDER = 0x0200
 SWP_ASYNCWINDOWPOS = 0x4000
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PIPE_WAIT_EXISTS_NMPWAIT_NOWAIT = 0x00000001
@@ -463,19 +470,363 @@ def _get_foreground_hwnd() -> int:
     return int(user32.GetForegroundWindow() or 0)
 
 
-def _is_pid_foreground(target_pids: set[int]) -> bool:
-    if not target_pids:
+_ENUM_WINDOW = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_GWL_EXSTYLE = -20
+_WS_EX_TOPMOST = 0x00000008
+_GW_HWNDNEXT = 2
+_GW_HWNDPREV = 3
+_GW_OWNER = 4
+_SWP_FLAGS = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+_SKIP_CLASSES = {"PseudoConsoleWindow", "IME", "MSCTFIME UI", "UECapDummyWndCls"}
+
+
+def _window_api():
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    hwnd = wintypes.HWND
+    u.EnumWindows.argtypes = [_ENUM_WINDOW, wintypes.LPARAM]
+    u.GetWindowThreadProcessId.argtypes = [hwnd, ctypes.POINTER(wintypes.DWORD)]
+    u.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u.GetWindow.argtypes = [hwnd, wintypes.UINT]
+    u.GetWindow.restype = hwnd
+    u.GetWindowLongW.argtypes = [hwnd, ctypes.c_int]
+    u.GetWindowLongW.restype = wintypes.LONG
+    u.GetClassNameW.argtypes = [hwnd, wintypes.LPWSTR, ctypes.c_int]
+    u.GetPropW.argtypes = [hwnd, wintypes.LPCWSTR]
+    u.GetPropW.restype = wintypes.HANDLE
+    u.SetWindowPos.argtypes = [hwnd, hwnd, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    u.ShowWindow.argtypes = u.ShowWindowAsync.argtypes = [hwnd, ctypes.c_int]
+    u.IsWindow.argtypes = u.IsWindowVisible.argtypes = u.IsIconic.argtypes = [hwnd]
+    u.SetForegroundWindow.argtypes = [hwnd]
+    return u
+
+
+def _window_pid(u, hwnd: int) -> int:
+    pid = wintypes.DWORD()
+    u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def _window_class(u, hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    u.GetClassNameW(hwnd, buf, len(buf))
+    return buf.value
+
+
+def _visible_window(u, hwnd: int) -> bool:
+    return bool(hwnd and u.IsWindowVisible(hwnd) and not u.IsIconic(hwnd))
+
+
+def _topmost(u, hwnd: int) -> bool:
+    return bool(u.GetWindowLongW(hwnd, _GWL_EXSTYLE) & _WS_EX_TOPMOST)
+
+
+def _native_cloak(u, hwnd: int) -> bool:
+    """Only skip host writes when both the DLL marker and DWM readback agree."""
+    if not u.GetPropW(hwnd, "UECapture.BackgroundMask"):
         return False
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    fg = int(user32.GetForegroundWindow() or 0)
+    get = ctypes.WinDLL("dwmapi").DwmGetWindowAttribute
+    get.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD]
+    flags = wintypes.DWORD()
+    return get(hwnd, 14, ctypes.byref(flags), ctypes.sizeof(flags)) == 0 and bool(flags.value & 1)
+
+
+def _settled_foreground() -> int:
+    fg = _get_foreground_hwnd()
     if not fg:
-        return False
-    fg_pid = wintypes.DWORD(0)
-    user32.GetWindowThreadProcessId(wintypes.HWND(fg), ctypes.byref(fg_pid))
-    return int(fg_pid.value) in target_pids
+        # Losing activation can temporarily return NULL. Take one delayed
+        # sample, never a polling loop, even on a desktop with no foreground.
+        time.sleep(0.075)
+        fg = _get_foreground_hwnd()
+    return fg
+
+
+def _foreground_state(u, target_pids: set[int], fg_before: int) -> tuple[int, bool, bool]:
+    """Return the sampled HWND, tree membership and whether activation is still unresolved."""
+    fg = _settled_foreground()
+    if not fg:
+        return 0, False, bool(fg_before and u.IsWindow(fg_before))
+    pid = _window_pid(u, fg)
+    return fg, pid in target_pids, not pid or not _visible_window(u, fg)
+
+
+def _is_pid_foreground(target_pids: set[int], *, fg_before: int = 0) -> bool:
+    _, target, unresolved = _foreground_state(_window_api(), target_pids, fg_before)
+    return target or unresolved
+
+
+def _get_caller_console_hwnd() -> int:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetConsoleWindow.restype = wintypes.HWND
+    return int(k32.GetConsoleWindow() or 0)
+
+
+def _tree_windows(u, target_pids: set[int], *, include_iconic: bool = False) -> dict[int, tuple[int, str]]:
+    """Collect top-level HWNDs before moving any. Use the same exclusions on push, verification and restore."""
+    handles: list[int] = []
+
+    @_ENUM_WINDOW
+    def collect(hwnd, _lp):
+        handles.append(int(hwnd))
+        return True
+
+    # An empty desktop can yield zero without setting an error. The final
+    # check still requires the main HWND to be present and verified.
+    ctypes.set_last_error(0)
+    if not u.EnumWindows(collect, 0) and (handles or ctypes.get_last_error()):
+        raise CaptureError(f"EnumWindows failed ({ctypes.get_last_error()})")
+    caller_console = _get_caller_console_hwnd()
+    ancestors = None
+    windows = {}
+    for hwnd in handles:
+        pid = _window_pid(u, hwnd)
+        if pid not in target_pids or hwnd == caller_console or not u.IsWindowVisible(hwnd):
+            continue
+        if not include_iconic and u.IsIconic(hwnd):
+            continue
+        cls = _window_class(u, hwnd)
+        if cls in _SKIP_CLASSES:
+            continue
+        if cls == "ConsoleWindowClass":
+            if ancestors is None:
+                ancestors = _ancestor_pids({os.getpid()}) | {os.getpid()}
+            if pid in ancestors:
+                continue
+        windows[hwnd] = (pid, cls)
+    return windows
+
+
+def _predecessor(u, hwnd: int) -> int:
+    # Owned popups (including IME windows) move with their owner. Match
+    # WindowGuard's independent predecessor and bound the walk on desktop churn.
+    prev = hwnd
+    seen = set()
+    while prev and prev not in seen:
+        seen.add(prev)
+        prev = int(u.GetWindow(prev, _GW_HWNDPREV) or 0)
+        owner = prev
+        owners = set()
+        while owner and owner != hwnd and owner not in owners:
+            owners.add(owner)
+            owner = int(u.GetWindow(owner, _GW_OWNER) or 0)
+        if not owner:
+            return prev
+    return 0
+
+
+def _window_state_file(pid: int) -> Path:
+    return _mute_state_file(pid).with_name(f"uecap_window_state_{pid}.json")
+
+
+@contextmanager
+def _window_state_lock(pid: int | None):
+    """Serialize snapshot ownership changes and restore through the last Win32 write."""
+    if not pid:
+        yield
+        return
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.ReleaseMutex.argtypes = k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    mutex = k32.CreateMutexW(None, False, rf"Local\UECapture_WindowState_{pid}")
+    if not mutex:
+        raise CaptureError(f"Cannot open window state mutex for PID {pid}: {ctypes.get_last_error()}")
+    try:
+        if k32.WaitForSingleObject(mutex, 5000) not in (0, 0x80):  # acquired or abandoned
+            raise CaptureError(f"Cannot acquire window state mutex for PID {pid}")
+        try:
+            yield
+        finally:
+            k32.ReleaseMutex(mutex)
+    finally:
+        k32.CloseHandle(mutex)
+
+
+def _placement(u, hwnd: int, pid: int, cls: str) -> dict[str, Any]:
+    prev = _predecessor(u, hwnd)
+    return {
+        "hwnd": hwnd, "pid": pid, "created": _process_created(pid), "class": cls,
+        "was_iconic": bool(u.IsIconic(hwnd)), "was_topmost": _topmost(u, hwnd),
+        "previous": prev, "previous_pid": _window_pid(u, prev) if prev else 0,
+    }
+
+
+def _before_window_rpc(pid: int | None) -> dict[int, dict[str, Any]]:
+    """Stage the unmodified order in memory. Rejected requests and protected skips don't publish it."""
+    if not pid or pid <= 0 or pid == os.getpid():
+        raise CaptureError("No valid target PID for window snapshot")
+    u = _window_api()
+    windows = _tree_windows(u, set(_process_tree(pid)) - {os.getpid()})
+    return {h: _placement(u, h, p, cls) for h, (p, cls) in windows.items()}
+
+
+class _WindowSnapshot:
+    """Only the host's sibling windows are restorable. The native guard owns the main window."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.path = _window_state_file(pid)
+        self.created = _process_created(pid)
+        self.windows: dict[int, dict[str, Any]] = {}
+        self.siblings_only = True
+        self.restore_request_id = ""
+        self.restore_session_id = None
+        if self.path.is_file():
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if data["created"] == self.created:
+                self.windows = {w["hwnd"]: w for w in data["windows"]}
+                self.siblings_only = data.get("siblings_only") is True
+                self.restore_request_id = data.get("restore_request_id", "")
+                self.restore_session_id = data.get("restore_session_id")
+
+    def save(self) -> None:
+        if not self.windows:
+            self.path.unlink(missing_ok=True)
+            return
+        data = {"created": self.created, "siblings_only": self.siblings_only, "windows": list(self.windows.values()),
+                "restore_request_id": self.restore_request_id, "restore_session_id": self.restore_session_id}
+        tmp = self.path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def bind(self, main_hwnd: int, pending: dict[int, dict[str, Any]]) -> None:
+        # Before the pipe is ready, observations are only staged in memory.
+        # Publish them under the capture PID once the main HWND is known.
+        if not main_hwnd:
+            raise CaptureError("Cannot bind sibling windows without a main HWND")
+        self.remember(main_hwnd, pending)
+        pending.clear()
+
+    def remember(self, main_hwnd: int, moved: dict[int, dict[str, Any]]) -> None:
+        changed = self.windows.pop(main_hwnd, None) is not None
+        if main_hwnd and not self.siblings_only:
+            self.siblings_only = True
+            changed = True
+        for hwnd, placement in moved.items():
+            if hwnd == main_hwnd:
+                continue
+            previous = self.windows.get(hwnd)
+            if previous and all(previous[k] == placement[k] for k in ("pid", "created", "class")):
+                continue
+            self.windows[hwnd] = placement
+            changed = True
+        if changed:
+            self.save()
+
+    def restore(self, main_hwnd: int = 0) -> dict[str, Any]:
+        # Snapshots from earlier hosts could contain the main window. Never
+        # replay one without the HWND returned by an explicit native restore.
+        if main_hwnd:
+            self.windows.pop(main_hwnd, None)
+            self.siblings_only = True
+        if not self.siblings_only:
+            return {"ok": False, "error": "Legacy snapshot needs window-ctl --mode restore"}
+        u = _window_api()
+        windows = _tree_windows(u, {w["pid"] for w in self.windows.values()}, include_iconic=True)
+        restored, stale = [], []
+        flags = _SWP_FLAGS | SWP_NOOWNERZORDER
+        for hwnd, w in list(self.windows.items()):
+            pid = w["pid"]
+            if (_window_pid(u, hwnd) != pid or _window_class(u, hwnd) != w["class"]
+                    or _process_created(pid) != w["created"]):
+                stale.append(hwnd)
+                del self.windows[hwnd]
+
+        # A dependent can move only after its saved predecessor has been
+        # restored. Hidden, failed and cyclic chains stay on disk for retry.
+        dependents: dict[int, list[int]] = {}
+        ready = []
+        for hwnd, w in self.windows.items():
+            prev = w["previous"]
+            if prev in self.windows and self.windows[prev]["pid"] == w["previous_pid"]:
+                dependents.setdefault(prev, []).append(hwnd)
+            else:
+                ready.append(hwnd)
+        for hwnd in ready:
+            w = self.windows[hwnd]
+            if hwnd not in windows or not u.IsWindowVisible(hwnd):
+                continue
+            if bool(u.IsIconic(hwnd)) != w["was_iconic"]:
+                u.ShowWindow(hwnd, SW_SHOWMINNOACTIVE if w["was_iconic"] else SW_SHOWNOACTIVATE)
+            topmost = w["was_topmost"]
+            prev = w["previous"]
+            valid_prev = bool(prev and u.IsWindow(prev) and _window_pid(u, prev) == w["previous_pid"])
+            use_prev = valid_prev and _topmost(u, prev) == topmost
+            if valid_prev and not topmost and not use_prev:
+                # HWND_TOP can leave a non-activating console at the bottom.
+                # Its original topmost predecessor is safe only at the boundary
+                # with ordinary windows, never inside the topmost group.
+                below = u.GetWindow(prev, _GW_HWNDNEXT)
+                use_prev = bool(below and not _topmost(u, below))
+            after = prev if use_prev else (HWND_TOPMOST if topmost else HWND_TOP)
+            ok = True
+            if _topmost(u, hwnd) != topmost:
+                band = HWND_TOPMOST if topmost else HWND_NOTOPMOST
+                ok = bool(u.SetWindowPos(hwnd, band, 0, 0, 0, 0, flags))
+            if not ok or not u.SetWindowPos(hwnd, after, 0, 0, 0, 0, flags):
+                continue
+            if not topmost and _topmost(u, hwnd):
+                u.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+                continue
+            actual = _predecessor(u, hwnd)
+            at_band_top = not actual or (not topmost and _topmost(u, actual))
+            position_ok = actual == prev if use_prev else at_band_top
+            if (position_ok and u.IsWindowVisible(hwnd) and bool(u.IsIconic(hwnd)) == w["was_iconic"]
+                    and _topmost(u, hwnd) == topmost):
+                restored.append(hwnd)
+                del self.windows[hwnd]
+                ready.extend(dependents.get(hwnd, ()))
+        failed = list(self.windows)
+        self.save()
+        return {"ok": not failed, "restored_hwnds": restored, "failed_hwnds": failed, "stale_hwnds": stale}
+
+
+def _restore_host_windows(
+    pid: int | None, terminal: dict[str, Any] | None = None,
+    *, expected_owner: tuple[str, int | None] | None = None, main_hwnd: int = 0,
+) -> dict[str, Any]:
+    """Explicit restore, or the terminal reply for the start that requested --restore-window."""
+    if not pid:
+        return {"ok": False, "error": "Could not determine target PID for window restore"}
+    try:
+        with _window_state_lock(pid):
+            snap = _WindowSnapshot(pid)
+            if expected_owner is not None and terminal is None:
+                return {"ok": True, "skipped": True}
+            if terminal is not None:
+                owner = (terminal.get("request_id"), terminal.get("session_id"))
+                if (not snap.restore_request_id or not snap.restore_session_id
+                        or terminal.get("owner_mismatch") or _is_status_session_active(terminal)
+                        or terminal.get("state") not in ("completed", "failed", "idle")
+                        or owner != (snap.restore_request_id, snap.restore_session_id)
+                        or (expected_owner is not None and owner != expected_owner)):
+                    return {"ok": True, "skipped": True}
+            return snap.restore(main_hwnd)
+    except (CaptureError, OSError, ValueError, KeyError, TypeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _finish_window_restore(
+    pid: int | None, st: dict[str, Any], *, expected_owner: tuple[str, int | None] | None = None,
+) -> None:
+    if pid and _window_state_file(pid).is_file():
+        result = _restore_host_windows(pid, st, expected_owner=expected_owner)
+        if not result.get("skipped"):
+            st["host_window_restore"] = result
+            if not result["ok"]:
+                st.update(ok=False, error="host_window_restore_failed")
+
+
+def _window_diagnostics() -> dict[str, Any]:
+    return {
+        "ok": False, "skipped_foreground_main": False, "pushed": 0,
+        "pushed_hwnds": [], "failed_hwnds": [], "minimized_console_hwnds": [],
+        "console_fg_minimized": False, "fg_restore_attempted": False, "fg_restore_ok": True,
+        "fg_still_target": False,
+    }
 
 
 def _push_pid_windows_to_bottom(
@@ -484,96 +835,174 @@ def _push_pid_windows_to_bottom(
     *,
     sync_zorder: bool = False,
     diag: dict[str, Any] | None = None,
+    snapshot: _WindowSnapshot | None = None,
+    before: dict[int, dict[str, Any]] | None = None,
+    pending: dict[int, dict[str, Any]] | None = None,
+    main_hwnd: int = 0,
+    protect_main: bool = False,
 ) -> int:
-    """Push visible top-level windows belonging to `target_pids` to HWND_BOTTOM without activating."""
-    if not target_pids:
-        if diag is not None:
-            diag.update({"pushed": 0, "fg_restore_attempted": False, "fg_restore_ok": True})
-        return 0
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    enum_cb_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    user32.EnumWindows.argtypes = [enum_cb_t, wintypes.LPARAM]
-    user32.EnumWindows.restype = wintypes.BOOL
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    user32.IsWindowVisible.argtypes = [wintypes.HWND]
-    user32.IsWindowVisible.restype = wintypes.BOOL
-    user32.IsIconic.argtypes = [wintypes.HWND]
-    user32.IsIconic.restype = wintypes.BOOL
-    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetWindowLongW.restype = wintypes.LONG
-    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetClassNameW.restype = wintypes.INT if hasattr(wintypes, "INT") else ctypes.c_int
-    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
-    user32.SetWindowPos.restype = wintypes.BOOL
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.IsWindow.argtypes = [wintypes.HWND]
-    user32.IsWindow.restype = wintypes.BOOL
-    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    user32.SetForegroundWindow.restype = wintypes.BOOL
+    """One push. Only the cold-start caller may retry after verification."""
+    if diag is None:
+        diag = {}
+    diag.update(_window_diagnostics())
+    u = _window_api()
+    windows = _tree_windows(u, target_pids)
+    if protect_main:
+        fg = _settled_foreground()
+        if fg == main_hwnd:
+            diag.update(ok=True, skipped_foreground_main=True, fg_hwnd=fg, fg_still_target=True)
+            return 0
+        if not fg and restore_fg_hwnd and u.IsWindow(restore_fg_hwnd):
+            diag.update(fg_unconfirmed=True, error="foreground_unconfirmed")
+            return 0
+    # Sample before any moves. Keep the original predecessor (which can
+    # itself be the main HWND) but never make the main window a restore target.
+    # DWM-cloaked siblings do not participate in desktop ordering. Moving
+    # them here would manufacture a second, conflicting restore snapshot.
+    masked = [h for h in windows if h != main_hwnd and _native_cloak(u, h)]
+    for h in masked:
+        del windows[h]
+    diag["cloaked_hwnds"] = masked
+    placements = {}
+    if snapshot is not None or pending is not None:
+        for hwnd, (pid, cls) in windows.items():
+            if hwnd == main_hwnd:
+                continue
+            initial = (before or {}).get(hwnd)
+            if initial and (initial["pid"], initial["class"], initial["created"]) == (pid, cls, _process_created(pid)):
+                placements[hwnd] = initial
+            else:
+                placements[hwnd] = _placement(u, hwnd, pid, cls)
+    if snapshot is not None:
+        # Don't minimize a console if its recovery record can't be written.
+        existing = set(snapshot.windows)
+        snapshot.remember(main_hwnd, placements)
+    flags = _SWP_FLAGS if sync_zorder else _SWP_FLAGS | SWP_ASYNCWINDOWPOS
+    for hwnd, (pid, _) in windows.items():
+        if _window_pid(u, hwnd) != pid or not _visible_window(u, hwnd):
+            continue
+        if u.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags):
+            diag["pushed_hwnds"].append(hwnd)
+        elif sync_zorder and _visible_window(u, hwnd):
+            diag["failed_hwnds"].append(hwnd)
+    diag["pushed"] = len(diag["pushed_hwnds"])
 
-    pushed = 0
-    pushed_hwnds: list[int] = []
-    skip_classes = {"ConsoleWindowClass", "PseudoConsoleWindow", "IME", "MSCTFIME UI"}
-    swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
-    if not sync_zorder:
-        swp_flags |= SWP_ASYNCWINDOWPOS
+    fg = _get_foreground_hwnd()
+    if (fg in windows and _visible_window(u, restore_fg_hwnd)
+            and _window_pid(u, restore_fg_hwnd) not in target_pids):
+        diag["fg_restore_attempted"] = True
+        u.SetForegroundWindow(restore_fg_hwnd)
+        fg = _get_foreground_hwnd()
 
-    GWL_EXSTYLE = -20
-    WS_EX_TOPMOST = 0x00000008
+    # SWP_NOACTIVATE can leave a console in front. SW_MINIMIZE transfers
+    # activation to a different window, possibly another target HWND.
+    if (fg in windows and fg != main_hwnd and windows[fg][1] == "ConsoleWindowClass"
+            and _window_pid(u, fg) == windows[fg][0] and _visible_window(u, fg)):
+        if sync_zorder:
+            u.ShowWindow(fg, SW_MINIMIZE)
+            minimized = bool(u.IsIconic(fg))
+        else:
+            minimized = bool(u.ShowWindowAsync(fg, SW_MINIMIZE))
+        if minimized:
+            diag["console_fg_minimized"] = True
+            diag["minimized_console_hwnds"].append(fg)
+        elif sync_zorder and _visible_window(u, fg) and fg not in diag["failed_hwnds"]:
+            diag["failed_hwnds"].append(fg)
+        fg = _get_foreground_hwnd()
+    if diag["fg_restore_attempted"]:
+        diag["fg_restore_ok"] = bool(fg and _window_pid(u, fg) not in target_pids)
+    moved = set(diag["pushed_hwnds"]) | set(diag["minimized_console_hwnds"])
+    if pending is not None:
+        for hwnd, placement in placements.items():
+            if hwnd in moved:
+                pending.setdefault(hwnd, placement)
+    if snapshot is not None:
+        untouched = placements.keys() - existing - moved
+        if untouched:
+            for hwnd in untouched:
+                snapshot.windows.pop(hwnd, None)
+            snapshot.save()
+    return diag["pushed"]
 
-    @enum_cb_t
-    def _cb(hwnd, _lp):
-        nonlocal pushed
-        wpid = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
-        if int(wpid.value) not in target_pids:
-            return True
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        if sync_zorder and user32.IsIconic(hwnd):
-            return True
-        cls = ctypes.create_unicode_buffer(128)
-        user32.GetClassNameW(hwnd, cls, len(cls))
-        if cls.value in skip_classes:
-            return True
-        if user32.SetWindowPos(hwnd, wintypes.HWND(HWND_BOTTOM), 0, 0, 0, 0, swp_flags):
-            if sync_zorder:
-                if user32.IsIconic(hwnd):
-                    return True
-                if (int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE)) & WS_EX_TOPMOST) != 0:
-                    return True
-            pushed += 1
-            pushed_hwnds.append(int(hwnd))
-        return True
 
-    user32.EnumWindows(_cb, 0)
+def _verify_tree_windows(
+    target_pids: set[int], main_hwnd: int, fg_before: int, diag: dict[str, Any],
+) -> None:
+    """Independently read the final desktop after all RPCs, including newly shown siblings."""
+    u = _window_api()
+    fg, fg_target, uncertain = _foreground_state(u, target_pids, fg_before)
+    windows = _tree_windows(u, target_pids)
+    windows = {h: w for h, w in windows.items() if h == main_hwnd or not _native_cloak(u, h)}
+    # GetWindow(GW_HWNDPREV) reads actual Z order. A changing window
+    # chain must not trap the host or yield a successful verification.
+    above = set()
+    if fg and not uncertain and not fg_target:
+        prev = fg
+        while prev:
+            prev = int(u.GetWindow(prev, _GW_HWNDPREV) or 0)
+            if prev in above or prev == fg:
+                uncertain = True
+                break
+            if prev:
+                above.add(prev)
+    missed = sorted(windows.keys() - set(diag["pushed_hwnds"]))
+    topmost = [h for h in windows if _topmost(u, h)]
+    # The shell desktop can be foreground yet sit below every application.
+    # A verified app-cloaked surface cannot cover it, even in that Z band.
+    covering = sorted(h for h in windows.keys() & above if not _native_cloak(u, h))
+    failed = set(diag["failed_hwnds"]) | set(missed) | set(topmost) | set(covering)
+    if not main_hwnd or main_hwnd not in windows:
+        failed.add(main_hwnd)
+    final_fg = _get_foreground_hwnd()
+    if final_fg != fg:
+        uncertain = True
+        fg_target = bool(final_fg and _window_pid(u, final_fg) in target_pids)
+    if diag["fg_restore_attempted"]:
+        diag["fg_restore_ok"] = not (fg_target or uncertain)
+    diag.update(
+        ok=not (failed or fg_target or uncertain),
+        failed_hwnds=sorted(failed), missed_hwnds=missed, topmost_hwnds=topmost,
+        above_foreground_hwnds=covering, fg_hwnd=final_fg, fg_still_target=fg_target,
+        fg_unconfirmed=uncertain,
+    )
 
-    fg_restore_attempted = False
-    fg_restore_ok = True
-    if restore_fg_hwnd and user32.IsWindow(wintypes.HWND(restore_fg_hwnd)):
-        cur_fg = int(user32.GetForegroundWindow() or 0)
-        if cur_fg and cur_fg != restore_fg_hwnd:
-            fg_pid = wintypes.DWORD(0)
-            user32.GetWindowThreadProcessId(wintypes.HWND(cur_fg), ctypes.byref(fg_pid))
-            if int(fg_pid.value) in target_pids:
-                rest_pid = wintypes.DWORD(0)
-                user32.GetWindowThreadProcessId(wintypes.HWND(restore_fg_hwnd), ctypes.byref(rest_pid))
-                if int(rest_pid.value) not in target_pids:
-                    fg_restore_attempted = True
-                    restored = bool(user32.SetForegroundWindow(wintypes.HWND(restore_fg_hwnd)))
-                    fg_restore_ok = restored and (int(user32.GetForegroundWindow() or 0) == restore_fg_hwnd)
-                    if not fg_restore_ok:
-                        restored = bool(user32.SetForegroundWindow(wintypes.HWND(restore_fg_hwnd)))
-                        fg_restore_ok = restored and (int(user32.GetForegroundWindow() or 0) == restore_fg_hwnd)
-    if diag is not None:
-        diag.update({
-            "pushed": pushed,
-            "pushed_hwnds": pushed_hwnds,
-            "fg_restore_attempted": fg_restore_attempted,
-            "fg_restore_ok": fg_restore_ok,
-        })
-    return pushed
+
+def _push_target_tree_windows_for_unocclude_bottom(
+    target_pid: int | None,
+    restore_fg_hwnd: int = 0,
+    *,
+    force_if_foreground: bool = False,
+    main_hwnd: int = 0,
+    before: dict[int, dict[str, Any]] | None = None,
+    owner: tuple[str, int | None] | None = None,
+) -> dict[str, Any]:
+    """Apply foreground protection before any host mutation, never after a focus transfer."""
+    diag = _window_diagnostics()
+    try:
+        if not target_pid or target_pid <= 0 or target_pid == os.getpid():
+            raise CaptureError("No valid target PID for window verification")
+        u = _window_api()
+        if not main_hwnd or _window_pid(u, main_hwnd) != target_pid:
+            raise CaptureError("Could not identify the target main HWND")
+        tree = set(_process_tree(target_pid)) - {os.getpid()}
+        with _window_state_lock(target_pid):
+            snapshot = _WindowSnapshot(target_pid)
+            if owner is not None:
+                if snapshot.windows and (snapshot.restore_request_id, snapshot.restore_session_id) != owner:
+                    raise CaptureError("Window snapshot ownership changed while awaiting start")
+                snapshot.restore_request_id, snapshot.restore_session_id = owner
+            _push_pid_windows_to_bottom(
+                tree, restore_fg_hwnd, sync_zorder=True, diag=diag,
+                snapshot=snapshot, main_hwnd=main_hwnd, protect_main=not force_if_foreground, before=before,
+            )
+        if not diag["skipped_foreground_main"] and not diag.get("error"):
+            tree.update(_process_tree(target_pid))
+            _verify_tree_windows(tree, main_hwnd, restore_fg_hwnd, diag)
+        diag.update(visible=bool(u.IsWindowVisible(main_hwnd)), iconic=bool(u.IsIconic(main_hwnd)),
+                    foreground=diag.get("fg_hwnd") == main_hwnd)
+    except (CaptureError, OSError, ValueError, KeyError, TypeError) as exc:
+        diag.update(ok=False, error=str(exc))
+    return diag
 
 
 def _is_status_session_active(st: dict[str, Any] | None) -> bool:
@@ -593,35 +1022,125 @@ def _is_status_audio_capturing(st: dict[str, Any] | None) -> bool:
     return False
 
 
-def _process_tree(root_pid: int) -> list[int]:
-    snap_rows = _iter_toolhelp_processes()
-    children: dict[int, list[int]] = {}
-    for pid, ppid, _exe in snap_rows:
-        children.setdefault(ppid, []).append(pid)
+def _claim_window_restore(pid: int | None, req: dict[str, Any], session_id: int | None) -> None:
+    """Claim prior sibling changes only after verifying the current session."""
+    if not pid or not _window_state_file(pid).is_file():
+        return
+    with _window_state_lock(pid):
+        snap = _WindowSnapshot(pid)
+        if not snap.windows:
+            return
+        # A newer start may have acquired this mutex after our status read.
+        if snap.restore_session_id is not None and (
+            not session_id or session_id < snap.restore_session_id
+            or (session_id == snap.restore_session_id and req["request_id"] != snap.restore_request_id)
+        ):
+            raise CaptureError("Window snapshot already belongs to a newer or different session")
+        # An empty request ID disables automatic restore. Keep the session
+        # high-water mark so a delayed older completion cannot reclaim it.
+        snap.restore_request_id = req["request_id"] if req["restore_window_on_stop"] else ""
+        snap.restore_session_id = session_id
+        snap.save()
 
+
+def _apply_session_windows(
+    pipe_name: str, target_pid: int | None, req: dict[str, Any], res: dict[str, Any],
+    fg_before: int, *, launched_background: bool, before: dict[int, dict[str, Any]],
+) -> None:
+    push = req["window_mode"] == "unocclude_bottom"
+    if not push and not (target_pid and _window_state_file(target_pid).is_file()):
+        return
+    owner = (req["request_id"], res.get("session_id"))
+
+    def checked_status(st: dict[str, Any]) -> dict[str, Any]:
+        if not owner[1] or (st.get("request_id"), st.get("session_id")) != owner:
+            raise CaptureError("Session changed before host window operation")
+        return st
+
+    # A successful start reply may already be obsolete. Reuse an actual
+    # terminal ACK, otherwise sample status once before claiming or pushing.
+    try:
+        current = checked_status(res if res.get("state") == "completed" else
+                                 pipe_rpc(pipe_name, {"op": "status"}, timeout_s=2.0))
+        _claim_window_restore(target_pid, req, owner[1])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise CaptureError(f"Could not persist window restore request: {exc}") from exc
+    if current.get("state") in ("completed", "failed", "idle", "draining") or current.get("recording") is False:
+        res.update(current)
+        if current.get("state") in ("completed", "failed", "idle"):
+            res["recording"] = False
+        if current.get("state") in ("failed", "idle"):
+            res["ok"] = False
+        if push:
+            res["host_window"] = {**_window_diagnostics(), "ok": True, "skipped_completed": True}
+        return
+    if not push:
+        return
+    if current.get("state") != "recording" or not current.get("ok"):
+        raise CaptureError("Cannot verify an active window session")
+
+    # start doesn't return an HWND. Query the SwapChain root without
+    # repeating WindowGuard's ApplyMode.
+    try:
+        wc = pipe_rpc(pipe_name, {"op": "window_ctl", "mode": "query"}, timeout_s=2.0)
+        if not wc.get("ok"):
+            raise CaptureError(f"window_ctl(query) failed: {wc}")
+        diag = _push_target_tree_windows_for_unocclude_bottom(
+            target_pid, fg_before, force_if_foreground=launched_background,
+            main_hwnd=int(wc.get("hwnd") or 0), before=before,
+            owner=owner if req["restore_window_on_stop"] else ("", owner[1]),
+        )
+    except (CaptureError, ValueError, TypeError) as exc:
+        res["host_window"] = {**_window_diagnostics(), "error": str(exc)}
+        raise CaptureError("host_window_verification_failed") from exc
+    res["host_window"] = diag
+    if not diag["ok"]:
+        # A one-frame capture may have restored its iconic main window
+        # during the push. Only a successful terminal reply for this owner
+        # supersedes the failed readback. Keep the diagnostics for callers.
+        try:
+            final = checked_status(pipe_rpc(pipe_name, {"op": "status"}, timeout_s=2.0))
+        except CaptureError as exc:
+            diag["status_error"] = str(exc)
+        else:
+            if final.get("state") == "completed" and final.get("ok") is True and not final.get("recording"):
+                res.update(final)
+                res["recording"] = False
+                diag.update(ok=True, skipped_completed=True, completed_during_push=True)
+                return
+        raise CaptureError("host_window_verification_failed")
+
+
+def _process_created(pid: int) -> int | None:
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
 
-    def created(pid: int) -> int | None:
-        process = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not process:
-            return None
-        times = [wintypes.FILETIME() for _ in range(4)]
-        try:
-            if k32.GetProcessTimes(wintypes.HANDLE(process), *(ctypes.byref(t) for t in times)):
-                return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
-        finally:
-            k32.CloseHandle(wintypes.HANDLE(process))
+    process = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not process:
         return None
+    times = [wintypes.FILETIME() for _ in range(4)]
+    try:
+        if k32.GetProcessTimes(wintypes.HANDLE(process), *(ctypes.byref(t) for t in times)):
+            return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(process))
+    return None
+
+
+def _process_tree(root_pid: int) -> list[int]:
+    snap_rows = _iter_toolhelp_processes()
+    children: dict[int, list[int]] = {}
+    for pid, ppid, _exe in snap_rows:
+        children.setdefault(ppid, []).append(pid)
 
     result = [root_pid]
-    births = {root_pid: created(root_pid)}
+    births = {root_pid: _process_created(root_pid)}
     for parent in result:
         for child in children.get(parent, ()):
-            birth = created(child)
+            birth = _process_created(child)
             # An orphan's numeric ParentProcessId may have been reassigned since it was born.
             if child not in births and birth is not None and births[parent] is not None and birth >= births[parent]:
                 births[child] = birth
@@ -1107,6 +1626,57 @@ def _extract_pid_from_pipe(pipe_name: str) -> int | None:
     return None
 
 
+def _expand_ue_basedir(arguments: str) -> str:
+    """Give UE the same directory spelling as the native launcher.
+
+    A short path can open the executable just fine yet break lookups of
+    packaged resources under the long mount root. Leave unrelated arguments
+    (including quoted console commands), junctions and relative paths alone.
+    """
+    def expand(match: re.Match[str]) -> str:
+        token = match.group()
+        # list2cmdline can quote the entire argument. Only unwrap for matching
+        # so non-target tokens and unresolved paths retain their exact spelling.
+        arg = token[1:-1] if token.startswith('"') and token.endswith('"') else token
+        key, sep, value = arg.partition("=")
+        if not sep or key.lower() != "-basedir" or "~" not in value:
+            return token
+        path = value[1:-1] if value.startswith('"') and value.endswith('"') else value
+        if not os.path.isabs(path) or '"' in path:
+            return token
+        get_long = ctypes.WinDLL("kernel32", use_last_error=True).GetLongPathNameW
+        get_long.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_long.restype = wintypes.DWORD
+        buf = ctypes.create_unicode_buffer(32768)
+        n = get_long(path, buf, len(buf))
+        if not 0 < n < len(buf) or buf.value == path:
+            return token
+        # Avoid a backslash escaping the closing quote in Windows argv.
+        expanded = buf.value.rstrip("\\")
+        if expanded != buf.value:
+            expanded += "/"
+        return f'{key}="{expanded}"'
+
+    return re.sub(r'(?:[^\s"]|"(?:\\.|[^"\\])*")+', expand, arguments)
+
+
+def _late_launch_pipe(root_pid: int, seen_pids: set[int]) -> str | None:
+    """Give a still-initializing background guard one bounded chance to disarm."""
+    # One shared budget for the launch tree. Never auto-discover an unrelated
+    # session or wait for a SwapChain just to issue window_ctl(restore).
+    candidates = [root_pid, *sorted(seen_pids - {root_pid})]
+    deadline = time.monotonic() + 1.0
+    while True:
+        for pid in candidates:
+            pipe = rf"\\.\pipe\{_CAPTURE_PIPE_PREFIX}{pid}"
+            if _pipe_exists_fast(pipe):
+                return pipe
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(0.05, remaining))
+
+
 def launch_ue_game(
     exe_path: str,
     launch_args: str,
@@ -1120,13 +1690,17 @@ def launch_ue_game(
     mute_snapshot: dict[tuple[str, str, int], bool] | None = None,
     audio_backend: Any = None,
 ) -> tuple[str, int]:
-    """Parameterized game launch (`background` pushes windows to HWND_BOTTOM without focus steal, or `foreground`)."""
+    """Background launch arms the in-process window guard before the first swap chain."""
     exe = Path(exe_path)
     if not exe.is_file():
         raise CaptureError(f"Executable not found: {exe_path}")
-    extra = shlex.split(launch_args, posix=False) if launch_args else []
+    # UE parses GetCommandLineW directly. Splitting and quoting again changes
+    # -key="value with spaces" and even embeds literal quotes in the value.
+    command = subprocess.list2cmdline([str(exe)])
+    if launch_args:
+        command += " " + _expand_ue_basedir(launch_args)
     if no_sound and not _has_nosound_flag(launch_args):
-        extra.append("-nosound")
+        command += " -nosound"
 
     env = os.environ.copy()
     eff_app_id = (steam_app_id or "").strip() or _detect_steam_app_id_for_exe(exe)
@@ -1138,10 +1712,11 @@ def launch_ue_game(
     fg_before = _get_foreground_hwnd() if mode == "background" else 0
     si = subprocess.STARTUPINFO()
     if mode == "background":
+        env["UECAP_BACKGROUND"] = "1"
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = SW_SHOWNOACTIVATE
+        si.wShowWindow = subprocess.SW_HIDE
     proc = subprocess.Popen(
-        [str(exe), *extra],
+        command,
         cwd=str(exe.parent),
         env=env,
         startupinfo=si,
@@ -1151,6 +1726,9 @@ def launch_ue_game(
     apply_boot_mute = bool(mute_boot or mute_until_record)
     active_mute_snap = mute_snapshot if mute_snapshot is not None else ({} if apply_boot_mute else None)
     seen_tree_pids: set[int] = {proc.pid}
+    pending_windows: dict[int, dict[str, Any]] = {}
+    window_snapshot = None
+    native_sticky_pipe: str | None = None
     last_mute_err: Exception | None = None
     deadline = time.monotonic() + wait_pipe_s
     try:
@@ -1158,7 +1736,7 @@ def launch_ue_game(
             tree_pids = _process_tree(proc.pid)
             seen_tree_pids.update(tree_pids)
             if mode == "background":
-                _push_pid_windows_to_bottom(seen_tree_pids, fg_before)
+                _push_pid_windows_to_bottom(seen_tree_pids, fg_before, pending=pending_windows)
             if apply_boot_mute:
                 try:
                     set_process_audio_mute(
@@ -1171,6 +1749,10 @@ def launch_ue_game(
                 p_name = rf"\\.\pipe\{_CAPTURE_PIPE_PREFIX}{cpid}"
                 if not _pipe_exists_fast(p_name):
                     continue
+                if mode == "background":
+                    # The launch guard is live before a swap chain exists.
+                    # A boot timeout or a lost arm reply also needs rollback.
+                    native_sticky_pipe = p_name
                 try:
                     st = pipe_rpc(p_name, {"op": "status"}, timeout_s=0.6)
                 except Exception:
@@ -1179,58 +1761,86 @@ def launch_ue_game(
                     if apply_boot_mute and last_mute_err is not None:
                         raise CaptureError(f"Boot audio mute failed: {last_mute_err}")
                     if mode == "background":
-                        last_win_err = "Background launch window verification did not complete before timeout"
                         while True:
+                            seen_tree_pids.update(_process_tree(proc.pid))
+                            u = _window_api()
+                            before = {h: _placement(u, h, p, cls)
+                                      for h, (p, cls) in _tree_windows(u, seen_tree_pids).items()}
                             wc_res = pipe_rpc(
                                 p_name,
-                                {"op": "window_ctl", "mode": "unocclude_bottom", "force_if_foreground": True},
+                                {
+                                    "op": "window_ctl",
+                                    "mode": "unocclude_bottom",
+                                    "force_if_foreground": True,
+                                    "sticky": True,
+                                    "include_siblings": True,
+                                    "restore_fg_hwnd": int(fg_before or 0),
+                                },
                                 timeout_s=2.0,
                             )
-                            if not wc_res.get("ok"):
+                            main_hwnd = int(wc_res.get("hwnd") or 0)
+                            if main_hwnd:
+                                if window_snapshot is None:
+                                    window_snapshot = _WindowSnapshot(cpid)
+                                window_snapshot.bind(main_hwnd, pending_windows)
+                            if not wc_res.get("ok") or not main_hwnd:
                                 raise CaptureError(
                                     f"Background launch window_ctl(unocclude_bottom) failed: {wc_res}"
                                 )
-                            push_diag: dict[str, Any] = {}
+                            seen_tree_pids.update(_process_tree(proc.pid))
+                            push_diag = _window_diagnostics()
                             pushed_sync = _push_pid_windows_to_bottom(
-                                seen_tree_pids, fg_before, sync_zorder=True, diag=push_diag
+                                seen_tree_pids, fg_before, sync_zorder=True, diag=push_diag,
+                                snapshot=window_snapshot, main_hwnd=main_hwnd, before=before,
                             )
                             wc_q = pipe_rpc(p_name, {"op": "window_ctl", "mode": "query"}, timeout_s=1.0)
                             win_visible_ok = (wc_q.get("visible") is True) and not bool(wc_q.get("iconic"))
-                            target_hwnd = int(wc_q.get("hwnd") or wc_res.get("hwnd") or 0)
-                            pushed_hwnds = push_diag.get("pushed_hwnds")
-                            target_hwnd_pushed = (
-                                True
-                                if not isinstance(pushed_hwnds, (list, set, tuple)) or target_hwnd <= 0
-                                else (target_hwnd in pushed_hwnds)
-                            )
-                            zorder_confirmed = (pushed_sync > 0) and target_hwnd_pushed
-                            fg_still_target = bool(wc_q.get("foreground")) or bool(
-                                fg_before and _is_pid_foreground(seen_tree_pids)
-                            )
-                            fg_restore_failed = bool(push_diag.get("fg_restore_attempted")) and not bool(
-                                push_diag.get("fg_restore_ok")
-                            )
-                            if (
-                                wc_q.get("ok")
-                                and win_visible_ok
-                                and zorder_confirmed
-                                and not fg_still_target
-                                and not fg_restore_failed
-                            ):
+                            target_hwnd = int(wc_q.get("hwnd") or main_hwnd)
+                            seen_tree_pids.update(_process_tree(proc.pid))
+                            if cpid != proc.pid:
+                                seen_tree_pids.update(_process_tree(cpid))
+                            _verify_tree_windows(seen_tree_pids, target_hwnd, fg_before, push_diag)
+                            fg_still_target = bool(wc_q.get("foreground")) or push_diag["fg_still_target"]
+                            if (wc_q.get("ok") and win_visible_ok and target_hwnd == main_hwnd
+                                    and wc_q.get("cloaked", True) and wc_q.get("sticky_bottom", True)
+                                    and pushed_sync > 0 and push_diag["ok"] and not fg_still_target):
                                 return p_name, cpid
                             last_win_err = (
                                 "Background launch failed window verification "
-                                f"(visible={win_visible_ok}, pushed_sync={pushed_sync}, wc_res={wc_res}, wc_q={wc_q}, push_diag={push_diag})"
+                                f"(visible={win_visible_ok}, pushed_sync={pushed_sync}, fg_still_target={fg_still_target}, "
+                                f"wc_res={wc_res}, wc_q={wc_q}, push_diag={push_diag})"
                             )
                             if time.monotonic() >= deadline:
                                 raise CaptureError(last_win_err)
                             time.sleep(0.1)
-                            tree_pids = _process_tree(proc.pid)
-                            seen_tree_pids.update(tree_pids)
                     return p_name, cpid
             time.sleep(0.15)
-        raise CaptureError(f"Launched {exe_path} (PID {proc.pid}) but UECapture pipe did not report an active SwapChain within {wait_pipe_s}s.")
+        raise CaptureError(f"UECapture pipe did not report an active SwapChain for launch PID {proc.pid} within {wait_pipe_s}s.")
     except Exception as exc:
+        if mode == "background":
+            try:
+                if not native_sticky_pipe:
+                    native_sticky_pipe = _late_launch_pipe(proc.pid, seen_tree_pids)
+                if native_sticky_pipe:
+                    restored_native = pipe_rpc(native_sticky_pipe, {"op": "window_ctl", "mode": "restore"}, timeout_s=2.0)
+                    if restored_native.get("sticky_bottom") or (restored_native.get("found") and not restored_native.get("ok")):
+                        exc = CaptureError(f"{exc}. Native window rollback incomplete: {restored_native}")
+            except Exception as restore_exc:
+                exc = CaptureError(f"{exc}. Native window rollback failed: {restore_exc}")
+        if window_snapshot is None and pending_windows:
+            # No pipe HWND was ever identified. A target console can still
+            # be unminimized safely without guessing which GUI is the game.
+            consoles = {h: w for h, w in pending_windows.items() if w["class"] == "ConsoleWindowClass"}
+            if consoles:
+                window_snapshot = _WindowSnapshot(proc.pid)
+                window_snapshot.windows = consoles
+        if window_snapshot is not None and window_snapshot.windows:
+            try:
+                restored = window_snapshot.restore()
+                if not restored["ok"]:
+                    exc = CaptureError(f"{exc}. Window rollback incomplete: {restored}")
+            except (CaptureError, OSError) as restore_exc:
+                exc = CaptureError(f"{exc}. Window rollback failed: {restore_exc}")
         if apply_boot_mute and active_mute_snap:
             try:
                 restore_process_audio_mute(
@@ -1239,10 +1849,19 @@ def launch_ue_game(
                 active_mute_snap.clear()
             except CaptureError as rest_exc:
                 snap_path = _save_mute_snapshot_file(proc.pid, active_mute_snap)
-                raise CaptureError(
+                exc = CaptureError(
                     f"{exc}; ALSO failed to restore boot audio mute (snapshot preserved at {snap_path}): {rest_exc}"
-                ) from exc
-        raise
+                )
+        if mode == "background":
+            restore_pid = _extract_pid_from_pipe(native_sticky_pipe or "") or proc.pid
+            raise CaptureError(
+                f"{exc}\nPID {restore_pid} may still be initializing with its windows hidden in the background. "
+                "If still hidden once the pipe is ready, run this command from the repository root.\n"
+                f"python -X utf8 host/uecap_agent.py --pid {restore_pid} window-ctl --mode restore"
+            ) from exc
+        if isinstance(exc, (OSError, ValueError, KeyError, TypeError)):
+            raise CaptureError(f"Background launch failed: {exc}") from exc
+        raise exc
 
 
 def _default_rpc_timeout_s(payload: dict[str, Any]) -> float:
@@ -2511,6 +3130,7 @@ def main(argv: list[str] | None = None) -> int:
         pipe_name = ""
         target_pid: int | None = None
         keep_mute_for_session = False
+        launched_background = False
         boot_mute_applied_in_launch = False
         mute_loaded_from_disk = False
         prior_snap: dict[tuple[str, str, int], bool] = {}
@@ -2539,6 +3159,7 @@ def main(argv: list[str] | None = None) -> int:
                     mute_snapshot=mute_snapshot,
                 )
                 target_pid = launched_pid
+                launched_background = ns.launch_mode == "background"
                 boot_mute_applied_in_launch = bool(ns.mute_boot or ns.mute_until_record)
             else:
                 pipe_name, proc_info = resolve_pipe(ns.pid, ns.pipe)
@@ -2599,10 +3220,37 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(pipe_rpc(pipe_name, {"op": "probe_encoders"}, timeout_s=20.0), indent=2, ensure_ascii=False))
                 session_rc = 0
             elif ns.cmd == "window-ctl":
+                before = _before_window_rpc(target_pid) if ns.mode == "unocclude_bottom" else {}
+                fg_before_wc = _get_foreground_hwnd() if ns.mode == "unocclude_bottom" else 0
                 win_req: dict[str, Any] = {"op": "window_ctl", "mode": ns.mode}
                 if ns.force_if_foreground:
                     win_req["force_if_foreground"] = True
-                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, win_req))
+                if ns.mode == "unocclude_bottom":
+                    win_req["sticky"] = True
+                    win_req["include_siblings"] = bool(ns.force_if_foreground)
+                    if fg_before_wc:
+                        win_req["restore_fg_hwnd"] = int(fg_before_wc)
+                elif ns.mode == "keep":
+                    win_req["sticky"] = False
+                wc_res = pipe_rpc(pipe_name, win_req)
+                if ns.mode == "unocclude_bottom" and wc_res.get("ok"):
+                    host_window = _push_target_tree_windows_for_unocclude_bottom(
+                        target_pid, fg_before_wc, force_if_foreground=ns.force_if_foreground,
+                        main_hwnd=int(wc_res.get("hwnd") or 0), before=before,
+                    )
+                    wc_res["host_window"] = host_window
+                    for key in ("foreground", "visible", "iconic"):
+                        if key in host_window:
+                            wc_res[key] = host_window[key]
+                    if not host_window["ok"]:
+                        wc_res.update(ok=False, error="host_window_verification_failed")
+                elif ns.mode == "restore":
+                    wc_res["host_window_restore"] = _restore_host_windows(
+                        target_pid, main_hwnd=int(wc_res.get("hwnd") or 0),
+                    )
+                    if not wc_res["host_window_restore"]["ok"]:
+                        wc_res.update(ok=False, error="host_window_restore_failed")
+                session_rc = _emit_rpc_result(wc_res)
             elif ns.cmd == "camera-status":
                 session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "camera_status"}))
             elif ns.cmd == "camera-ctl":
@@ -2796,6 +3444,8 @@ def main(argv: list[str] | None = None) -> int:
                 if ns.sequence_ranges_json:
                     req["sequence_playback_ranges"] = json.loads(ns.sequence_ranges_json)
 
+                before = _before_window_rpc(target_pid) if ns.window_mode == "unocclude_bottom" else {}
+                fg_before_start = _get_foreground_hwnd() if ns.window_mode == "unocclude_bottom" else 0
                 req_id = req["request_id"]
                 try:
                     res = pipe_rpc(pipe_name, req, timeout_s=ns.start_timeout)
@@ -2872,7 +3522,7 @@ def main(argv: list[str] | None = None) -> int:
                                     if time.monotonic() >= deadline:
                                         raise
                                     continue
-                                if res.get("session_id") != sid:
+                                if res.get("session_id") != sid or res.get("request_id", req_id) != req_id:
                                     raise CaptureError(f"Session {sid} changed while awaiting GameThread acknowledgement")
                             if res.get("state") not in ("recording", "completed"):
                                 raise CaptureError(
@@ -2889,22 +3539,27 @@ def main(argv: list[str] | None = None) -> int:
                                 mute_loaded_from_disk = False
                             unmuted_for_record = False
 
+                        _apply_session_windows(
+                            pipe_name, target_pid, req, res, fg_before_start,
+                            launched_background=launched_background, before=before,
+                        )
                         if ns.cmd == "start":
+                            if ns.restore_window and res.get("state") in ("completed", "failed", "idle"):
+                                _finish_window_restore(target_pid, res, expected_owner=(req_id, owned_sid))
                             if mute_snapshot and target_pid:
                                 _save_mute_snapshot_file(target_pid, mute_snapshot)
                                 keep_mute_for_session = True
-                            print(json.dumps(res, indent=2, ensure_ascii=False))
                             owned_session_needs_abort = False
-                            session_rc = 0
+                            session_rc = _emit_rpc_result(res)
                         else:
                             expected_sid = res.get("session_id")
                             expected_wall = max(30.0, (ns.duration or (ns.max_frames / max(1.0, ns.fps)) or 10.0) * 15.0)
                             deadline = time.monotonic() + expected_wall
-                            final_st: dict[str, Any] = {}
+                            final_st = res
                             while time.monotonic() < deadline:
-                                final_st = pipe_rpc(pipe_name, {"op": "wait", "timeout_ms": 2000}, timeout_s=6.0)
                                 if not final_st.get("recording") and final_st.get("state") in ("completed", "failed", "idle"):
                                     break
+                                final_st = pipe_rpc(pipe_name, {"op": "wait", "timeout_ms": 2000}, timeout_s=6.0)
                             if final_st.get("recording"):
                                 stop_req: dict[str, Any] = {
                                     "op": "stop",
@@ -2916,12 +3571,29 @@ def main(argv: list[str] | None = None) -> int:
                                 final_st = pipe_rpc(pipe_name, stop_req, timeout_s=55.0)
                             if not final_st.get("recording"):
                                 owned_session_needs_abort = False
-                    except BaseException:
-                        if owned_session_needs_abort:
-                            _stop_owned_session_best_effort(pipe_name, req_id, owned_sid)
-                        raise
+                    except BaseException as exc:
+                        if not owned_session_needs_abort:
+                            raise
+                        cleanup = _stop_owned_session_best_effort(pipe_name, req_id, owned_sid)
+                        failure = {"ok": False, "error": str(exc), "request_id": req_id,
+                                   "session_id": owned_sid, "cleanup": cleanup}
+                        if "host_window" in res:
+                            failure["host_window"] = res["host_window"]
+                        if cleanup["stopped"]:
+                            failure.update(recording=False, state=cleanup["status"].get("state"))
+                            if ns.restore_window:
+                                failure["host_window_restore"] = _restore_host_windows(
+                                    target_pid, cleanup["status"], expected_owner=(req_id, owned_sid),
+                                )
+                        if not isinstance(exc, CaptureError) or not ("host_window" in res or ns.restore_window):
+                            raise
+                        session_rc = _emit_rpc_result(failure)
 
-                    if ns.cmd == "record":
+                    if ns.cmd == "record" and session_rc is None:
+                        if "host_window" in res:
+                            final_st["host_window"] = res["host_window"]
+                        if ns.restore_window and final_st.get("session_id") == expected_sid:
+                            _finish_window_restore(target_pid, final_st, expected_owner=(req_id, owned_sid))
                         probe_res = probe_video_file(out_abs)
                         final_st["ffprobe"] = probe_res
                         valid, v_err = _verify_completed_session(final_st, expected_sid, out_abs, min_mtime_ns=start_Floor_ns)
@@ -3039,6 +3711,7 @@ def main(argv: list[str] | None = None) -> int:
         if ns.cmd == "stop":
             stop_ms = max(100, int(ns.timeout * 1000))
             st = pipe_rpc(pipe_name, {"op": "stop", "timeout_ms": stop_ms}, timeout_s=max(55.0, ns.timeout + 25.0))
+            _finish_window_restore(target_pid, st)
             if ns.restore_mute and target_pid:
                 snap = _load_mute_snapshot_file(target_pid)
                 if snap:
@@ -3073,6 +3746,7 @@ def main(argv: list[str] | None = None) -> int:
                 st = pipe_rpc(pipe_name, {"op": "wait", "timeout_ms": 2000}, timeout_s=6.0)
                 if not st.get("recording") and st.get("state") in ("completed", "failed", "idle"):
                     break
+            _finish_window_restore(target_pid, st)
             out_p = st.get("output_path")
             probe_res = None
             if out_p and not st.get("recording"):

@@ -23,13 +23,16 @@
 
 ---
 
+> [!TIP]
+> **专为 AI Agent 自动化与高画质虚幻引擎采集打造的两大核心特色：**
+> - **AI Agent 后台操控、零打扰不抢占原生窗口**：支持由 AI Agent 或 CLI 脚本全程冷启动、操控并录制虚幻引擎游戏，无需打断日常桌面操作——通过进程内 DWM 隐藏、激活拦截与任务栏按钮抑制，使游戏主窗与调试窗在后台静默运行，不抢占前台焦点、不弹出覆盖桌面、不占用任务栏（需要可见时可通过显式 `restore` 无损还原）。
+> - **确定性慢渲染与快渲染（`1–240 FPS`）**：将 GameThread 仿真步进与画面呈现锁步，实现慢渲染（笔记本或中端显卡在显存足够且游戏能创建目标主 SwapChain 的前提下——如 4K 显示输出、NVIDIA DSR / AMD VSR、4K 虚拟显示器或超桌面尺寸窗口——也可录出丝滑原生 4K 或更高画质成片）与快渲染（轻负载批量采集超实时加速出片）。
+
 > [!IMPORTANT]
 > **加载方式说明**：**UECapture 是一个进程内纯 C++ DLL（`Mods/UECapture/dlls/main.dll`）**，并非独立运行的桌面录屏软件。
 > - **推荐（`Level 2` 全功能）**：通过 **16 槽 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) v3 开发/实验版或 v4.0+** 加载（需同时通过反射符号校验与回调注册），以启用内置的 GameThread 慢渲染/快渲染锁步（`engine_capture_options`）、镜头（`camera_ctl`）与序列（`sequence_ctl`）反射控制。
 > - **兼容回退（`Level 1` 仅采集）**：官方 10 槽 RE-UE4SS `v3.0.1`（或缺少反射导出符号的 16 槽构建）会降级至 `Level 1`，提供 DXGI SwapChain 视频与音频采集，不启用 GameThread 反射。
 > - **通过自定义插件 / 代理 DLL 调用独立 C 接口（`bridge_level = 0`）**：`main.dll` 静态导入表不耦合 `UE4SS.dll`，其他具备同等进程内加载能力的 x64 自定义插件或代理 DLL 也可直接加载并用于**独立 DXGI 画面/音频采集与 RPC**（见下文 [方式三：独立 C 接口](#方式三通过自定义插件--代理-dll-加载独立-c-接口bridge_level--0)；独立 C 入口不会装配内置 UE4SS `Level 2` 反射桥）。
-
-> **让你的笔记本或中端显卡也能录制原生 4K（乃至更高规格）高画质、目标帧率 `1–240 FPS` 的虚幻引擎成片（只要显存足够）；也能在轻负载场景下以高于实时的速率批量出片。**
 
 与只能被动跟随现实墙钟抓屏的外部录屏软件不同，**UECapture** 运行在 UE4/UE5 进程内部：在激活 `Level 2` RE-UE4SS 宿主并启用 `--pacing game_tick` 时，可将固定步长仿真（`FixedFrameRate`）、RHI 画面呈现与确定性虚拟音频（`virtual_wasapi`）绑定为可控管线，无需游戏源码或 `.pdb` 符号即可服务已发行的虚幻作品。
 
@@ -44,6 +47,7 @@
 - [尚未解决的问题与能力边界](#尚未解决的问题与能力边界)
 - [典型调用方式与命令示例](#典型调用方式与命令示例)
   - [后台无抢焦启动与录屏规范（自动化与 Agent 推荐）](#1-后台无抢焦启动与录屏规范自动化与-agent-推荐)
+  - [分辨率与零售控制台参数](#分辨率与零售控制台参数)
 - [直接通过命名管道 JSON RPC 调用](#直接通过命名管道-json-rpc-调用)
 - [源码编译与离线门禁校验](#源码编译与离线门禁校验)
 - [开源协议与第三方声明](#开源协议与第三方声明)
@@ -68,7 +72,7 @@
 指向目标游戏根目录或 `ue4ss` 目录执行 `deploy.ps1`：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameOrUe4ssDir "C:\Games\MyUE5Game"
+powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameOrUe4ssDir "<GameOrUE4SSDirectory>"
 ```
 
 脚本会自动完成：
@@ -138,7 +142,7 @@ python -X utf8 .\host\uecap_agent.py status
 - **HDR10 与 10-bit SDR 判定优先级**：严格按 `手动 --source-color-space → 已观测 SetColorSpace1 → 引擎 HDR 探测（可用时）→ 像素格式默认值` 判定。`--preserve-hdr10` 仅在源被判为 HDR10 且 10-bit 编码器成功启动时保留 ST.2084 PQ（`BT.2020`）（回读 10-bit 初始化失败可回落至 NV12 SDR）。
 
 ### 5. 后台非侵入自动化、导演控制与可逆 LIFO 还原
-- **后台拉起与窗口防遮挡**：`--launch-mode background` 不抢占前台焦点启动游戏；`--window-mode unocclude_bottom` 执行 `SW_SHOWNOACTIVATE` + `HWND_BOTTOM`（注意 `HWND_BOTTOM` 本身无法保证不被最大化前台窗口遮挡，建议在 `Level 2` 会话中结合 `t.IdleWhenNotForeground=0`）。
+- **后台启动与窗口控制。** 使用配套 CLI 和 DLL，以 `--launch-mode background --exe <path>` 启动。DLL 通过 DWM 隐藏游戏和调试窗口，游戏仍可提交画面。插件在首次显窗前抑制任务栏按钮，显式还原时恢复原有任务栏样式位。附加时若主窗已在前台，`--window-mode unocclude_bottom` 会跳过整棵树。Level 2 会话可设置 `t.IdleWhenNotForeground=0` 以减少后台限帧。
 - **镜头与 Sequencer 导演控制（`Level 2`）**：支持 `tripod`（自带防切镜）、`wide`、`fixed`、`follow`、分段关键帧插值与可选 `ease` 缓动，以及 `LevelSequence` 的 `[start_frame, end_frame)` 区间裁剪（通过 `filter` / `sequence` / `actor_name` / `asset_name` 匹配，同时作用于当前匹配播放器及开启 `on_new_play: true` 后的后续播放）。会话级 `--camera-ctl-json` / `--sequence-ranges-json` 随会话结束自动还原；独立 `camera-ctl` / `sequence-ctl` 覆盖持续至显式还原。
 - **可逆 LIFO 状态还原**：在游戏主线程仍在线时，停录或 `restore-all` 按 LIFO 顺序还原 EngineGT 与镜头/序列覆盖（`restore-all` 返回镜头与序列状态并在未完全还原时报错 `restore_all_incomplete`；会话级的 `host_restored`、`engine_restore_pending`、`camseq_restore_failed` 可通过 `status` 查看；`clear_camera_fade: "force_clear"` 可调用 `StopCameraFade` 并依赖改前可读反射字段回滚）。窗口状态与宿主保存的 WASAPI 进程静音分别由 `window-ctl --mode restore` 与 `mute-process --mode restore` 还原。
 
@@ -188,7 +192,7 @@ sequenceDiagram
 | **UE 5.4+ 满载录屏中段 `tick_delta=2` 合并跳帧** | `r.VSync=0` 且 `r.GTSyncType=0` 时，`r.OneFrameThreadLag=0` 仅等待 RenderThread，高负载尖峰下 RHIThread 滞后会合并 2 个逻辑 Tick。 | 在 `game_tick` 下启用 Layer-1 有界 `NotifyGameTick ↔ OnPresent` 追赶门控 + Layer-2 条件性 `r.GTSyncType=1` 防护。 |
 | **DLSS 帧生成 / FSR3 双队列抓屏异常** | Streamline（`sl.interposer`）与 FSR3 会在晚注入时引入双活跃 `DIRECT` 队列，朴素抓屏易误绑队列。 | 通过创建 / `ResizeBuffers1` / 实时 `Present` 见证锁定真实呈现队列，无法安全证明时显式报 `ambiguous_multi_active_direct_queues`。 |
 | **Windows 开启 HDR 下 10-bit SDR 录暗发灰** | 许多游戏在 HDR 桌面下创建 `R10G10B10A2_UNORM` 却输出 SDR，仅按像素格式猜测会误套 PQ 曲线。 | 按 `显式参数 → SetColorSpace1 → 引擎 HDR 探测 → 格式默认值` 优先级判定，再结合 `--preserve-hdr10` 请求 PQ 直通。 |
-| **后台录屏停帧或抢占桌面焦点** | 窗口被遮挡或最小化会触发 `DXGI_STATUS_OCCLUDED` 与引擎后台限帧。 | `--launch-mode background` + `--window-mode unocclude_bottom` + `t.IdleWhenNotForeground=0` 避免抢焦点并维持后台渲染。 |
+| **后台录屏停帧或抢占桌面焦点** | 窗口被遮挡或最小化会触发 `DXGI_STATUS_OCCLUDED` 与引擎后台限帧。 | 用 `--launch-mode background --exe <path>` 启动。附加时使用 `--window-mode unocclude_bottom` 后检查 `host_window`。后台渲染可设置 `t.IdleWhenNotForeground=0`。 |
 | **停录后游戏画质/镜头残留污染** | 手动改分辨率、锁镜头或关 HUD 后容易留下脏状态。 | 游戏主线程在线时通过 LIFO 撤销栈按逆序还原引擎与导演覆盖，并用 `host_restored` / `engine_restore_pending` 显式回报。 |
 
 ---
@@ -213,6 +217,10 @@ UECapture 坚持**诚实遥测、不掩盖边界**原则。使用前请了解当
    - 极少数游戏自定义逻辑若绕过虚幻引擎时间步长、直接读取操作系统 `QueryPerformanceCounter` / `steady_clock`，在慢渲染期间仍会按现实墙钟推进。
 6. **HUD / 自定义 Slate 浮层**：
    - 采集点位于最终 SwapChain 后缓冲。请求 `hide_hud: true` 要求游戏存在可读的标准 `AHUD`（缺失或不可读会导致启动失败）；绕过 `AHUD::bShowHUD` 的自定义 Slate/UMG 界面仍会出现在画面中。
+7. **超桌面分辨率与零售控制台白名单**
+   - UECapture 采集游戏主 SwapChain，不创建离屏 `SceneCapture`。例如在 `2560×1600` 桌面上，`WindowedFullscreen` 通常跟随当前桌面尺寸，普通窗口也可能受游戏或窗口管理器的尺寸上限约束。要录原生 4K，请先选用支持的 4K 显示模式，或确认游戏支持超桌面窗口。UECapture 不修改系统桌面分辨率。
+   - 远程桌面自动调整分辨率时，桌面可能在 2K 和 4K 之间切换，触发 SwapChain 调整或重建。录制全程请固定桌面尺寸。若主 SwapChain 始终未达到请求尺寸，启动握手会以 `swapchain_res_pending` 失败。
+   - 部分 Shipping 版本会静默丢弃控制台命令。预设中的 Lumen 等可选调优项允许只读或钳制，预设必需项仍可能触发 `cvar_mismatch`。建议从[下方精简参数](#分辨率与零售控制台参数)开始，逐项增加覆盖设置。
 
 ---
 
@@ -225,19 +233,19 @@ UECapture 坚持**诚实遥测、不掩盖边界**原则。使用前请了解当
 
 ### 1. 后台无抢焦启动与录屏规范（自动化与 Agent 推荐）
 
-以下参数已在多款 UE4/UE5 发行版实机自动化录屏中交叉验证，适合无人值守脚本与 Agent 直接复用。
+以下流程适用于后台启动后再附加录制，也可将启动和录制合并为一条命令。
 
 #### 第一步：后台无抢焦启动（`--launch-mode background`）
 ```powershell
 python -X utf8 .\host\uecap_agent.py `
   --launch-mode background `
-  --exe "C:\Games\MyUEGame\MyGame\Binaries\Win64\MyGame-Win64-Shipping.exe" `
+  --exe "<GameRoot>\<Project>\Binaries\Win64\<Project>-Win64-Shipping.exe" `
   --launch-args "-Windowed -ResX=3840 -ResY=2160 -NoVSync" `
   --wait-pipe 120 `
   status
 ```
-- **直接指向 Shipping 主程序**：`--exe` 优先指向 `<Project>-Win64-Shipping.exe`，避免经由平台启动器壳程序（可能丢弃 `STARTUPINFO` 的 `SW_SHOWNOACTIVATE` 或触发平台确认弹窗）。Steam 作品补充 `--steam-app-id <AppId>`（或依赖自动检测 `steam_appid.txt`），即可在不重启客户端的情况下接入已运行的 Steam。
-- **窗口化参数与 `GameUserSettings.ini`**：建议传 `-Windowed -ResX=... -ResY=... -NoVSync`（若游戏忽略分辨率参数可追加 `-ForceRes`）。同时需留意游戏配置 `GameUserSettings.ini` 若保存了无边框全屏（`FullscreenMode=1`），即便传了 `-Windowed` 仍可能创建铺满整屏的 `WS_POPUP` 窗口并在 Z 序变动时遮挡桌面；无人值守后台录制建议设为真窗口化（`FullscreenMode=2`）。
+- **直接启动 Shipping 主程序。** 启动器可能丢弃 `SW_HIDE` 或在插件加载前自行弹窗。使用已运行的客户端时，可传 `--steam-app-id <AppId>` 或使用自动检测。将 UE 启动参数作为一整段字符串传入，含空格的值保留双引号，例如 `-basedir="<含空格的目录>\Binaries\Win64"`。宿主会展开可解析的 8.3 绝对基础目录，避免本地化内容缺失。
+- **复核实际后缓冲。** `-Windowed -ResX=... -ResY=... -NoVSync` 设置初始请求。游戏进入菜单后仍可能应用无边框和 HDR 设置，届时请复核 `swapchain_width`、`swapchain_height` 和 `swapchain_colorspace`。
 - **进程静音策略（单条命令 vs 多步会话）**：
   - *单条命令“启动并录制”*：纯视频可加 `--mute-boot`（启动与录制期静音，结束后自动还原）；需要录声音时将 `--mute-boot` 改为 `--mute-until-record` 并配合 `record ... --capture-audio`（启动期静音、开录前自动取消会话静音；确定性 `virtual_wasapi` 录制期默认仍会静默物理扬声器，除非显式传 `--no-suppress-speakers`）。
   - *多步会话（先 `status` 拉起、再准备场景、再多次 `record`/`start`）*：注意在独立 `status` 子命令上使用 `--mute-boot` 会在 `status` 退出时立刻还原静音。若需跨命令持续保持安静：纯视频多步会话可在启动时加 `--no-sound`，或在启动后执行 `uecap_agent.py --pid <PID> mute-process --mode mute`（持续生效至 `mute-process --mode restore`）；需要录声音的多步会话禁止传 `--no-sound` / `-nosound`，启动后先用 `mute-process --mode mute` 静音准备场景，开录时传 `--mute-until-record` 或显式 `mute-process --mode unmute`，段间再 `mute-process --mode mute`，结束时 `mute-process --mode restore`。
@@ -265,11 +273,17 @@ python -X utf8 .\host\uecap_agent.py `
   *（纯视频录制直接去掉 `--capture-audio` 与 `--audio-*` 即可；本机仅运行单个 UE 游戏时 `--pid <PID>` 可省略。若需配合外部脚本触发或录制超长重负载慢镜头超过 `record` 约 15 倍墙钟等待上限，请改用 `start` + `wait`/`stop`。也可把第一步与第二步合并为单条命令，将 `--launch-mode background --exe ... --mute-until-record` 写在 `record` 之前。）*
 
 #### 后台自动化避坑红线
-1. **后台 `record` / `start` 勿传 `--restore-window`**：`--restore-window` 会在停录时还原窗口先前的 Z 序，可能把游戏窗口重新带回前台打断用户；仅在确实需要还原窗口时手动调用 `window-ctl --mode restore`。
-2. **禁止循环轮询 `window-ctl --mode unocclude_bottom --force-if-foreground`，也不要自写高频单窗口 `SetWindowPos` 定时器**：`window-ctl` 在命名管道 RPC 线程跨线程执行，带 `SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS`（返回 `zorder_applied: false`）且仅作用于主游戏句柄；单句柄定时器同样会漏压同进程树内的 UE4SS 调试/控制台副窗且不归还原前台焦点 `fg_before`。直接依赖启动期 `--launch-mode background` 与录制期 `--window-mode unocclude_bottom` 即可。
-3. **开启 UE4SS 调试窗时避免随意注入 `-NoSplash`，且切勿传入 `-UseFixedTimeStep`**：`-NoSplash` 可能让游戏 SwapChain 抢在晚创建的 UE4SS 副窗之前初始化，导致 `--launch-mode background` 提前返回而漏压副窗（按正常启动时序即可，无需通过改 `UE4SS-settings.ini` 关调试窗来规避）；`-UseFixedTimeStep` 会把 UE Shipping 锁死在 `1/30 s` 并破坏 `FixedFrameRate`。
+1. **按需还原窗口。** 连续后台录制时省略 `--restore-window`。可执行 `window-ctl --mode restore` 显式还原，或使用 `record --restore-window`。使用 `start --restore-window` 后，请用 CLI 的 `stop` 或 `wait` 为同一会话收尾。
+   - `uninstall_mod` 卸载 UE4SS 桥接层，为避免热重载时闪窗，可能保留进程级后台守卫。执行 `window-ctl --mode restore` 可显式撤防并恢复窗口和任务栏按钮。`uecap_shutdown()` 直接关闭采集管理器及其窗口守卫。
+   - 主窗仅由原生 `WindowGuard` 异步还原。它通过 `SWP_ASYNCWINDOWPOS` 调整 Z 序，通过 `ShowWindowAsync` 还原显示状态。CLI 只还原宿主压底或最小化过的副窗。宿主在原生 RPC 前采样副窗的原前驱，主窗 HWND 可作为定位参照，宿主不会对其执行还原。RPC 返回时原生请求可能仍在排队，主窗与副窗的跨进程 Z 序调整不具备原子性。
+   - 自动还原要求 `request_id` 和 `session_id` 同时匹配，录制中止后也遵循这一规则。若副窗隐藏或还原失败，`host_window_restore` 会报告失败，CLI 会保留该副窗及依赖它的窗口记录。副窗恢复可用后，请重试 `window-ctl --mode restore`。
+2. **每次操作只需一次窗口命令。** 持续生效的 `unocclude_bottom` 保持主窗可绘制并由 DWM 隐藏。跨线程压底为异步操作，会返回 `zorder_applied: false`。CLI 对进程树内其余符合条件的窗口压底，在 `host_window.cloaked_hwnds` 中列出已受保护的副窗，保留其原有位置。
+   - 普通附加时，若主窗已在前台，宿主会跳过**整棵树**，包括调试副窗。成功回包中的 `host_window.skipped_foreground_main: true` 表示窗口保留原位。省略 `--exe` 的 `--launch-mode background --pid <PID>` 也属于附加。仅在实际执行后台启动时，`start` / `record` 才会强制压底。`window-ctl` 可通过 `--force-if-foreground` 显式覆盖前台保护。
+   - 短录制可能在 `start` 返回 `recording` 后立刻结束。CLI 在压底前核对会话，若录制已结束则跳过压底并标记 `host_window.skipped_completed: true`。压底核验失败时，CLI 会再查一次状态。仅当同一会话已成功进入 `completed` 时，才按短录制完成处理，并标记 `completed_during_push: true`。
+   - `host_window` 会列出已压底、已最小化和失败的句柄及最终焦点状态。录制仍在进行时，除合法跳过外，压底失败或焦点仍在目标树内会使 CLI 返回 `ok: false` 和非零退出码，并请求停止本次会话。请避免循环轮询或使用单句柄定时器。
+3. **在当前活动桌面运行。** 后台启动时 DLL 防护同进程窗口的创建和激活，覆盖后续显窗及尺寸切换。其他进程或插件加载前出现的窗口仍取决于启动器。`window-ctl --mode restore` 解除防护并还原已保存的窗口状态，`window-ctl --mode keep` 解除防护并保留当前位置。独立的非活动 Windows 桌面可能触发 `DXGI_STATUS_OCCLUDED`。避免使用 `-UseFixedTimeStep`，它可能以固定的 1/30 秒步长覆盖 `FixedFrameRate`。
 4. **默认省略 `--clear-camera-fade`**：部分 UE Shipping 构建的 `PlayerCameraManager` 淡入淡出字段缺少 `UPROPERTY` 反射元数据，传 `true` / `assert_not_fading` 会直接拒绝启动；仅当过场或传送黑屏淡出实际影响画面时再按需传入 `--clear-camera-fade force_clear`。
-5. **按完整进程树校验后台无遮挡与音频状态**：不要只拿 `GetForegroundWindow() == <主游戏句柄>` 作为未抢焦依据；应确认当前前台窗口不属于目标进程树的**任何**窗口（含 UE4SS 调试窗/控制台）、目标进程树不存在盖在当前活动窗口之上的全屏无边框窗口，且录音频时遥测 `silent_due_to_session_mute` 为 `false`。
+5. **在进入菜单和录制期间核验。** 用 `window-ctl --mode query` 确认 `sticky_bottom` 与 `cloaked` 为真，同时 `visible: true`、`iconic: false`。检查 `total_presents` 持续增加、累计 `occluded_presents` 保持不变，且目标窗口均未取得前台。录音时确认 `silent_due_to_session_mute` 为假。
 
 ### 2. 环境体检与硬件编码器探测
 ```powershell
@@ -277,6 +291,26 @@ python -X utf8 .\host\uecap_agent.py doctor
 python -X utf8 .\host\uecap_agent.py status
 python -X utf8 .\host\uecap_agent.py probe
 ```
+
+#### 分辨率与零售控制台参数
+
+启用 `Level 2` 反射桥后，将 `engine_capture_options` 的内部对象传给 `--engine-opts-json`。若 Shipping 版本启用了零售控制台白名单，建议先在游戏菜单设置分辨率和帧率上限。以下纯视频示例沿用当前 SwapChain，申请 60 Hz 固定步长，省略画质预设。
+
+```powershell
+python -X utf8 .\host\uecap_agent.py record `
+  -o ".\captures\current_size.mp4" --pacing game_tick --fps 60 --duration 10 `
+  --engine-opts-json '{"fixed_fps":60,"strict_cvars":false}'
+```
+
+| 目标 | 参数与核对方式 |
+|---|---|
+| 指定游戏分辨率 | `"res_cmd":"r.SetRes 1920x1080w"` 请求窗口化。`wf` 表示无边框桌面全屏，`f` 表示全屏。若要单独请求 4K 窗口、跳过画质预设，可用 `{"fixed_fps":60,"res_cmd":"r.SetRes 3840x2160w"}`。 |
+| 沿用当前尺寸并使用 4K 预设 | `{"profile":"master_4k_native","set_res_4k":false,"fixed_fps":60}` 关闭预设默认的 `r.SetRes 3840x2160w` 请求。显式 `res_cmd` 优先，其他预设项仍生效。 |
+| 允许调优项被钳制 | `"strict_cvars":false` 放宽调用方 `cvars` 映射中符合条件的项。预设必需项和 `max_fps` 等专用参数仍须匹配。请求线程延迟或禁用插帧时仍严格核验。若 `t.MaxFPS` 被锁定，请省略 `max_fps` 和预设。 |
+| 确认原生 4K | 在录制过程中查询 `status`，确认 `swapchain_width=3840` 且 `swapchain_height=2160`。若还要求场景细节为原生 4K，请同时核对游戏内渲染比例、动态分辨率和超分设置。 |
+| 仅缩放成片 | 将 `"output_width":3840,"output_height":2160` 写在 `start` RPC 顶层，放在 `engine_capture_options` 之外。GPU 缩放路径对现有后缓冲重采样，低分辨率画面放大为 4K 文件不会增加原生场景细节。成片尺寸另查 `output_width` / `output_height`。 |
+
+反射桥在应用和还原时均先尝试控制台。调用失败或 `r.SetRes` 回读与目标模式不符时，尝试通过 `UGameUserSettings` 切换。若无法回读，且核验时 SwapChain 尺寸仍不符，反射桥会尝试一次反射切换，并在后续 Tick 再次核验实际尺寸。该路径调用 `ApplyResolutionSettings(false)`，随后恢复菜单缓存，不调用 `SaveSettings()`。若启动时显式启用了 `-SaveWinPos`，且反射调整分辨率时移动了窗口，UE 的窗口移动回调可能会将当前设置写入 `GameUserSettings.ini`。
 
 ### 3. 招牌慢渲染：原生 4K 60 FPS 高画质 + `Tier 1` 锁步音频直出成片
 需已激活的 UE4SS **`Level 2`**、`--pacing game_tick`、已观测到的可虚拟化 WASAPI 音频流（如 `AudioMixerXAudio2`），并通过 `r.OneFrameThreadLag=0` 回读与逐帧绑定校验：
@@ -350,6 +384,7 @@ Python 调用方推荐直接复用 `host/uecap_agent.py` 中的 `pipe_rpc`：
 
 ```python
 import time
+from pathlib import Path
 from host.uecap_agent import pipe_rpc
 
 PIPE = r"\\.\pipe\ue4ss_capture_12345"  # 替换为目标游戏 PID
@@ -359,7 +394,7 @@ assert st.get("capture_ready"), f"插件未就绪: {st}"
 
 start = pipe_rpc(PIPE, {
     "op": "start",
-    "output_path": r"C:\Captures\rpc_4k60.mp4",
+    "output_path": str(Path("rpc_4k60.mp4").resolve()),
     "fps": 60.0,
     "codec": "hevc",
     "pacing": "game_tick",

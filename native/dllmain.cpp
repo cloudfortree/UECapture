@@ -40,6 +40,7 @@ int CopyUtf8Reply(const std::string& resp, char* outBuf, int outBufCap) {
 extern "C" {
 
 UECAP_API void* start_mod(void) {
+    uecap::LaunchWindowScope launch;
     return uecap::Ue4ssBridge::Instance().StartMod(_ReturnAddress());
 }
 

@@ -135,6 +135,8 @@ public:
 
     // UGameUserSettings display mode snapshot & non-resolution settings (`ECVF_SetByGameSetting`)
     virtual bool ReadOriginalResCmd(void* gusCdo, std::string& outResCmd) = 0;
+    // Apply a normalized r.SetRes command without committing the user's menu settings.
+    virtual bool ApplyResolutionViaGus(void* gusCdo, const std::string& normalizedCmd) = 0;
     virtual bool ReadGameUserSettingCvar(void* gusCdo, const std::string& cvarName, double& outVal) {
         (void)gusCdo; (void)cvarName; (void)outVal;
         return false;
@@ -267,6 +269,8 @@ private:
         bool             wasDisabled = false;
     };
 
+    enum class ResolutionRoute { Console, UnverifiedConsole, GameSettings };
+
     struct EngineOverrideState {
         uint64_t                    applySeq            = 0;
         bool                        hadGe               = false;
@@ -280,6 +284,7 @@ private:
         std::vector<SavedCameraCut> origCameraCuts;
         std::string                 origResCmd;
         std::string                 activeSetResCmd;
+        ResolutionRoute             resolutionRoute = ResolutionRoute::Console;
         WeakObjectHandle            hud{};
         bool                        wasHudVisible       = true;
         CameraFadeSnapshot          cameraFade{};
@@ -371,6 +376,7 @@ private:
     bool IsLiveVramHeadroomTight(const LiveCaptureStatusSnapshot& st, const std::string& setResCmd);
 
     bool ParseOptionsJson(const std::string& json, ParsedEngineOptions& outOpts);
+    bool ApplyDisplayMode(void* ksl, void* worldCtx, void* pc, EngineOverrideState& state, bool restoring);
     bool PrepareDeterministicOnGameThread(const ParsedEngineOptions& opts, ActiveVerification& outVerify,
                                           bool& outTransientWorldUnavailable, std::string& outErr);
     bool VerifyActiveHandshake(int verifyTick, std::string& outReason);

@@ -1146,6 +1146,60 @@ bool TestCases1To11D_LiveDllWithMockHost(const std::filesystem::path& binDir, co
         host.execConsoleCmd(L"r.SetRes ");
     }
 
+    // The production bridge must change the live viewport while preserving a
+    // different, uncommitted menu mode. IntPoint X/Y offsets are still swapped.
+    std::printf("[TEST] Case 11G: retail console allowlist + live DLL reflected resolution and menu rollback\n");
+    host.setCvar(L"mock.RetailAllowlist", 1, true);
+    host.setCvar(L"r.Lumen.Reflections.DownsampleFactor", 4, true);
+    ms->currentWorldDt = 1.0 / 60.0;
+    ms->screenResX = 1600;
+    ms->screenResY = 900;
+    ms->fullscreenMode = 0;
+    ms->preferredFullscreenMode = 0;
+    ms->gusResolutionQuality = 75.0f;
+    host.execConsoleCmd(L"r.SetRes 2560x1600wf");
+    const int nonResCalls = ms->gusApplyNonResCalls;
+    auto menuIntact = [&]() {
+        return ms->screenResX == 1600 && ms->screenResY == 900 && ms->fullscreenMode == 0 &&
+               ms->preferredFullscreenMode == 0 && ms->gusResolutionQuality == 75.0f;
+    };
+    CHECK(Contains(CmdJson(hMod, "{\"op\":\"start\",\"output_path\":\"" + mp4(L"case11g_resolution.mp4") +
+        "\",\"engine_capture_options\":{\"res_cmd\":\"r.SetRes 1920x1080w\"}}"), "\"state\":\"starting\""),
+        "11G resolution start");
+    tick();
+    CHECK(ms->liveViewportW == 1920 && ms->liveViewportH == 1080 && ms->liveViewportMode == 2 && menuIntact(),
+          "11G reflected windowed apply or menu rollback failed");
+    CmdJson(hMod, R"({"op":"stop","timeout_ms":2000})");
+    tick();
+    CHECK(ms->liveViewportW == 2560 && ms->liveViewportH == 1600 && ms->liveViewportMode == 1 && menuIntact(),
+          "11G did not restore live borderless mode independently of the menu");
+    CHECK(host.CvarOr(L"mock.DroppedRes") == 2 && host.CvarOr(L"mock.AppliedResolution") == 2 &&
+          host.CvarOr(L"mock.CheckedOverrides", 0) == 0 && ms->gusApplyNonResCalls == nonResCalls,
+          "11G must use ApplyResolutionSettings(false) once per change");
+    CHECK(Contains(CmdJson(hMod, "{\"op\":\"start\",\"output_path\":\"" + mp4(L"case11g_profile.mp4") +
+        "\",\"engine_capture_options\":{\"profile\":\"master_4k_native\",\"fixed_fps\":60,\"set_res_4k\":false}}"),
+        "\"state\":\"starting\""), "11G profile start");
+    tick();
+    tick();
+    const std::string retailStatus = CmdJson(hMod, R"({"op":"status"})");
+    CHECK(Contains(retailStatus, "\"state\":\"recording\""), retailStatus.c_str());
+    CmdJson(hMod, R"({"op":"stop","timeout_ms":2000})");
+    tick();
+    CHECK(host.CvarOr(L"mock.DroppedLumen") == 1 && host.CvarOr(L"r.Lumen.Reflections.DownsampleFactor") == 4 &&
+          host.CvarOr(L"mock.DroppedRes") == 2, "11G should not restore an unchanged optional CVar or resize");
+    CHECK(Contains(CmdJson(hMod, "{\"op\":\"start\",\"output_path\":\"" + mp4(L"case11g_inherit.mp4") +
+        "\",\"engine_capture_options\":{\"res_cmd\":\"1920x1080\"}}"), "\"state\":\"starting\""),
+        "11G bare resolution start");
+    tick();
+    CHECK(ms->liveViewportW == 1920 && ms->liveViewportH == 1080 && ms->liveViewportMode == 1 && menuIntact(),
+          "11G bare resolution must inherit the live borderless mode over the fullscreen menu");
+    CmdJson(hMod, R"({"op":"stop","timeout_ms":2000})");
+    tick();
+    CHECK(ms->liveViewportW == 2560 && ms->liveViewportH == 1600 && ms->liveViewportMode == 1 && menuIntact() &&
+          host.CvarOr(L"mock.DroppedRes") == 4 && host.CvarOr(L"mock.AppliedResolution") == 4,
+          "11G bare resolution must try the console before reflection on apply and restore");
+    host.setCvar(L"mock.RetailAllowlist", 0, false);
+
     host.uninstallMod(mod);
     CHECK(ms->activeCallbackCount == 0 && ms->baseDtorCalls == 1, "Final uninstall_mod cleanup failed");
     return true;
@@ -2007,6 +2061,16 @@ public:
     double fixedFps = 37.0;
     double worldDt = 1.0 / 60.0;
     std::map<std::wstring, double> cvars;
+    std::wstring lockedCvar;
+    std::string liveRes;
+    std::string menuRes;
+    bool omitSetResSuffix = false;
+    bool dropSetRes = false;
+    bool hideSetRes = false;
+    bool failSetRes = false;
+    bool rejectGus = false;
+    bool ignoreGus = false;
+    std::vector<std::string> gusRequests;
     int sentinelGe = 1, sentinelGi = 2, sentinelWorld = 3, sentinelKsl = 4, sentinelGps = 5;
 
     bool IsValidObject(void* obj) override { return obj != nullptr; }
@@ -2035,7 +2099,8 @@ public:
     std::vector<void*> FindAllMovieSceneSlomoTracks() override { return {}; }
     void* FindKismetSystemLibraryCdo() override { return &sentinelKsl; }
     void* FindGameplayStaticsCdo() override { return &sentinelGps; }
-    void* FindGameUserSettingsCdo() override { return nullptr; }
+    void* FindGameUserSettingsCdo() override { return liveRes.empty() ? nullptr : &sentinelGus; }
+    int sentinelGus = 6;
 
     bool ReadEngineFixedFrameRate(void*, bool& u, double& f) override { u = bUseFixed; f = fixedFps; return true; }
     bool WriteEngineFixedFrameRate(void*, bool u, double f) override { bUseFixed = u; fixedFps = f; return true; }
@@ -2048,6 +2113,15 @@ public:
         size_t sp = cmd.find(L' ');
         if (sp == std::wstring::npos) return false;
         std::wstring k = cmd.substr(0, sp);
+        if (k == lockedCvar) return true;
+        if (k == L"r.SetRes") {
+            if (failSetRes) return false;
+            if (!dropSetRes) {
+                liveRes.clear();
+                for (wchar_t ch : cmd) liveRes.push_back(static_cast<char>(ch));
+            }
+            return true;
+        }
         double v = std::wcstod(cmd.substr(sp + 1).c_str(), nullptr);
         if (k.rfind(L"r.Lumen", 0) == 0) return true;
         cvars[k] = v;
@@ -2062,7 +2136,24 @@ public:
     std::optional<double> GetGlobalTimeDilation(void*, void*) override { return 1.0; }
     bool SetGlobalTimeDilation(void*, void*, double) override { return true; }
     std::optional<double> GetWorldTimeSeconds(void*, void*) override { return std::nullopt; }
-    bool ReadOriginalResCmd(void*, std::string&) override { return false; }
+    bool ReadOriginalResCmd(void* gus, std::string& out) override {
+        if (gus != &sentinelGus || liveRes.empty()) return false;
+        out = menuRes.empty() ? liveRes : menuRes;
+        return true;
+    }
+    bool ReadCvarString(void*, const std::wstring& name, std::string& out) override {
+        if (name != L"r.SetRes" || liveRes.empty() || hideSetRes) return false;
+        out = liveRes.substr(9);
+        if (omitSetResSuffix) out.resize(out.find_last_of("0123456789") + 1);
+        return true;
+    }
+    bool ApplyResolutionViaGus(void* gus, const std::string& cmd) override {
+        if (gus != &sentinelGus) return false;
+        gusRequests.push_back(cmd);
+        if (rejectGus) return false;
+        if (!ignoreGus) liveRes = cmd;
+        return true;
+    }
     void* GetPlayerHud(void*) override { return nullptr; }
     bool ReadHudShowFlag(void*, bool&) override { return false; }
     bool WriteHudShowFlag(void*, bool) override { return false; }
@@ -2092,6 +2183,152 @@ public:
         return true;
     }
 };
+
+bool TestRetailProfileHandshake() {
+    std::printf("[TEST] Case 11G: optional profile tuning, strict lag/FrameGen, SwapChain gate and restore retries\n");
+    DirectMockReflection refl;
+    DirectMockSink sink;
+    EngineGtController ctrl;
+    ctrl.Attach(&refl, &sink);
+    double clockSec = 1.0;
+    auto tick = [&]() { ctrl.OnGameThreadCallback(true, clockSec += 1.0 / 60.0); };
+    auto start = [&](const std::string& opts) {
+        ++sink.snap.sessionId;
+        sink.snap.state = "starting";
+        sink.ackCount = 0;
+        sink.lastAckErr.clear();
+        ctrl.EnqueueWork({ GtWorkItem::Action::Apply, sink.snap.sessionId, 1, opts });
+        tick();
+    };
+    const std::string original = "r.SetRes 2560x1600wf";
+    refl.liveRes = original;
+    refl.dropSetRes = true;
+    sink.snap.swapchainWidth = 2560;
+    sink.snap.swapchainHeight = 1600;
+    refl.cvars[L"r.Lumen.Reflections.DownsampleFactor"] = 4;
+    refl.cvars[L"r.Lumen.TraceMeshSDFs.Allow"] = 2;
+    refl.cvars[L"r.Lumen.ScreenProbeGather.DownsampleFactor"] = 8;
+    refl.cvars[L"r.LumenScene.SurfaceCache.AtlasSize"] = 1024;
+    refl.cvars[L"r.Streaming.LimitPoolSizeToVRAM"] = 0;
+    for (const char* profile : {"master_4k_native", "balanced_hq", "flagship_max", "low_vram_safe", "agent_fast"}) {
+        start(std::string("{\"profile\":\"") + profile + "\",\"set_res_4k\":false,\"fixed_fps\":60}");
+        tick();
+        CHECK(sink.snap.state == "recording" && refl.gusRequests.empty(), profile);
+        CHECK(refl.cvars[L"r.Streaming.LimitPoolSizeToVRAM"] == 1, "11G optional tuning not applied");
+        CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && refl.cvars[L"r.Streaming.LimitPoolSizeToVRAM"] == 0,
+              "11G changed optional tuning was not restored");
+    }
+
+    start(R"({"profile":"master_4k_native","fixed_fps":60,"res_cmd":"r.SetRes 1920x1080w"})");
+    CHECK(refl.liveRes == "r.SetRes 1920x1080w" && refl.gusRequests.size() == 1, "11G no resolution fallback");
+    tick();
+    CHECK(!sink.ackCount, "11G CVar readback alone must not acknowledge a resize");
+    sink.snap.swapchainWidth = 1920;
+    sink.snap.swapchainHeight = 1080;
+    tick();
+    CHECK(sink.snap.state == "recording" && sink.lastAckApplied, "11G resized SwapChain did not pass");
+    refl.ignoreGus = true;
+    CHECK(!ctrl.RestoreEngineStateSyncOnGameThread() && ctrl.HasSavedOrDeferredState(),
+          "11G silently ignored GUS restore must stay pending");
+    refl.ignoreGus = false;
+    CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && refl.liveRes == original && refl.gusRequests.back() == original,
+          "11G deferred resolution restore failed");
+
+    sink.snap.swapchainWidth = 2560;
+    sink.snap.swapchainHeight = 1600;
+    start(R"({"profile":"master_4k_native","fixed_fps":60})");
+    CHECK(refl.liveRes == "r.SetRes 3840x2160w", "11G implicit 4K did not use GUS");
+    for (int i = 0; i < 8; ++i) tick();
+    CHECK(sink.snap.state == "failed" && sink.lastAckErr == "swapchain_res_pending" && refl.liveRes == original,
+          "11G desktop-limited SwapChain must reject and roll back");
+
+    refl.rejectGus = true;
+    start(R"({"res_cmd":"r.SetRes 1920x1080wf"})");
+    CHECK(sink.snap.state == "failed" && refl.liveRes == original, "11G rejected fallback passed");
+    refl.gusRequests.clear();
+    refl.dropSetRes = false;
+    start(R"({"res_cmd":"r.SetRes 2560x1600w"})");
+    tick();
+    CHECK(sink.snap.state == "recording" && ctrl.RestoreEngineStateSyncOnGameThread() &&
+          refl.gusRequests.empty() && refl.liveRes == original, "11G normal console path unexpectedly used GUS");
+
+    refl.rejectGus = false;
+    refl.hideSetRes = true;
+    start(R"({"res_cmd":"r.SetRes 1920x1080w"})");
+    sink.snap.swapchainWidth = 1920;
+    sink.snap.swapchainHeight = 1080;
+    tick();
+    CHECK(sink.snap.state == "recording" && ctrl.RestoreEngineStateSyncOnGameThread() &&
+          refl.gusRequests.empty() && refl.liveRes == original, "11G unreadable but effective console repeated resize");
+    refl.dropSetRes = true;
+    sink.snap.swapchainWidth = 2560;
+    sink.snap.swapchainHeight = 1600;
+    start(R"({"res_cmd":"r.SetRes 1920x1080wf"})");
+    tick();
+    CHECK(!sink.ackCount && refl.gusRequests.size() == 1 && refl.liveRes == "r.SetRes 1920x1080wf",
+          "11G unreadable, ignored console needs a single deferred GUS fallback");
+    sink.snap.swapchainWidth = 1920;
+    sink.snap.swapchainHeight = 1080;
+    tick();
+    CHECK(sink.snap.state == "recording" && ctrl.RestoreEngineStateSyncOnGameThread() &&
+          refl.gusRequests.size() == 2 && refl.liveRes == original, "11G unreadable mode lost GUS rollback");
+    refl.hideSetRes = false;
+    refl.failSetRes = true;
+    start(R"({"res_cmd":"r.SetRes 1920x1080w"})");
+    tick();
+    CHECK(sink.snap.state == "recording" && ctrl.RestoreEngineStateSyncOnGameThread() &&
+          refl.gusRequests.size() == 4 && refl.liveRes == original, "11G rejected console did not use GUS both ways");
+
+    for (const char* locked : {"r.OneFrameThreadLag", "r.Streamline.DLSSG.Enable", "r.NGX.DLSSG.Enable",
+                                "r.FidelityFX.FI.Enabled", "r.XeFG.Enabled"}) {
+        refl.lockedCvar.assign(locked, locked + std::strlen(locked));
+        refl.cvars[refl.lockedCvar] = 1;
+        start(R"({"profile":"master_4k_native","set_res_4k":false,"_det_audio":true,"strict_cvars":false})");
+        for (int i = 0; i < 8; ++i) tick();
+        CHECK(sink.snap.state == "failed" && sink.lastAckErr == std::string("cvar_mismatch:") + locked, locked);
+        CHECK(!ctrl.HasSavedOrDeferredState(), "11G strict rejection left changes pending");
+    }
+
+    std::printf("[TEST] Case 11G: suffixless SetRes, live and menu mode inheritance, deferred fallback\n");
+    struct ModeCase {
+        const char* request;
+        const char* mode;
+        const char* menu;
+        bool dimensionsOnly;
+        bool unreadable;
+    };
+    const ModeCase cases[] = {
+        { "r.SetRes 1920x1080", "wf", "r.SetRes 1600x900f", false, false },
+        { "1920x1080",          "w",  "r.SetRes 1600x900w", true,  false },
+        { "r.SetRes 1920x1080", "f",  "r.SetRes 2560x1600f", false, true },
+    };
+    refl.failSetRes = false;
+    refl.dropSetRes = true;
+    for (const auto& tc : cases) {
+        const std::string before = std::string("r.SetRes 2560x1600") + tc.mode;
+        const std::string target = std::string("r.SetRes 1920x1080") + tc.mode;
+        refl.liveRes = before;
+        refl.menuRes = tc.menu;
+        refl.omitSetResSuffix = tc.dimensionsOnly;
+        refl.hideSetRes = tc.unreadable;
+        refl.gusRequests.clear();
+        sink.snap.swapchainWidth = 2560;
+        sink.snap.swapchainHeight = 1600;
+        start(std::string("{\"res_cmd\":\"") + tc.request + "\"}");
+        CHECK(refl.gusRequests.size() == (tc.unreadable ? 0u : 1u), "11G wrong fallback timing");
+        tick();
+        CHECK(!sink.ackCount && refl.gusRequests.size() == 1 && refl.gusRequests.front() == target &&
+              refl.liveRes == target, "11G missing inherited mode or premature SwapChain ACK");
+        sink.snap.swapchainWidth = 1920;
+        sink.snap.swapchainHeight = 1080;
+        tick();
+        CHECK(sink.snap.state == "recording" && sink.lastAckApplied, "11G suffixless resize did not pass");
+        CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && !ctrl.HasSavedOrDeferredState() &&
+              refl.gusRequests.size() == 2 && refl.gusRequests.back() == before && refl.liveRes == before,
+              "11G suffixless resize lost the original live dimensions or mode");
+    }
+    return true;
+}
 
 bool TestCases11CAnd11E_ContinuousVramAndEviction() {
     std::printf("[TEST] Cases 11C & 11E: Continuous 2-96 GiB VRAM scaling, UC-5 eviction & conflicting frame-gen CVar rejection\n");
@@ -8597,6 +8834,7 @@ int wmain(int argc, wchar_t** argv) {
         ok = TestCases1To11D_LiveDllWithMockHost(binDir, mainDll, workDir) && ok;
         ok = TestCase12C_ConcurrentUnregisterAndAntiDeadlock(binDir, mainDll, workDir) && ok;
         ok = TestCase12H_UnloadRestorePreservationAndSignalSafety(binDir, mainDll, workDir) && ok;
+        ok = TestRetailProfileHandshake() && ok;
         ok = TestCases11CAnd11E_ContinuousVramAndEviction() && ok;
         ok = TestCase12D_DeployFailClosedAndAtomicSwap(repoRoot, binDir, workDir, L"mock_ue4ss_exp.dll") && ok;
         ok = TestCase12E_LateProbeTimeoutSafety(mainDll, workDir) && ok;
@@ -8617,7 +8855,7 @@ int wmain(int argc, wchar_t** argv) {
     if (case13Only) {
         std::printf("\n[verify_game_thread_cpp] FILTERED PASS (--case13-only, Case 13 passed)\n");
     } else {
-        std::printf("\n[verify_game_thread_cpp] ALL PASS (Universal Profile Cases 1-11F, 4B, 12A-12I, 13: 5 unexempted /MD mock hosts, FWeakObjectPtr/TObjectPtr safety, IsInGameThreadRaw, ProcessEventPre stationary anchor, serialized hot-reload + worker-drained CreateThread-fail/host-executor-block/audio-auto-stop, direct uecap_shutdown GT drain & reentrant safety, deploy committed-cleanup + -Force recovery invariant, pre-reg/COM-barrier probe cancel + Gen2, minhook_lite post-snap-CAS + aligned-8B/16B + cross-64B-reject, multi-slot D3D12 export retry + zero-mic ActivateAudioInterfaceAsync, PE gate negatives, Layer1 clear_camera_fade/camera_ctl/sequence_playback_ranges/LIFO%s)\n",
+    std::printf("\n[verify_game_thread_cpp] ALL PASS (Universal Profile Cases 1-11G, 4B, 12A-12I, 13: 5 unexempted /MD mock hosts, FWeakObjectPtr/TObjectPtr safety, IsInGameThreadRaw, ProcessEventPre stationary anchor, serialized hot-reload + worker-drained CreateThread-fail/host-executor-block/audio-auto-stop, direct uecap_shutdown GT drain & reentrant safety, deploy committed-cleanup + -Force recovery invariant, pre-reg/COM-barrier probe cancel + Gen2, minhook_lite post-snap-CAS + aligned-8B/16B + cross-64B-reject, multi-slot D3D12 export retry + zero-mic ActivateAudioInterfaceAsync, PE gate negatives, Layer1 clear_camera_fade/camera_ctl/sequence_playback_ranges/LIFO%s)\n",
                     skip12G ? "; Case 12G skipped via --skip-12g" : "");
     }
     return 0;

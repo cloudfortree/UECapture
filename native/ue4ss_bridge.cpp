@@ -1042,6 +1042,66 @@ public:
         return true;
     }
 
+    bool ApplyResolutionViaGus(void* gusCdo, const std::string& normalizedCmd) override {
+        int32_t width = 0, height = 0, mode = -1;
+        if (!IsValidObject(gusCdo) || !ParseNormalizedSetResCmd(normalizedCmd, width, height, mode)) return false;
+        ScopedReflectionGuard g;
+        void* settings = nullptr;
+        if (!InvokeObjectReturn(gusCdo, L"GetGameUserSettings", {}, settings) || !IsValidObject(settings)) return false;
+
+        // Live r.SetRes can differ from the user's pending menu selection.
+        // Keep the latter intact on both the apply and rollback paths.
+        int32_t oldX = 0, oldY = 0;
+        double oldMode = -1.0;
+        if (!InvokeIntPointReturn(settings, L"GetScreenResolution", oldX, oldY) || oldX <= 0 || oldY <= 0 ||
+            !InvokeScalarReturn(settings, L"GetFullscreenMode", {}, oldMode) ||
+            !(oldMode == 0 || oldMode == 1 || oldMode == 2) ||
+            !FindFunctionByName(settings, L"SetScreenResolution") ||
+            !FindFunctionByName(settings, L"SetFullscreenMode") ||
+            !FindFunctionByName(settings, L"ApplyResolutionSettings")) return false;
+
+        // SetScreenResolution/SetFullscreenMode recompute resolution quality.
+        // ValidateSettings and resize callbacks can also touch these cached fields.
+        struct Field { const wchar_t* name; int32_t value = 0; bool saved = false; };
+        Field fields[] = {
+            { L"ResolutionSizeX" }, { L"ResolutionSizeY" }, { L"FullscreenMode" },
+            { L"PreferredFullscreenMode" }, { L"LastConfirmedFullscreenMode" },
+            { L"LastUserConfirmedResolutionSizeX" }, { L"LastUserConfirmedResolutionSizeY" },
+            { L"DesiredScreenWidth" }, { L"DesiredScreenHeight" },
+            { L"LastUserConfirmedDesiredScreenWidth" }, { L"LastUserConfirmedDesiredScreenHeight" },
+            { L"WindowPosX" }, { L"WindowPosY" }, { L"LastConfirmedAudioQualityLevel" },
+        };
+        for (auto& f : fields) f.saved = ReadInt32Property(settings, f.name, f.value);
+        bool hdr = false;
+        const bool haveHdr = ReadBoolProperty(settings, L"bUseHDRDisplayOutput", hdr);
+        double scale = 0.0, minScale = 0.0, maxScale = 0.0;
+        const bool haveScale = InvokeGetResolutionScaleInfo(settings, scale, minScale, maxScale) && std::isfinite(scale);
+        if (haveScale && !FindFunctionByName(settings, L"SetResolutionScaleValueEx")) return false;
+
+        const bool applied = SetAndApplyResolution(settings, width, height, mode);
+        // Restore the menu cache even after a partial setter failure. A second
+        // Apply would undo the live request. Never commit settings to disk.
+        if (!IsValidObject(settings)) return false;
+        bool restored = InvokeIntPointVoid(settings, L"SetScreenResolution", oldX, oldY);
+        restored &= InvokeVoid(settings, L"SetFullscreenMode", { ParamValue::I64(static_cast<int64_t>(oldMode)) });
+        if (haveScale) {
+            double current = 0.0;
+            if (!InvokeGetResolutionScaleInfo(settings, current, minScale, maxScale) || current != scale) {
+                restored &= InvokeVoid(settings, L"SetResolutionScaleValueEx", { ParamValue::F64(scale) });
+                restored &= InvokeGetResolutionScaleInfo(settings, current, minScale, maxScale) && current == scale;
+            }
+        }
+        for (const auto& f : fields) {
+            if (f.saved) restored &= WriteInt32Property(settings, f.name, f.value);
+        }
+        if (haveHdr) restored &= WriteBoolProperty(settings, L"bUseHDRDisplayOutput", hdr);
+        int32_t checkX = 0, checkY = 0;
+        double checkMode = -1.0;
+        return applied && restored && InvokeIntPointReturn(settings, L"GetScreenResolution", checkX, checkY) &&
+               checkX == oldX && checkY == oldY &&
+               InvokeScalarReturn(settings, L"GetFullscreenMode", {}, checkMode) && checkMode == oldMode;
+    }
+
     bool ReadGameUserSettingCvar(void* gusCdo, const std::string& cvarName, double& outVal) override {
         if (!IsValidObject(gusCdo)) return false;
         if (!EqualsIgnoreCaseAscii(cvarName, "r.VSync")) return false;
@@ -1297,11 +1357,8 @@ public:
         };
 
         auto applySyncResolutionViaGus = [&](int32_t resW, int32_t resH, int32_t mode) -> bool {
-            InvokeIntPointVoid(gusInst, L"SetScreenResolution", resW, resH);
-            WriteInt32Property(gusInst, L"ResolutionSizeX", resW);
-            WriteInt32Property(gusInst, L"ResolutionSizeY", resH);
-            InvokeVoid(gusInst, L"SetFullscreenMode", { ParamValue::I64(mode) });
-            return InvokeVoid(gusInst, L"ApplyResolutionSettings", { ParamValue::Bool(false) });
+            // Some older hosts expose the dimensions only as writable properties.
+            return SetAndApplyResolution(gusInst, resW, resH, mode, true);
         };
 
         auto ensureLiveSetResMatches = [&](bool appliedSyncRes) {
@@ -2253,6 +2310,16 @@ private:
             if (ca != cb) return false;
         }
         return true;
+    }
+
+    bool SetAndApplyResolution(void* settings, int32_t width, int32_t height, int32_t mode,
+                               bool allowPropertyFallback = false) {
+        if (!InvokeIntPointVoid(settings, L"SetScreenResolution", width, height)) {
+            if (!allowPropertyFallback || !WriteInt32Property(settings, L"ResolutionSizeX", width) ||
+                !WriteInt32Property(settings, L"ResolutionSizeY", height)) return false;
+        }
+        if (!InvokeVoid(settings, L"SetFullscreenMode", { ParamValue::I64(mode) })) return false;
+        return InvokeVoid(settings, L"ApplyResolutionSettings", { ParamValue::Bool(false) });
     }
 
     static bool ParseNormalizedSetResCmd(const std::string& normCmd, int32_t& outW, int32_t& outH, int32_t& outMode) {

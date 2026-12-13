@@ -225,7 +225,9 @@ def classify_vex_evex_line(raw_line: str) -> tuple[int, str] | None:
 
     if first_opcode in VEX_EVEX_LEADS:
         return (addr, raw_line.strip())
-    if VEC_REG_PAT.search(rest):
+    # Exclude MSVC mangled symbol names (`?...@@K0@Z` where `K0` is DWORD+backref, not AVX-512 opmask `k0`).
+    operands_only = re.sub(r"\?\S+", "", rest)
+    if VEC_REG_PAT.search(operands_only):
         return (addr, raw_line.strip())
     return None
 
