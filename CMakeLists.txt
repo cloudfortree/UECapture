@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ue4ss_universal_capture VERSION 1.2.0 LANGUAGES CXX)
+project(ue4ss_universal_capture VERSION 1.2.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,8 +44,50 @@ add_library(ue_capture_encoding OBJECT
     native/encoder_pipe.cpp
 )
 
+# Precompile HLSL cs_5_0 compute shaders to embedded DXBC headers at build time so runtime
+# never loads d3dcompiler_47.dll or stalls Present/pipe threads inside D3DCompile.
+find_program(UECAP_FXC_EXECUTABLE
+    NAMES fxc fxc.exe
+    HINTS
+        "$ENV{WindowsSdkDir}bin/$ENV{WindowsSDKVersion}x64"
+        "$ENV{WindowsSdkDir}bin/$ENV{WindowsSDKVersion}/x64"
+    REQUIRED
+)
+set(UECAP_SHADER_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/native/shaders")
+set(UECAP_GENERATED_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
+file(MAKE_DIRECTORY "${UECAP_GENERATED_SHADER_DIR}")
+
+function(uecap_compile_compute_shader out_list_var hlsl_name entry_point symbol_name out_header)
+    set(out_abs "${UECAP_GENERATED_SHADER_DIR}/${out_header}")
+    file(RELATIVE_PATH out_rel "${UECAP_SHADER_SOURCE_DIR}" "${out_abs}")
+    set(define_args)
+    foreach(def IN LISTS ARGN)
+        list(APPEND define_args "/D${def}")
+    endforeach()
+    add_custom_command(
+        OUTPUT "${out_abs}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${UECAP_GENERATED_SHADER_DIR}"
+        COMMAND "${UECAP_FXC_EXECUTABLE}" /nologo /T cs_5_0 /O3 /Qstrip_debug /Qstrip_reflect /Qstrip_priv
+            /E "${entry_point}" /Vn "${symbol_name}" /Fh "${out_rel}" ${define_args} "${hlsl_name}"
+        WORKING_DIRECTORY "${UECAP_SHADER_SOURCE_DIR}"
+        DEPENDS "${UECAP_SHADER_SOURCE_DIR}/${hlsl_name}"
+        COMMENT "Compiling HLSL compute shader ${hlsl_name}:${entry_point}"
+        VERBATIM
+    )
+    list(APPEND ${out_list_var} "${out_abs}")
+    set(${out_list_var} "${${out_list_var}}" PARENT_SCOPE)
+endfunction()
+
+set(UECAP_GENERATED_SHADER_HEADERS)
+uecap_compile_compute_shader(UECAP_GENERATED_SHADER_HEADERS uecap_d3d12_cs.hlsl CS_Convert           g_uecap_cs_convert            uecap_cs_convert.h)
+uecap_compile_compute_shader(UECAP_GENERATED_SHADER_HEADERS uecap_d3d12_cs.hlsl CS_ConvertSemiPlanar g_uecap_cs_convert_semi_planar uecap_cs_convert_semi_planar.h SEMIPLANAR_PASS=1)
+uecap_compile_compute_shader(UECAP_GENERATED_SHADER_HEADERS uecap_d3d12_cs.hlsl CS_Telemetry64       g_uecap_cs_telemetry64        uecap_cs_telemetry64.h TELEMETRY_PASS=1)
+uecap_compile_compute_shader(UECAP_GENERATED_SHADER_HEADERS uecap_d3d11_cs.hlsl CS_Convert11         g_uecap_cs_convert11          uecap_cs_convert11.h ENTRY_CONVERT=1)
+uecap_compile_compute_shader(UECAP_GENERATED_SHADER_HEADERS uecap_d3d11_cs.hlsl CS_Telemetry11       g_uecap_cs_telemetry11        uecap_cs_telemetry11.h ENTRY_TELEMETRY=1)
+
 add_library(ue_capture SHARED
     $<TARGET_OBJECTS:ue_capture_encoding>
+    ${UECAP_GENERATED_SHADER_HEADERS}
     native/dllmain.cpp
     native/early_observer.cpp
     native/engine_gt_controller.cpp
@@ -62,6 +104,7 @@ add_library(ue_capture SHARED
 )
 
 target_include_directories(ue_capture PUBLIC native)
+target_include_directories(ue_capture PRIVATE "${UECAP_GENERATED_SHADER_DIR}")
 
 # Only link core Windows OS libraries; D3D11/D3D12/DXGI/MMDevAPI/UE4SS.dll are resolved dynamically with ZERO static imports.
 target_link_libraries(ue_capture PRIVATE

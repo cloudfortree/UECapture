@@ -3776,7 +3776,11 @@ DetAudioSessionSummary DeterministicAudioManager::FinalizeSession(
         sum.masterWavPath.clear();
         if (!sum.sidecarJsonPath.empty()) {
             std::string sideErr;
-            (void)WriteAudioEvidenceSidecarAtomic(sum.sidecarJsonPath, BuildEvidenceJson(sum), sideErr);
+            if (!WriteAudioEvidenceSidecarAtomic(sum.sidecarJsonPath, BuildEvidenceJson(sum), sideErr)) {
+                sum.ok = false;
+                if (!sum.lastError.empty()) sum.lastError += "; ";
+                sum.lastError += "sidecar_write_failed: " + sideErr;
+            }
         }
         std::lock_guard sl(m_sessionMu);
         m_lastSummary = sum;
@@ -3794,7 +3798,10 @@ DetAudioSessionSummary DeterministicAudioManager::FinalizeSession(
         sum.masterWavPath.clear();
         if (!sum.sidecarJsonPath.empty()) {
             std::string sideErr;
-            (void)WriteAudioEvidenceSidecarAtomic(sum.sidecarJsonPath, BuildEvidenceJson(sum), sideErr);
+            if (!WriteAudioEvidenceSidecarAtomic(sum.sidecarJsonPath, BuildEvidenceJson(sum), sideErr)) {
+                sum.ok = false;
+                if (sum.lastError.empty()) sum.lastError = "sidecar_write_failed: " + sideErr;
+            }
         }
         std::lock_guard sl(m_sessionMu);
         m_lastSummary = sum;
@@ -4204,7 +4211,8 @@ DetAudioSessionSummary DeterministicAudioManager::FinalizeSession(
         std::string sideErr;
         if (!WriteAudioEvidenceSidecarAtomic(sum.sidecarJsonPath, BuildEvidenceJson(sum), sideErr)) {
             sum.ok = false;
-            if (sum.lastError.empty()) sum.lastError = "sidecar_write_failed: " + sideErr;
+            if (!sum.lastError.empty()) sum.lastError += "; ";
+            sum.lastError += "sidecar_write_failed: " + sideErr;
             cleanupIntermediateMuxWavs();
         }
     }

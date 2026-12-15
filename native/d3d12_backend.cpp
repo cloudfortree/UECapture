@@ -877,6 +877,27 @@ bool D3D12Backend::ProbeCapabilitiesFromSwapChain(IDXGISwapChain* rawSc) {
     return true;
 }
 
+bool D3D12Backend::WarmupDevice(ID3D12Device* dev, D3D12ComputePrepass& staged) {
+    if (!dev) return false;
+    IUnknown* id = CanonicalIdentity(dev);
+    AcquireSRWLockShared(&m_ringLock);
+    const bool cold = !m_sessionArmed && (!m_device || m_devIdent != id || !m_directFence || !m_zcReleaseFence);
+    ReleaseSRWLockShared(&m_ringLock);
+    if (!cold) return false;
+
+    // Driver compilation can take seconds. Preserve individually available PSOs and diagnostics.
+    std::string diag;
+    staged.Initialize(dev, diag);
+    return true;
+}
+
+void D3D12Backend::PublishWarmup(ID3D12Device* dev, D3D12ComputePrepass& staged) {
+    AcquireSRWLockExclusive(&m_ringLock);
+    if (!m_sessionArmed && SUCCEEDED(dev->GetDeviceRemovedReason()))
+        EnsureInitializedLocked(dev, nullptr, nullptr, 0, &staged);
+    ReleaseSRWLockExclusive(&m_ringLock);
+}
+
 bool D3D12Backend::BeginSession(const D3D12SessionOptions& opts, const PrewarmSwapChainHint* prewarmHint, HANDLE sessionStopEvt) {
     m_nvZeroCopy.Stop();
 
@@ -1120,7 +1141,8 @@ bool D3D12Backend::BindTimelineQueueLocked(ID3D12CommandQueue* candidateQueue) {
     return true;
 }
 
-bool D3D12Backend::EnsureInitializedLocked(ID3D12Device* dev, IDXGISwapChain* sc, char* errBuf, size_t errCap) {
+bool D3D12Backend::EnsureInitializedLocked(ID3D12Device* dev, IDXGISwapChain* sc, char* errBuf, size_t errCap,
+                                           D3D12ComputePrepass* staged) {
     IUnknown* devId = CanonicalIdentity(dev);
     if (m_device && m_devIdent == devId && m_directFence && m_zcReleaseFence) {
         return true;
@@ -1158,7 +1180,8 @@ bool D3D12Backend::EnsureInitializedLocked(ID3D12Device* dev, IDXGISwapChain* sc
 
     std::string csErr;
     if (caps.supportsComputePrepass) {
-        m_compute.Initialize(dev, csErr);
+        if (staged) m_compute.Swap(*staged);
+        else m_compute.Initialize(dev, csErr);
     }
 
     m_gpuPoisoned = false;
@@ -2360,9 +2383,9 @@ bool D3D12Backend::HarvestCompletedFrames(
             zf.frameIndex = slot.frameIndex;
             zf.captureQpcUs      = slot.captureQpcUs;
             if (slot.hasValidTelemetry && m_compute.HasTelemetryPso()) {
-                if (m_compute.ReadTelemetrySlot(curReadIdx, m_zcPrevGrid, m_zcHasPrev, zf.telemetry)) {
-                    m_zcHasPrev = true;
-                }
+                // Return the raw 8x8 luma grid without advancing m_zcPrevGrid here; CaptureManager
+                // advances its single motion baseline strictly after verdict commit and skip_initial_frames.
+                m_compute.ReadTelemetrySlot(curReadIdx, nullptr, false, zf.telemetry);
             }
             slot.handedToEncoder = true;
             m_readIdx = (m_readIdx + 1) % m_activeSlotCount;

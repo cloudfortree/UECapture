@@ -378,11 +378,15 @@ void CameraSequencerController::OnReflectionDetaching(ICamSeqReflectionApi* expe
     m_persistentSeqRules.clear();
     m_sessionSeqRules.clear();
     m_createdSeqMap.clear();
+    m_lastRangeReadbacks.clear();
+    m_readbacksDirty = true;
     m_sessionSeqId      = 0;
     m_cached            = CachedFns{};
     m_layouts           = StructLayoutCache{};
     m_lastObservedWorld = WeakObjectHandle{};
     m_localWorldGen     = 0;
+    m_tickPc = {};
+    m_nextPcProbeSec = 0.0;
     m_deferredExitContinuation = nullptr;
     SyncAtomicFlagsOnGt();
     if (!insideCallback && m_hookHost) {
@@ -428,10 +432,13 @@ void CameraSequencerController::ResetAllState() {
     m_deferredUndo.clear();
     m_createdSeqMap.clear();
     m_lastRangeReadbacks.clear();
+    m_readbacksDirty = true;
     m_cached            = CachedFns{};
     m_layouts           = StructLayoutCache{};
     m_lastObservedWorld = WeakObjectHandle{};
     m_localWorldGen     = 0;
+    m_tickPc = {};
+    m_nextPcProbeSec = 0.0;
     m_persistentCam     = CameraLayerState{};
     m_sessionCam        = CameraLayerState{};
     m_persistentSeqRules.clear();
@@ -765,16 +772,27 @@ bool CameraSequencerController::HasPendingSession(uint64_t sessionId) const {
                        [sessionId](const PendingSessionCfg& p) { return p.sessionId == sessionId; });
 }
 
-void CameraSequencerController::RefreshCachesOnGt(uint64_t worldGen) {
+void CameraSequencerController::RefreshCachesOnGt(uint64_t worldGen, bool camera, bool ranges) {
     if (!m_refl) return;
     if (worldGen == 0) worldGen = 1;
-    if (m_cached.worldGen == worldGen && m_layouts.worldGen == worldGen) return;
+    if (m_cached.worldGen != worldGen || m_layouts.worldGen != worldGen) {
+        m_cached = CachedFns{};
+        m_layouts = StructLayoutCache{};
+        m_cached.worldGen = m_layouts.worldGen = worldGen;
+        // Both anti-cut and range handling inspect player lifecycle and Play events.
+        LoadSharedCacheOnGt();
+    }
+    if (camera && !m_cached.cameraReady) {
+        LoadCameraCacheOnGt();
+        m_cached.cameraReady = true;
+    }
+    if (ranges && !m_cached.rangesReady) {
+        LoadRangeCacheOnGt();
+        m_cached.rangesReady = true;
+    }
+}
 
-    m_cached  = CachedFns{};
-    m_layouts = StructLayoutCache{};
-    m_cached.worldGen  = worldGen;
-    m_layouts.worldGen = worldGen;
-
+void CameraSequencerController::LoadCameraCacheOnGt() {
     // 1. Resolve UScriptStruct field layouts dynamically (handles UE4 float 12B vs UE5 double 24B seamlessly).
     // Strictly require ALL constituent fields before marking any struct layout valid — zero unverified offset fallbacks!
     RawStructInfo info{};
@@ -843,74 +861,7 @@ void CameraSequencerController::RefreshCachesOnGt(uint64_t worldGen) {
         m_layouts.transform.valid     = hasRot && hasTrans && hasScale && m_layouts.quat.valid && m_layouts.vec.valid;
     }
 
-    info = RawStructInfo{};
-    if (m_refl->InspectStructLayout(L"/Script/CoreUObject.FrameNumber", info)) {
-        bool hasVal = false;
-        for (const auto& f : info.fields) {
-            if (f.name == L"Value") {
-                m_layouts.fnNumOffValue = f.offset;
-                m_layouts.fnNumSize     = f.size;
-                hasVal                  = (f.size == 4);
-            }
-        }
-        m_layouts.hasFrameNumber = hasVal;
-    }
-    info = RawStructInfo{};
-    if (m_refl->InspectStructLayout(L"/Script/CoreUObject.FrameTime", info)) {
-        bool hasFn = false, hasSub = false;
-        int32_t maxEnd = 8;
-        for (const auto& f : info.fields) {
-            maxEnd = std::max(maxEnd, f.offset + f.size);
-            if (f.name == L"FrameNumber") { m_layouts.ftOffFrameNumber = f.offset; hasFn = true; }
-            else if (f.name == L"SubFrame") { m_layouts.ftOffSubFrame = f.offset; hasSub = (f.size == 4); }
-        }
-        m_layouts.ftSize       = maxEnd;
-        m_layouts.hasFrameTime = hasFn && hasSub;
-    }
-    info = RawStructInfo{};
-    if (m_refl->InspectStructLayout(L"/Script/CoreUObject.QualifiedFrameTime", info)) {
-        bool hasTime = false;
-        int32_t maxEnd = 16;
-        for (const auto& f : info.fields) {
-            maxEnd = std::max(maxEnd, f.offset + f.size);
-            if (f.name == L"Time") { m_layouts.qftOffTime = f.offset; hasTime = true; }
-            else if (f.name == L"Rate") m_layouts.qftOffRate = f.offset;
-        }
-        m_layouts.qftSize               = maxEnd;
-        m_layouts.hasQualifiedFrameTime = hasTime;
-    }
-    info = RawStructInfo{};
-    if (m_refl->InspectStructLayout(L"/Script/MovieScene.MovieSceneSequencePlaybackParams", info)) {
-        bool hasFrame = false;
-        int32_t maxEnd = 24;
-        for (const auto& f : info.fields) {
-            maxEnd = std::max(maxEnd, f.offset + f.size);
-            if (f.name == L"Frame") { m_layouts.ppOffFrame = f.offset; hasFrame = true; }
-            else if (f.name == L"PositionType") {
-                m_layouts.ppHasPosType  = true;
-                m_layouts.ppOffPosType  = f.offset;
-                m_layouts.ppSizePosType = f.size;
-            } else if (f.name == L"UpdateMethod") {
-                m_layouts.ppHasUpdateMethod  = true;
-                m_layouts.ppOffUpdateMethod  = f.offset;
-                m_layouts.ppSizeUpdateMethod = f.size;
-            } else if (f.name == L"bHasJumped") {
-                m_layouts.ppHasHasJumped  = true;
-                m_layouts.ppHasJumpedProp = f.prop;
-            }
-        }
-        m_layouts.ppSize            = maxEnd;
-        m_layouts.hasPlaybackParams = hasFrame;
-    }
-
-    // 2. Cache UFunction* pointers for O(1) pointer matching inside ProcessEvent hooks.
-    m_cached.fnCreateLevelSequencePlayer     = m_refl->StaticFindObject(L"/Script/LevelSequence.LevelSequencePlayer:CreateLevelSequencePlayer");
-    m_cached.fnSeqPlay                       = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:Play");
-    m_cached.fnSeqPlayLooping                = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:PlayLooping");
-    m_cached.fnSeqPlayTo                     = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:PlayTo");
     m_cached.fnSeqSetDisableCameraCuts       = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:SetDisableCameraCuts");
-    m_cached.fnSeqStop                       = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:Stop");
-    m_cached.fnSeqStopAtCurrentTime          = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:StopAtCurrentTime");
     m_cached.fnSetViewTargetWithBlend        = m_refl->StaticFindObject(L"/Script/Engine.PlayerController:SetViewTargetWithBlend");
     m_cached.fnGetViewTarget                 = m_refl->StaticFindObject(L"/Script/Engine.PlayerController:GetViewTarget");
     m_cached.fnBeginDeferredActorSpawn       = m_refl->StaticFindObject(L"/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass");
@@ -921,16 +872,8 @@ void CameraSequencerController::RefreshCachesOnGt(uint64_t worldGen) {
     m_cached.fnK2DestroyActor                = m_refl->StaticFindObject(L"/Script/Engine.Actor:K2_DestroyActor");
     m_cached.fnGetCameraComponent            = m_refl->StaticFindObject(L"/Script/Engine.CameraActor:GetCameraComponent");
     m_cached.fnSetFieldOfView                = m_refl->StaticFindObject(L"/Script/Engine.CameraComponent:SetFieldOfView");
-    m_cached.fnSetAspectRatio                = m_refl->StaticFindObject(L"/Script/Engine.CameraComponent:SetAspectRatio");
-    m_cached.fnSetConstrainAspectRatio       = m_refl->StaticFindObject(L"/Script/Engine.CameraComponent:SetConstraintAspectRatio");
     m_cached.fnDoesSocketExist               = m_refl->StaticFindObject(L"/Script/Engine.SceneComponent:DoesSocketExist");
     m_cached.fnGetSocketLocation             = m_refl->StaticFindObject(L"/Script/Engine.SceneComponent:GetSocketLocation");
-    m_cached.fnSeqSetFrameRange              = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:SetFrameRange");
-    m_cached.fnSeqGetStartTime               = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:GetStartTime");
-    m_cached.fnSeqGetCurrentTime             = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:GetCurrentTime");
-    m_cached.fnSeqGetEndTime                 = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:GetEndTime");
-    m_cached.fnSeqSetPlaybackPosition        = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:SetPlaybackPosition");
-    m_cached.fnSeqGetSequence                = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:GetSequence");
 
     // Inspect SetViewTargetWithBlend parm offsets for fast Pre hook rewrite
     if (m_cached.fnSetViewTargetWithBlend) {
@@ -968,6 +911,54 @@ void CameraSequencerController::RefreshCachesOnGt(uint64_t worldGen) {
             }
         }
     }
+}
+
+void CameraSequencerController::LoadSharedCacheOnGt() {
+    RawStructInfo info{};
+    if (m_refl->InspectStructLayout(L"/Script/CoreUObject.FrameNumber", info)) {
+        bool hasVal = false;
+        for (const auto& f : info.fields) {
+            if (f.name == L"Value") {
+                m_layouts.fnNumOffValue = f.offset;
+                m_layouts.fnNumSize     = f.size;
+                hasVal                  = (f.size == 4);
+            }
+        }
+        m_layouts.hasFrameNumber = hasVal;
+    }
+    info = RawStructInfo{};
+    if (m_refl->InspectStructLayout(L"/Script/CoreUObject.FrameTime", info)) {
+        bool hasFn = false, hasSub = false;
+        int32_t maxEnd = 8;
+        for (const auto& f : info.fields) {
+            maxEnd = std::max(maxEnd, f.offset + f.size);
+            if (f.name == L"FrameNumber") { m_layouts.ftOffFrameNumber = f.offset; hasFn = true; }
+            else if (f.name == L"SubFrame") { m_layouts.ftOffSubFrame = f.offset; hasSub = (f.size == 4); }
+        }
+        m_layouts.ftSize       = maxEnd;
+        m_layouts.hasFrameTime = hasFn && hasSub;
+    }
+    info = RawStructInfo{};
+    if (m_refl->InspectStructLayout(L"/Script/CoreUObject.QualifiedFrameTime", info)) {
+        bool hasTime = false;
+        int32_t maxEnd = 16;
+        for (const auto& f : info.fields) {
+            maxEnd = std::max(maxEnd, f.offset + f.size);
+            if (f.name == L"Time") { m_layouts.qftOffTime = f.offset; hasTime = true; }
+            else if (f.name == L"Rate") m_layouts.qftOffRate = f.offset;
+        }
+        m_layouts.qftSize               = maxEnd;
+        m_layouts.hasQualifiedFrameTime = hasTime;
+    }
+
+    // 2. Cache UFunction* pointers for O(1) pointer matching inside ProcessEvent hooks.
+    m_cached.fnCreateLevelSequencePlayer     = m_refl->StaticFindObject(L"/Script/LevelSequence.LevelSequencePlayer:CreateLevelSequencePlayer");
+    m_cached.fnSeqPlay                       = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:Play");
+    m_cached.fnSeqPlayLooping                = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:PlayLooping");
+    m_cached.fnSeqPlayTo                     = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:PlayTo");
+    m_cached.fnSeqGetStartTime               = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:GetStartTime");
+    m_cached.fnSeqGetEndTime                 = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:GetEndTime");
+    m_cached.fnSeqGetSequence                = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:GetSequence");
     if (m_cached.fnCreateLevelSequencePlayer) {
         uint16_t psz = 0;
         std::vector<ReflFieldDesc> parms;
@@ -998,6 +989,35 @@ void CameraSequencerController::RefreshCachesOnGt(uint64_t worldGen) {
             }
         }
     }
+}
+
+void CameraSequencerController::LoadRangeCacheOnGt() {
+    RawStructInfo info{};
+    if (m_refl->InspectStructLayout(L"/Script/MovieScene.MovieSceneSequencePlaybackParams", info)) {
+        bool hasFrame = false;
+        int32_t maxEnd = 24;
+        for (const auto& f : info.fields) {
+            maxEnd = std::max(maxEnd, f.offset + f.size);
+            if (f.name == L"Frame") { m_layouts.ppOffFrame = f.offset; hasFrame = true; }
+            else if (f.name == L"PositionType") {
+                m_layouts.ppHasPosType  = true;
+                m_layouts.ppOffPosType  = f.offset;
+                m_layouts.ppSizePosType = f.size;
+            } else if (f.name == L"UpdateMethod") {
+                m_layouts.ppHasUpdateMethod  = true;
+                m_layouts.ppOffUpdateMethod  = f.offset;
+                m_layouts.ppSizeUpdateMethod = f.size;
+            } else if (f.name == L"bHasJumped") {
+                m_layouts.ppHasHasJumped  = true;
+                m_layouts.ppHasJumpedProp = f.prop;
+            }
+        }
+        m_layouts.ppSize            = maxEnd;
+        m_layouts.hasPlaybackParams = hasFrame;
+    }
+    m_cached.fnSeqSetFrameRange              = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:SetFrameRange");
+    m_cached.fnSeqGetCurrentTime             = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:GetCurrentTime");
+    m_cached.fnSeqSetPlaybackPosition        = m_refl->StaticFindObject(L"/Script/MovieScene.MovieSceneSequencePlayer:SetPlaybackPosition");
     if (m_cached.fnSeqSetFrameRange) {
         uint16_t psz = 0;
         std::vector<ReflFieldDesc> parms;
@@ -1274,14 +1294,15 @@ void* CameraSequencerController::FindFollowTargetActorOnGt(const CameraSpec& spe
         return m_refl->IsValidObject(pawn) ? pawn : nullptr;
     }
 
+    std::vector<std::wstring> names;
+    auto find = [&](const wchar_t* cls) {
+        return spec.targetActorName.empty() ? m_refl->FindAllByClass(cls) : m_refl->FindNamedCandidates(cls, names);
+    };
     std::vector<void*> candidates;
-    if (!spec.targetClass.empty()) {
-        candidates = m_refl->FindAllByClass(spec.targetClass.c_str());
-    }
-    if (candidates.empty()) {
-        candidates = m_refl->FindAllByClass(L"Actor");
-    }
-    for (void* actor : candidates) {
+    if (!spec.targetClass.empty()) candidates = find(spec.targetClass.c_str());
+    if (candidates.empty()) candidates = find(L"Actor");
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        void* actor = candidates[i];
         if (!m_refl->IsValidObject(actor)) continue;
         if (!spec.targetClass.empty()) {
             const auto clsChain = m_refl->GetClassAndSuperNames(actor);
@@ -1295,8 +1316,7 @@ void* CameraSequencerController::FindFollowTargetActorOnGt(const CameraSpec& spe
             if (!clsOk) continue;
         }
         if (!spec.targetActorName.empty()) {
-            const std::wstring nm = m_refl->GetObjectFullName(actor);
-            if (!ContainsCaseInsensitiveW(nm, spec.targetActorName)) continue;
+            if (i >= names.size() || !ContainsCaseInsensitiveW(names[i], spec.targetActorName)) continue;
         }
         return actor;
     }
@@ -1947,7 +1967,19 @@ void CameraSequencerController::ApplyFollowPoseOnGt(double dtSec) {
         void* pc = m_refl->ResolveWeak(lay->lockedPc);
         void* target = m_refl->ResolveWeak(lay->followTarget);
         if (!m_refl->IsValidObject(target)) {
+            lay->followTarget = {};
+            lay->followSkelComp = {};
+            const bool enumerate = !lay->spec.targetClass.empty() || !lay->spec.targetActorName.empty();
+            if (enumerate && (lay->lastSearchFrame == m_followFrame || m_followClockSec < lay->nextSearchSec)) return;
+            lay->lastSearchFrame = m_followFrame;
             target = FindFollowTargetActorOnGt(lay->spec, pc);
+            if (!target && enumerate) {
+                lay->nextSearchSec = m_followClockSec + lay->searchDelaySec;
+                lay->searchDelaySec = std::min(1.0, lay->searchDelaySec * 2.0);
+                return;
+            }
+            lay->nextSearchSec = 0.0;
+            lay->searchDelaySec = 0.25;
             lay->followTarget = m_refl->MakeWeak(target);
             if (target && !lay->spec.socketName.empty()) {
                 lay->followSkelComp = m_refl->MakeWeak(ResolveSocketMeshOnGt(target, lay->spec.socketName));
@@ -2071,7 +2103,8 @@ bool CameraSequencerController::ApplyCameraCtlOnGt(const CameraSpec& spec, UndoS
                 ++m_localWorldGen;
                 m_lastObservedWorld = curW;
                 HandleWorldTravelOnGt(world);
-                RefreshCachesOnGt(m_localWorldGen);
+                RefreshCachesOnGt(m_hookHost ? m_hookHost->GetCurrentWorldGeneration() + m_localWorldGen : m_localWorldGen,
+                                  true, m_cached.rangesReady);
             }
         }
     }
@@ -2543,6 +2576,7 @@ bool CameraSequencerController::ApplySeqRangesOnGt(const std::vector<SeqRangeRul
     }
     targetRules = rules;
     m_lastRangeReadbacks.clear();
+    m_readbacksDirty = true;
 
     struct PlayerInfo { void* sp; std::wstring name; };
     std::vector<PlayerInfo> players;
@@ -2617,7 +2651,7 @@ bool CameraSequencerController::ApplySeqRangesOnGt(const std::vector<SeqRangeRul
             ++matchedAny;
             AppliedRangeReadback rb{};
             const bool ok = ApplySinglePlayerRangeOnGt(pi.sp, pi.name, rule, scope, sessionId, rb);
-            m_lastRangeReadbacks.push_back(rb);
+            AppendReadback(rb);
             if (!ok) {
                 outErr = rb.error.empty() ? "sequence_set_frame_range_verification_failed" : rb.error;
                 RestoreScopeOnGt(scope, sessionId, true, false);
@@ -2864,10 +2898,10 @@ bool CameraSequencerController::RestoreScopeOnGt(
             if (scope == UndoScope::Session && (sessionId == 0 || m_sessionSeqId == sessionId)) {
                 m_sessionSeqRules.clear();
                 m_sessionSeqId = 0;
-                if (m_persistentSeqRules.empty()) m_lastRangeReadbacks.clear();
+                if (m_persistentSeqRules.empty()) { m_lastRangeReadbacks.clear(); m_readbacksDirty = true; }
             } else if (scope == UndoScope::Persistent) {
                 m_persistentSeqRules.clear();
-                if (m_sessionSeqRules.empty()) m_lastRangeReadbacks.clear();
+                if (m_sessionSeqRules.empty()) { m_lastRangeReadbacks.clear(); m_readbacksDirty = true; }
             }
         }
     }
@@ -2956,6 +2990,13 @@ void CameraSequencerController::HandleWorldTravelOnGt(void* curWorld) {
     bool invalidatePersistentCam = false;
     auto validateLayer = [&](CameraLayerState& lay, bool& outInvalidated) {
         if (!lay.active) return;
+        lay.lastSearchFrame = UINT64_MAX;
+        lay.nextSearchSec = 0.0;
+        lay.searchDelaySec = 0.25;
+        if (lay.spec.mode == CameraMode::Follow) {
+            lay.followTarget = {};
+            lay.followSkelComp = {};
+        }
         void* pc  = m_refl->ResolveWeak(lay.lockedPc);
         void* cam = m_refl->ResolveWeak(lay.lockedCam);
         if (!isSameWorld(pc) || !isSameWorld(cam)) {
@@ -3003,6 +3044,7 @@ void CameraSequencerController::HandleWorldTravelOnGt(void* curWorld) {
             }),
         m_createdSeqMap.end());
     m_lastRangeReadbacks.clear();
+    m_readbacksDirty = true;
     SyncAtomicFlagsOnGt();
     RefreshActiveMaskAndHooksOnGt();
     UpdatePublishedStatusSnapshot();
@@ -3300,7 +3342,7 @@ void CameraSequencerController::HandleCamSeqPreEventOnGt(void* obj, void* uFn, v
                 {
                     AppliedRangeReadback rb{};
                     const bool ok = ApplySinglePlayerRangeOnGt(obj, spName, rule, sScope, sSid, rb);
-                    m_lastRangeReadbacks.push_back(rb);
+                    AppendReadback(rb);
                     if (!ok && !rb.error.empty()) m_lastError = rb.error;
                     if (ShouldAbortCurrentGtOp()) return;
                 }
@@ -3462,7 +3504,9 @@ bool CameraSequencerController::ApplyPendingSessionOnGameThread(uint64_t session
     }
 
     ScopedGtOpDepth depth(*this);
-    RefreshCachesOnGt(worldGen);
+    RefreshCachesOnGt(worldGen + m_localWorldGen,
+                      !cfg.cameraCtlJson.empty() || ActiveCamLayer() || HasPendingOrDeferredUndo(),
+                      !cfg.seqRangesJson.empty() || !ActiveSeqRules().empty() || HasPendingOrDeferredUndo());
     if (ShouldAbortCurrentGtOp()) { outErr = "mod_unloading"; return false; }
 
     if (!cfg.cameraCtlJson.empty()) {
@@ -3602,10 +3646,61 @@ void CameraSequencerController::OnGameThreadTick(uint64_t worldGen, bool authori
     ScopedGtOpDepth depth(*this);
     if (ShouldAbortCurrentGtOp()) return;
 
-    void* curPc = m_refl->FindPlayerController0(nullptr);
+    m_followClockSec = nowClockSec;
+    if (authoritativeFrameTick) ++m_followFrame;
+
+    // Repeated PE with a stable, already sampled camera needs no controller
+    // enumeration or status serialization. Still service cut protection.
+    if (!authoritativeFrameTick && !m_hasPendingCmds.load(std::memory_order_acquire) &&
+        m_deferredUndo.empty() && m_cached.worldGen == worldGen + m_localWorldGen) {
+        auto* layer = ActiveCamLayer();
+        // Creation and Play remain handled by their own pre/post hooks.
+        if (!layer && !ActiveSeqRules().empty() && nowClockSec < m_nextPcProbeSec &&
+            m_pendingSessionCount.load(std::memory_order_acquire) == 0) return;
+        if (layer && layer->hasSmoothedPose && !layer->holdElapsedZeroThisTick) {
+            ScopedCamSeqDispatchGuard guard;
+            void* pc = m_refl->ResolveWeak(layer->lockedPc);
+            void* world = m_refl->ResolveWeak(m_lastObservedWorld);
+            if (m_refl->IsValidObject(pc) && m_refl->IsValidObject(world) && m_refl->GetWorldOf(pc) == world) {
+                if (!ShouldAbortCurrentGtOp() && layer->antiCutActive) {
+                    PinViewTargetOnGt(pc, m_refl->ResolveWeak(layer->lockedCam));
+                }
+                return;
+            }
+            if (ShouldAbortCurrentGtOp()) return;
+        }
+    }
+
+    // A pure restore still executes the engine LIFO and acknowledgement below.
+    bool idleRestore = false;
+    if (!ActiveCamLayer() && m_persistentSeqRules.empty() && m_sessionSeqRules.empty() &&
+        m_undoStack.empty() && m_deferredUndo.empty() && !m_pendingSessionCount.load(std::memory_order_acquire) &&
+        (!m_hookHost || !m_hookHost->HasRegisteredCamSeqHooks())) {
+        std::lock_guard lock(m_queueMu);
+        idleRestore = m_cmdQueue.size() == 1 && m_cmdQueue.front().kind == GtCommand::Kind::RestoreAll;
+    }
+    const bool refresh = m_hasPendingCmds.load(std::memory_order_acquire) || !m_deferredUndo.empty() ||
+                         m_cached.worldGen != worldGen + m_localWorldGen || nowClockSec >= m_nextPcProbeSec;
+    void* curPc = nullptr;
+    if (!idleRestore) {
+        if (!refresh && !m_tickPc.IsNull()) {
+            void* cached = m_refl->ResolveWeak(m_tickPc);
+            void* world = m_refl->ResolveWeak(m_lastObservedWorld);
+            if (m_refl->IsValidObject(cached) && m_refl->IsValidObject(world) && m_refl->GetWorldOf(cached) == world)
+                curPc = cached;
+        }
+        // Periodically check for a still-live PC superseded by a new local player.
+        if (!curPc && (refresh || !m_tickPc.IsNull())) {
+            curPc = m_refl->FindPlayerController0(nullptr);
+            if (ShouldAbortCurrentGtOp()) return;
+            void* world = curPc ? m_refl->GetWorldOf(curPc) : nullptr;
+            m_tickPc = world ? m_refl->MakeWeak(curPc) : WeakObjectHandle{};
+            m_nextPcProbeSec = nowClockSec + (world ? 0.25 : 0.05);
+        }
+    }
     if (ShouldAbortCurrentGtOp()) return;
     void* curWorld = curPc ? m_refl->GetWorldOf(curPc) : nullptr;
-    WeakObjectHandle curW = m_refl->MakeWeak(curWorld);
+    WeakObjectHandle curW = curWorld ? m_refl->MakeWeak(curWorld) : WeakObjectHandle{};
     if (!curW.IsNull() && curW != m_lastObservedWorld) {
         const bool isTravel = !m_lastObservedWorld.IsNull();
         if (isTravel) {
@@ -3618,7 +3713,10 @@ void CameraSequencerController::OnGameThreadTick(uint64_t worldGen, bool authori
         }
     }
     const uint64_t effectiveGen = worldGen + m_localWorldGen;
-    RefreshCachesOnGt(effectiveGen);
+    if (!idleRestore) {
+        const bool undo = !m_deferredUndo.empty() || (!m_undoStack.empty() && !ActiveCamLayer() && ActiveSeqRules().empty());
+        RefreshCachesOnGt(effectiveGen, ActiveCamLayer() || undo, !ActiveSeqRules().empty() || undo);
+    }
     if (ShouldAbortCurrentGtOp()) return;
 
     FlushDeferredUndoOnGt();
@@ -3642,6 +3740,10 @@ void CameraSequencerController::OnGameThreadTick(uint64_t worldGen, bool authori
             cmd.waiter->started = true;
         }
         std::string resp;
+        if (cmd.kind == GtCommand::Kind::ApplyCamera || cmd.kind == GtCommand::Kind::ApplySeqRanges) {
+            RefreshCachesOnGt(worldGen + m_localWorldGen, cmd.kind == GtCommand::Kind::ApplyCamera,
+                              cmd.kind == GtCommand::Kind::ApplySeqRanges);
+        }
         bool ok = ExecuteCommandOnGt(cmd, resp);
         if (cmd.waiter) {
             std::lock_guard wlock(cmd.waiter->mu);
@@ -3681,7 +3783,11 @@ void CameraSequencerController::OnGameThreadTick(uint64_t worldGen, bool authori
             m_lastTickClockSec = nowClockSec;
         }
         if (ShouldAbortCurrentGtOp()) return;
-        ApplyFollowPoseOnGt(dt);
+        // A duplicate PE is not an explicit reset. Keep the last filtered pose,
+        // while still pinning the view target against external cuts below.
+        if (authoritativeFrameTick || holdDtZero || !lay->hasSmoothedPose) {
+            ApplyFollowPoseOnGt(dt);
+        }
         if (ShouldAbortCurrentGtOp()) return;
         if (lay->antiCutActive) {
             PinViewTargetOnGt(m_refl->ResolveWeak(lay->lockedPc), m_refl->ResolveWeak(lay->lockedCam));
@@ -3695,7 +3801,7 @@ void CameraSequencerController::OnGameThreadTick(uint64_t worldGen, bool authori
 std::string CameraSequencerController::HandleRpcCommand(const std::string& op, const std::string& jsonReq) {
     if (op == "camera_status") {
         std::lock_guard lock(m_statusMu);
-        return m_publishedStatusJson;
+        return m_publishedStatusJson + m_publishedReadbacksJson;
     }
 
     GtCommand cmd{};
@@ -3707,7 +3813,7 @@ std::string CameraSequencerController::HandleRpcCommand(const std::string& op, c
         }
         if (parsed.mode == CameraMode::Keep) {
             std::lock_guard lock(m_statusMu);
-            return m_publishedStatusJson;
+            return m_publishedStatusJson + m_publishedReadbacksJson;
         }
         cmd.kind        = GtCommand::Kind::ApplyCamera;
         cmd.scope       = UndoScope::Persistent;
@@ -3844,7 +3950,15 @@ bool CameraSequencerController::RequestRestoreScopeOnGameThread(UndoScope scope,
     return ok && !ShouldAbortCurrentGtOp();
 }
 
-std::string CameraSequencerController::BuildStatusJsonLocked() const {
+void CameraSequencerController::AppendReadback(AppliedRangeReadback rb) {
+    // Diagnostics only. The separate undo stack retains every live baseline.
+    constexpr size_t maxReadbacks = 64;
+    if (m_lastRangeReadbacks.size() == maxReadbacks) m_lastRangeReadbacks.pop_front();
+    m_lastRangeReadbacks.push_back(std::move(rb));
+    m_readbacksDirty = true;
+}
+
+std::string CameraSequencerController::BuildStatusJsonLocked(bool includeReadbacks) const {
     const CameraLayerState* lay = ActiveCamLayer();
     const bool seqActive = !ActiveSeqRules().empty();
     std::ostringstream oss;
@@ -3867,6 +3981,12 @@ std::string CameraSequencerController::BuildStatusJsonLocked() const {
         << ",\"has_process_event_post_hook\":" << (m_refl && m_refl->HasProcessEventPostHookSupport() ? "true" : "false")
         << ",\"last_error\":\"" << MiniJsonEscape(m_lastError) << "\""
         << ",\"sequence_readbacks\":[";
+    if (includeReadbacks) oss << BuildReadbacksJson();
+    return oss.str();
+}
+
+std::string CameraSequencerController::BuildReadbacksJson() const {
+    std::ostringstream oss;
     for (size_t i = 0; i < m_lastRangeReadbacks.size(); ++i) {
         const auto& rb = m_lastRangeReadbacks[i];
         if (i > 0) oss << ",";
@@ -3886,8 +4006,14 @@ std::string CameraSequencerController::BuildStatusJsonLocked() const {
 }
 
 void CameraSequencerController::UpdatePublishedStatusSnapshot() {
-    std::string json = BuildStatusJsonLocked();
+    std::string json = BuildStatusJsonLocked(false);
+    std::string ranges;
+    if (m_readbacksDirty) ranges = BuildReadbacksJson();
     std::lock_guard lock(m_statusMu);
+    if (m_readbacksDirty) {
+        m_publishedReadbacksJson = std::move(ranges);
+        m_readbacksDirty = false;
+    }
     m_publishedStatusJson = std::move(json);
 }
 

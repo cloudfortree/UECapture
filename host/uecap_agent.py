@@ -7,6 +7,8 @@ Win32 Named Pipe (`\\\\.\\pipe\\ue4ss_capture_<PID>`), with zero Lua script over
 from __future__ import annotations
 
 import argparse
+import _winapi
+from collections.abc import Sequence
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
@@ -32,6 +34,10 @@ PIPE_READMODE_MESSAGE = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 ERROR_MORE_DATA = 234
 ERROR_PIPE_BUSY = 231
+ERROR_SEM_TIMEOUT = 121
+SYNCHRONIZE = 0x00100000
+WAIT_OBJECT_0 = 0
+WAIT_TIMEOUT = 258
 SW_SHOWNOACTIVATE = 4
 SW_MINIMIZE = 6
 SW_SHOWMINNOACTIVE = 7
@@ -167,13 +173,17 @@ def _enumerate_capture_pipe_pids() -> set[int]:
     return pids
 
 
-def _pipe_exists_fast(pipe_path: str) -> bool:
+def _pipe_availability(pipe_path: str) -> str:
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
     k32.WaitNamedPipeW.restype = wintypes.BOOL
     if k32.WaitNamedPipeW(pipe_path, _PIPE_WAIT_EXISTS_NMPWAIT_NOWAIT):
-        return True
-    return ctypes.get_last_error() == ERROR_PIPE_BUSY
+        return "ready"
+    return "busy" if ctypes.get_last_error() in (ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT) else "absent"
+
+
+def _pipe_exists_fast(pipe_path: str) -> bool:
+    return _pipe_availability(pipe_path) != "absent"
 
 
 def _query_process_cmdline_checked(pid: int) -> tuple[str, str, bool]:
@@ -235,7 +245,7 @@ def _query_process_image_and_cmdline(pid: int) -> tuple[str, str]:
     return exe_path, cmdline
 
 
-def _iter_toolhelp_processes() -> list[tuple[int, int, str]]:
+def _iter_toolhelp_processes(*, strict: bool = False) -> list[tuple[int, int, str]]:
     """Snapshot all running `(pid, parent_pid, exe_name)` tuples via native CreateToolhelp32Snapshot."""
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
@@ -249,6 +259,8 @@ def _iter_toolhelp_processes() -> list[tuple[int, int, str]]:
 
     snap = k32.CreateToolhelp32Snapshot(2, 0)
     if snap in (None, INVALID_HANDLE_VALUE):
+        if strict:
+            raise ctypes.WinError(ctypes.get_last_error())
         return []
     rows: list[tuple[int, int, str]] = []
     handle = wintypes.HANDLE(snap)
@@ -258,6 +270,8 @@ def _iter_toolhelp_processes() -> list[tuple[int, int, str]]:
         while ok:
             rows.append((int(entry.pid), int(entry.parent), str(entry.exe)))
             ok = k32.Process32NextW(handle, ctypes.byref(entry))
+        if strict and ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(ctypes.get_last_error())
     finally:
         k32.CloseHandle(handle)
     return rows
@@ -560,7 +574,7 @@ def _get_caller_console_hwnd() -> int:
     return int(k32.GetConsoleWindow() or 0)
 
 
-def _tree_windows(u, target_pids: set[int], *, include_iconic: bool = False) -> dict[int, tuple[int, str]]:
+def _tree_windows(u, target_pids: set[int], *, include_iconic: bool = False, caller_pids: set[int] | None = None) -> dict[int, tuple[int, str]]:
     """Collect top-level HWNDs before moving any. Use the same exclusions on push, verification and restore."""
     handles: list[int] = []
 
@@ -575,7 +589,7 @@ def _tree_windows(u, target_pids: set[int], *, include_iconic: bool = False) -> 
     if not u.EnumWindows(collect, 0) and (handles or ctypes.get_last_error()):
         raise CaptureError(f"EnumWindows failed ({ctypes.get_last_error()})")
     caller_console = _get_caller_console_hwnd()
-    ancestors = None
+    ancestors = caller_pids
     windows = {}
     for hwnd in handles:
         pid = _window_pid(u, hwnd)
@@ -618,7 +632,7 @@ def _window_state_file(pid: int) -> Path:
 
 
 @contextmanager
-def _window_state_lock(pid: int | None):
+def _pid_state_lock(pid: int | None, kind: str):
     """Serialize snapshot ownership changes and restore through the last Win32 write."""
     if not pid:
         yield
@@ -628,18 +642,26 @@ def _window_state_lock(pid: int | None):
     k32.CreateMutexW.restype = wintypes.HANDLE
     k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     k32.ReleaseMutex.argtypes = k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    mutex = k32.CreateMutexW(None, False, rf"Local\UECapture_WindowState_{pid}")
+    mutex = k32.CreateMutexW(None, False, rf"Local\UECapture_{kind}State_{pid}")
     if not mutex:
-        raise CaptureError(f"Cannot open window state mutex for PID {pid}: {ctypes.get_last_error()}")
+        raise CaptureError(f"Cannot open {kind.lower()} state mutex for PID {pid}: {ctypes.get_last_error()}")
     try:
         if k32.WaitForSingleObject(mutex, 5000) not in (0, 0x80):  # acquired or abandoned
-            raise CaptureError(f"Cannot acquire window state mutex for PID {pid}")
+            raise CaptureError(f"Cannot acquire {kind.lower()} state mutex for PID {pid}")
         try:
             yield
         finally:
             k32.ReleaseMutex(mutex)
     finally:
         k32.CloseHandle(mutex)
+
+
+def _window_state_lock(pid: int | None):
+    return _pid_state_lock(pid, "Window")
+
+
+def _mute_state_lock(pid: int):
+    return _pid_state_lock(pid, "Mute")
 
 
 def _placement(u, hwnd: int, pid: int, cls: str) -> dict[str, Any]:
@@ -840,13 +862,14 @@ def _push_pid_windows_to_bottom(
     pending: dict[int, dict[str, Any]] | None = None,
     main_hwnd: int = 0,
     protect_main: bool = False,
+    caller_pids: set[int] | None = None,
 ) -> int:
     """One push. Only the cold-start caller may retry after verification."""
     if diag is None:
         diag = {}
     diag.update(_window_diagnostics())
     u = _window_api()
-    windows = _tree_windows(u, target_pids)
+    windows = _tree_windows(u, target_pids, caller_pids=caller_pids)
     if protect_main:
         fg = _settled_foreground()
         if fg == main_hwnd:
@@ -927,11 +950,12 @@ def _push_pid_windows_to_bottom(
 
 def _verify_tree_windows(
     target_pids: set[int], main_hwnd: int, fg_before: int, diag: dict[str, Any],
+    *, caller_pids: set[int] | None = None,
 ) -> None:
     """Independently read the final desktop after all RPCs, including newly shown siblings."""
     u = _window_api()
     fg, fg_target, uncertain = _foreground_state(u, target_pids, fg_before)
-    windows = _tree_windows(u, target_pids)
+    windows = _tree_windows(u, target_pids, caller_pids=caller_pids)
     windows = {h: w for h, w in windows.items() if h == main_hwnd or not _native_cloak(u, h)}
     # GetWindow(GW_HWNDPREV) reads actual Z order. A changing window
     # chain must not trap the host or yield a successful verification.
@@ -1046,6 +1070,7 @@ def _claim_window_restore(pid: int | None, req: dict[str, Any], session_id: int 
 def _apply_session_windows(
     pipe_name: str, target_pid: int | None, req: dict[str, Any], res: dict[str, Any],
     fg_before: int, *, launched_background: bool, before: dict[int, dict[str, Any]],
+    wait_for_drain: bool = False,
 ) -> None:
     push = req["window_mode"] == "unocclude_bottom"
     if not push and not (target_pid and _window_state_file(target_pid).is_file()):
@@ -1065,7 +1090,9 @@ def _apply_session_windows(
         _claim_window_restore(target_pid, req, owner[1])
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise CaptureError(f"Could not persist window restore request: {exc}") from exc
-    if current.get("state") in ("completed", "failed", "idle", "draining") or current.get("recording") is False:
+    if (current.get("state") in ("completed", "failed", "idle", "draining")
+            or current.get("recording") is False or current.get("ok") is False or current.get("last_error")
+            or current.get("stop_reason") in ("engine_options_failed", "engine_ack_timeout")):
         res.update(current)
         if current.get("state") in ("completed", "failed", "idle"):
             res["recording"] = False
@@ -1103,12 +1130,42 @@ def _apply_session_windows(
         except CaptureError as exc:
             diag["status_error"] = str(exc)
         else:
+            if wait_for_drain and final.get("state") == "draining":
+                _check_start_status(pipe_name, final, *owner, wait_for_drain=True)
             if final.get("state") == "completed" and final.get("ok") is True and not final.get("recording"):
                 res.update(final)
                 res["recording"] = False
                 diag.update(ok=True, skipped_completed=True, completed_during_push=True)
                 return
         raise CaptureError("host_window_verification_failed")
+
+
+def _check_start_status(pipe: str, res: dict[str, Any], request_id: str, session_id: int | None,
+                        *, wait_for_drain: bool) -> None:
+    """Resolve a short start that has already begun draining before committing host state."""
+    draining = res.get("state") == "draining"
+    deadline = time.monotonic() + 30.0 if draining and wait_for_drain else 0.0
+    current = res
+    while True:
+        state = current.get("state")
+        if draining and (not session_id or (current.get("session_id"), current.get("request_id")) != (session_id, request_id)):
+            raise CaptureError(f"Session {session_id} changed while awaiting start completion")
+        reason = current.get("stop_reason")
+        if (current.get("ok") is False or state in ("failed", "idle") or current.get("last_error")
+                or reason in ("engine_options_failed", "engine_ack_timeout")):
+            raise CaptureError(current.get("last_error") or current.get("error") or reason or f"Start ended in {state}")
+        if state != "draining" or not wait_for_drain:
+            if draining and wait_for_drain:
+                if state != "completed" or current.get("ok") is not True:
+                    raise CaptureError(f"Unexpected state after draining session {session_id}: {state}")
+                res.update(current)
+                res["recording"] = False
+            return
+        time.sleep(.02)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CaptureError(f"Session {session_id} did not finish draining before the start deadline")
+        current = pipe_rpc(pipe, {"op": "status"}, timeout_s=min(2.0, remaining))
 
 
 def _process_created(pid: int) -> int | None:
@@ -1130,6 +1187,196 @@ def _process_created(pid: int) -> int | None:
     return None
 
 
+class _LaunchTree:
+    """Pin observed identities until launch and any rollback are finished."""
+
+    def __init__(self, root: int):
+        self.root = root
+        self.job: int | None = None
+        self._root_handle: int | None = None
+        self.handles: dict[int, int] = {}
+        self.births: dict[int, int] = {}
+        self.exits: dict[int, int] = {}
+        self.all_exited = False
+        self.caller_pids = {os.getpid()}
+        k = self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k.WaitForSingleObject.restype = wintypes.DWORD
+        k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k.GetProcessTimes.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+        k.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k.AssignProcessToJobObject.restype = wintypes.BOOL
+        k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+        k.IsProcessInJob.restype = wintypes.BOOL
+        k.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPDWORD,
+        ]
+        k.QueryInformationJobObject.restype = wintypes.BOOL
+        k.ResumeThread.argtypes = [wintypes.HANDLE]
+        k.ResumeThread.restype = wintypes.DWORD
+
+    @property
+    def pid(self) -> int:
+        return self.root
+
+    def poll(self) -> int | None:
+        if self.k32.WaitForSingleObject(self._root_handle, 0) != WAIT_OBJECT_0:
+            return None
+        return _winapi.GetExitCodeProcess(self._root_handle)
+
+    def close(self) -> None:
+        for handle in self.handles.values():
+            self.k32.CloseHandle(handle)
+        self.handles.clear()
+        if self._root_handle:
+            self.k32.CloseHandle(self._root_handle)
+            self._root_handle = None
+        if self.job:
+            self.k32.CloseHandle(self.job)
+            self.job = None
+
+    def _job_members(self) -> list[int] | None:
+        # JobObjectBasicProcessIdList has two DWORDs followed by ULONG_PTR entries.
+        size = 16
+        while size <= 65536:
+            buf = ctypes.create_string_buffer(8 + size * ctypes.sizeof(ctypes.c_size_t))
+            if self.k32.QueryInformationJobObject(self.job, 3, buf, len(buf), None):
+                count = wintypes.DWORD.from_buffer(buf, 4).value
+                if count <= size:
+                    return list((ctypes.c_size_t * count).from_buffer(buf, 8))
+                break
+            if ctypes.get_last_error() != ERROR_MORE_DATA:
+                break
+            size *= 2
+        return None
+
+    def _job_empty(self) -> bool:
+        # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION ends with four DWORD counters.
+        class Accounting(ctypes.Structure):
+            _fields_ = [("times", ctypes.c_int64 * 4), ("faults", wintypes.DWORD),
+                        ("total", wintypes.DWORD), ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
+
+        info = Accounting()
+        return bool(self.k32.QueryInformationJobObject(self.job, 1, ctypes.byref(info),
+                                                       ctypes.sizeof(info), None) and info.active == 0)
+
+    def _times(self, handle: int, *, exited: bool = False) -> int | None:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not self.k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        t = times[1] if exited else times[0]
+        return (t.dwHighDateTime << 32) | t.dwLowDateTime
+
+    def _observe(self, pid: int, parent: int | None) -> bool:
+        handle = self.k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
+        if not handle:
+            return False  # inaccessible or vanished between snapshot and open
+        try:
+            if self.job:
+                member = wintypes.BOOL()
+                if not self.k32.IsProcessInJob(handle, self.job, ctypes.byref(member)) or not member.value:
+                    return False
+            birth = self._times(handle)
+            if birth is None:
+                return False
+            if parent is not None and (birth < self.births[parent] or
+                                       (parent in self.exits and birth > self.exits[parent])):
+                return True  # recycled numeric parent, unrelated to this launch
+            self.births[pid] = birth
+            self.handles[pid] = handle
+            return True
+        finally:
+            if pid not in self.handles:
+                self.k32.CloseHandle(handle)
+
+    def refresh(self) -> list[int]:
+        self.all_exited = False
+        try:
+            rows = _iter_toolhelp_processes(strict=True)
+        except OSError:
+            rows = []  # incomplete snapshot cannot establish tree exit
+        self.caller_pids = _ancestor_pids({os.getpid()}, rows=rows) | {os.getpid()}
+        children: dict[int, list[int]] = {}
+        for pid, ppid, _ in rows:
+            children.setdefault(ppid, []).append(pid)
+        if self.root not in self.handles and not self._observe(self.root, None):
+            return []
+        complete = bool(rows)
+        if self.job:
+            members = self._job_members()
+            if members is not None:
+                # Pin descendants before use, even if their immediate parent was never sampled.
+                for pid in members:
+                    if pid not in self.handles:
+                        self._observe(pid, None)
+                children.clear()
+        live = []
+        # A departed launcher can still be the parent of a newly visible process.
+        queue = list(self.handles)
+        for pid in queue:
+            handle = self.handles[pid]
+            if pid not in self.exits:
+                state = self.k32.WaitForSingleObject(handle, 0)
+                if state == WAIT_TIMEOUT:
+                    live.append(pid)
+                elif state == WAIT_OBJECT_0:
+                    end = self._times(handle, exited=True)
+                    if end is None:
+                        complete = False
+                        continue
+                    self.exits[pid] = end
+                else:
+                    complete = False
+                    continue
+            for child in children.get(pid, ()):
+                if child in self.handles:
+                    continue
+                if not self._observe(child, pid):
+                    complete = False
+                elif child in self.handles:
+                    queue.append(child)
+        self.all_exited = len(self.exits) == len(self.handles) and (self._job_empty() if self.job else complete)
+        return live
+
+
+def _spawn_launch_process(command: str, *, cwd: str, env: dict[str, str],
+                          startupinfo: subprocess.STARTUPINFO, creationflags: int) -> _LaunchTree:
+    # Popen closes the primary thread handle. Keep it until assignment so a fast launcher
+    # cannot spawn an unobserved descendant before joining our unnamed, non-killing job.
+    tree = _LaunchTree(0)
+    k = tree.k32
+    create_suspended = 0x00000004
+    hp, ht, pid, _ = _winapi.CreateProcess(
+        None, command, None, None, False, creationflags | create_suspended, env, cwd, startupinfo,
+    )
+    tree.root = pid
+    tree._root_handle = hp
+    resumed = False
+    try:
+        tree.job = k.CreateJobObjectW(None, None)
+        if tree.job and not k.AssignProcessToJobObject(tree.job, hp):
+            k.CloseHandle(tree.job)
+            tree.job = None  # e.g. a parent job disallows nesting. Use pinned Toolhelp observations.
+        if k.ResumeThread(ht) == 0xFFFFFFFF:
+            raise ctypes.WinError(ctypes.get_last_error())
+        resumed = True
+        return tree
+    finally:
+        k.CloseHandle(ht)
+        if not resumed:
+            try:
+                # Only our just-created, still-suspended root can enter this failure path.
+                _winapi.TerminateProcess(hp, 1)
+            finally:
+                tree.close()
+
+
 def _process_tree(root_pid: int) -> list[int]:
     snap_rows = _iter_toolhelp_processes()
     children: dict[int, list[int]] = {}
@@ -1148,10 +1395,10 @@ def _process_tree(root_pid: int) -> list[int]:
     return result
 
 
-def _ancestor_pids(pids: set[int]) -> set[int]:
+def _ancestor_pids(pids: set[int], *, rows: list[tuple[int, int, str]] | None = None) -> set[int]:
     if not pids:
         return set()
-    parent_map = {pid: ppid for pid, ppid, _exe in _iter_toolhelp_processes()}
+    parent_map = {pid: ppid for pid, ppid, _exe in (rows if rows is not None else _iter_toolhelp_processes())}
     out: set[int] = set()
     queue = list(pids)
     seen = set(pids)
@@ -1532,6 +1779,11 @@ def validate_audio_capture_preconditions(
     is_upstream_det = (mode_low == "deterministic") or (mode_low == "auto" and pacing_low != "realtime")
     session_mute_permitted = bool(allow_session_mute and is_upstream_det)
 
+    if pacing_low == "realtime" and mode_low == "deterministic":
+        raise CaptureError(
+            "unsupported_audio_pacing_combination: `--audio-mode deterministic` requires CFR pacing "
+            "(`game_tick` or `every_present`); use `--audio-mode realtime` or `auto` with `--pacing realtime`."
+        )
     if no_sound or _has_nosound_flag(launch_args) or (target_cmdline and _has_nosound_flag(target_cmdline)):
         raise CaptureError(
             "Audio capture conflict (anti-fake-silence): `-nosound` disables UE audio rendering and cannot be combined with audio capture."
@@ -1595,26 +1847,219 @@ def _mute_state_file(pid: int) -> Path:
     return tmp_dir / f"uecap_mute_state_{pid}.json"
 
 
-def _save_mute_snapshot_file(pid: int, snapshot: dict[tuple[str, str, int], bool]) -> Path:
-    p = _mute_state_file(pid)
-    payload = [
-        {"device_id": k[0], "session_instance_id": k[1], "pid": int(k[2]), "orig_muted": bool(v)}
-        for k, v in snapshot.items()
-    ]
-    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+_MuteKey = tuple[str, str, int]
+
+
+def _write_mute_json_locked(p: Path, payload: Any) -> Path:
+    tmp = p.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError as exc:
+        raise CaptureError(f"Cannot save mute snapshot {p}: {exc}") from exc
+    finally:
+        tmp.unlink(missing_ok=True)
     return p
 
 
-def _load_mute_snapshot_file(pid: int) -> dict[tuple[str, str, int], bool]:
+def _replace_mute_snapshot_locked(pid: int, snapshot: dict[_MuteKey, bool],
+                                  versions: dict[_MuteKey, str]) -> Path:
+    # Keep the legacy list and omit the version for untouched legacy entries.
+    return _write_mute_json_locked(_mute_state_file(pid), [
+        {"device_id": k[0], "session_instance_id": k[1], "pid": k[2], "orig_muted": bool(v),
+         **({"version": versions[k]} if versions.get(k) else {})}
+        for k, v in snapshot.items()
+    ])
+
+
+def _read_mute_snapshot_locked(pid: int, versions: dict[_MuteKey, str] | None = None) -> dict[_MuteKey, bool]:
     p = _mute_state_file(pid)
-    if not p.is_file():
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        out: dict[_MuteKey, bool] = {}
+        for item in raw:
+            key = (str(item["device_id"]), str(item["session_instance_id"]), int(item["pid"]))
+            out[key] = bool(item["orig_muted"])
+            if versions is not None:
+                versions[key] = str(item.get("version", ""))
+        return out
+    except FileNotFoundError:
         return {}
-    raw = json.loads(p.read_text(encoding="utf-8"))
-    out: dict[tuple[str, str, int], bool] = {}
-    for item in raw:
-        key = (str(item["device_id"]), str(item["session_instance_id"]), int(item["pid"]))
-        out[key] = bool(item["orig_muted"])
-    return out
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise CaptureError(f"Cannot read mute snapshot {p}: {exc}") from exc
+
+
+def _load_mute_snapshot_file(pid: int) -> dict[tuple[str, str, int], bool]:
+    with _mute_state_lock(pid):
+        return _read_mute_snapshot_locked(pid)
+
+
+def _save_mute_snapshot_file(pid: int, snapshot: dict[tuple[str, str, int], bool]) -> Path:
+    with _mute_state_lock(pid):
+        return _publish_mute_locked(pid, snapshot, {})
+
+
+def _publish_mute_locked(pid: int, snapshot: dict[_MuteKey, bool], owned: dict[_MuteKey, str]) -> Path:
+    """Publish the first baseline before another process can observe our temporary mute."""
+    versions: dict[_MuteKey, str] = {}
+    saved = _read_mute_snapshot_locked(pid, versions)
+    dirty = False
+    claimed = {}
+    for key, original in snapshot.items():
+        if key in owned:
+            continue
+        if key not in saved:
+            saved[key] = original
+            versions[key] = uuid.uuid4().hex
+            dirty = True
+        else:
+            snapshot[key] = saved[key]
+        claimed[key] = versions[key]
+    if dirty:
+        _replace_mute_snapshot_locked(pid, saved, versions)
+    owned.update(claimed)
+    return _mute_state_file(pid)
+
+
+def _owned_mute_locked(pid: int, snapshot: dict[_MuteKey, bool], owned: dict[_MuteKey, str]) -> dict[_MuteKey, bool]:
+    versions: dict[_MuteKey, str] = {}
+    saved = _read_mute_snapshot_locked(pid, versions)
+    return {k: v for k, v in snapshot.items()
+            if (k not in saved and k not in owned) or (saved.get(k) == v and versions.get(k) == owned.get(k))}
+
+
+def _forget_restored_mute_locked(pid: int, consumed: dict[_MuteKey, bool],
+                                 owned: dict[_MuteKey, str] | None = None) -> None:
+    versions: dict[_MuteKey, str] = {}
+    saved = _read_mute_snapshot_locked(pid, versions)
+    remaining = {k: v for k, v in saved.items() if consumed.get(k) != v
+                 or (owned is not None and owned.get(k) != versions[k])}
+    if remaining == saved:
+        return
+    if remaining:
+        _replace_mute_snapshot_locked(pid, remaining, versions)
+    else:
+        _mute_state_file(pid).unlink(missing_ok=True)
+
+
+def _pause_file(pid: int) -> Path:
+    return _mute_state_file(pid).with_name(f"uecap_mute_pause_{pid}.json")
+
+
+def _pauses_locked(pid: int) -> dict[str, dict]:
+    try:
+        leases = json.loads(_pause_file(pid).read_text(encoding="utf-8"))
+        if not isinstance(leases, dict) or any(not isinstance(v, dict) or type(v.get("owner")) is not int
+                                               for v in leases.values()):
+            raise ValueError("invalid mute pause lease")
+        return leases
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise CaptureError(f"Cannot read mute pause for PID {pid}: {exc}") from exc
+
+
+def _set_pause_locked(pid: int, token: str, lease: dict | None) -> None:
+    leases = _pauses_locked(pid)
+    if lease is not None:
+        leases[token] = lease
+    elif leases.pop(token, None) is None:
+        return
+    if leases:
+        _write_mute_json_locked(_pause_file(pid), leases)
+    else:
+        _pause_file(pid).unlink(missing_ok=True)
+
+
+def _live_pauses_locked(pid: int) -> dict[str, dict]:
+    leases = _pauses_locked(pid)
+    for token, lease in list(leases.items()):
+        owner = lease["owner"]
+        if not _is_pid_alive(owner) or (lease.get("created") and
+                                       _process_created(owner) not in (None, lease["created"])):
+            _set_pause_locked(pid, token, None)
+            del leases[token]
+    return leases
+
+
+def _retire_audio_pause(pid: int | None, status: dict) -> None:
+    # A delayed terminal response must never remove the next session's pause.
+    if (not pid or not status.get("request_id") or _is_status_session_active(status)
+            or status.get("state") not in ("completed", "failed", "idle")):
+        return
+    with _mute_state_lock(pid):
+        for token, lease in _pauses_locked(pid).items():
+            if (lease.get("session_id"), lease.get("request_id")) == (status.get("session_id"), status["request_id"]):
+                _set_pause_locked(pid, token, None)
+
+
+def _prune_audio_pauses(pid: int) -> None:
+    # A nonblocking start transfers its lease to the target. Sample the native session
+    # outside the mutex, then remove only the exact generation we sampled.
+    with _mute_state_lock(pid):
+        leases = _live_pauses_locked(pid)
+    for token, lease in leases.items():
+        if "pipe" not in lease:
+            continue
+        try:
+            audio_only = lease.get("audio_only")
+            st = pipe_rpc(lease["pipe"], {"op": "audio_status" if audio_only else "status"}, timeout_s=1.0)
+        except CaptureError:
+            continue  # A busy pipe cannot establish that the recording ended.
+        if audio_only:
+            if st.get("active") is not False:
+                continue
+        elif _is_status_session_active(st):
+            if (st.get("session_id") == lease.get("session_id") or
+                    (_is_status_audio_capturing(st) and st.get("allow_session_mute") is not True)):
+                continue
+        elif st.get("state") not in ("failed", "completed", "idle"):
+            continue
+        with _mute_state_lock(pid):
+            if _pauses_locked(pid).get(token) == lease:
+                _set_pause_locked(pid, token, None)
+
+
+def _restore_saved_mute(pid: int, *, explicit: bool = False) -> dict[str, Any] | None:
+    with _mute_state_lock(pid):
+        saved = _read_mute_snapshot_locked(pid)
+        if not saved and not explicit:
+            return None
+        stats = restore_process_audio_mute(saved, root_pid=pid)
+        _mute_state_file(pid).unlink(missing_ok=True)
+        return stats
+
+
+def _change_saved_mute(pid: int, mute: bool) -> list[dict[str, Any]] | None:
+    if mute:
+        _prune_audio_pauses(pid)
+    with _mute_state_lock(pid):
+        if mute and _live_pauses_locked(pid):
+            return None
+        versions: dict[_MuteKey, str] = {}
+        saved = _read_mute_snapshot_locked(pid, versions)
+        # Keep the immediate rollback values separate from the original persisted baseline.
+        current: dict[tuple[str, str, int], bool] = {}
+        try:
+            _, changed = set_process_audio_mute(pid, mute, snapshot=current)
+            for row in changed:
+                key = (row["device_id"], row["session_instance_id"], row["pid"])
+                row["orig_muted"] = saved.setdefault(key, current[key])
+                versions[key] = uuid.uuid4().hex
+            _replace_mute_snapshot_locked(pid, saved, versions)
+            return changed
+        except CaptureError as exc:
+            if current:
+                try:
+                    restore_process_audio_mute(current, root_pid=pid)
+                except CaptureError as rollback:
+                    for key, original in current.items():
+                        saved.setdefault(key, original)
+                        versions[key] = uuid.uuid4().hex
+                    path = _replace_mute_snapshot_locked(pid, saved, versions)
+                    raise CaptureError(f"{exc} (rollback failed, snapshot preserved at {path}): {rollback}") from exc
+                raise CaptureError(f"{exc} (rolled back partial mute change)") from exc
+            raise
 
 
 def _extract_pid_from_pipe(pipe_name: str) -> int | None:
@@ -1660,21 +2105,92 @@ def _expand_ue_basedir(arguments: str) -> str:
     return re.sub(r'(?:[^\s"]|"(?:\\.|[^"\\])*")+', expand, arguments)
 
 
-def _late_launch_pipe(root_pid: int, seen_pids: set[int]) -> str | None:
-    """Give a still-initializing background guard one bounded chance to disarm."""
-    # One shared budget for the launch tree. Never auto-discover an unrelated
-    # session or wait for a SwapChain just to issue window_ctl(restore).
-    candidates = [root_pid, *sorted(seen_pids - {root_pid})]
+def _late_launch_pipe(tree: _LaunchTree) -> str | None:
+    """Give live launch processes one shared second to accept a restore."""
     deadline = time.monotonic() + 1.0
     while True:
-        for pid in candidates:
+        for pid in tree.refresh():
             pipe = rf"\\.\pipe\{_CAPTURE_PIPE_PREFIX}{pid}"
-            if _pipe_exists_fast(pipe):
+            if _pipe_availability(pipe) == "ready":
                 return pipe
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
         time.sleep(min(0.05, remaining))
+
+
+_MANAGED_LAUNCH_ENV_KEYS = frozenset({"UECAP_BACKGROUND"})
+_LAUNCH_EXIT_GRACE_S = 0.5
+
+
+def _append_error_sentence(exc: Exception, sentence: str) -> CaptureError:
+    return CaptureError(f"{str(exc).rstrip('.')}. {sentence}")
+
+
+def _validate_launch_env_sequence(values: Sequence[str], flag: str) -> Sequence[str]:
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise CaptureError(f"{flag} must be a sequence of strings")
+    return values
+
+
+def _parse_launch_env(
+    launch_env: Sequence[str],
+    launch_unset_env: Sequence[str],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    raw_env = _validate_launch_env_sequence(launch_env, "--launch-env")
+    raw_unset = _validate_launch_env_sequence(launch_unset_env, "--launch-unset-env")
+
+    assignments: list[tuple[str, str]] = []
+    for item in raw_env:
+        if not isinstance(item, str):
+            raise CaptureError("--launch-env must be a sequence of strings")
+        if "\x00" in item:
+            raise CaptureError("Environment variable names and values must not contain NUL")
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise CaptureError("--launch-env requires KEY=VALUE")
+        if not key or key != key.strip():
+            raise CaptureError("Environment variable names must be nonempty and have no surrounding whitespace")
+        if key.upper() in _MANAGED_LAUNCH_ENV_KEYS:
+            raise CaptureError("UECAP_BACKGROUND is managed by --launch-mode")
+        assignments.append((key, value))
+
+    removals: list[str] = []
+    for key in raw_unset:
+        if not isinstance(key, str):
+            raise CaptureError("--launch-unset-env must be a sequence of strings")
+        if "\x00" in key:
+            raise CaptureError("Environment variable names and values must not contain NUL")
+        if "=" in key:
+            raise CaptureError("--launch-unset-env requires KEY without '='")
+        if not key or key != key.strip():
+            raise CaptureError("Environment variable names must be nonempty and have no surrounding whitespace")
+        if key.upper() in _MANAGED_LAUNCH_ENV_KEYS:
+            raise CaptureError("UECAP_BACKGROUND is managed by --launch-mode")
+        removals.append(key)
+
+    return assignments, removals
+
+
+def _apply_launch_env(
+    env: dict[str, str],
+    assignments: Sequence[tuple[str, str]],
+    removals: Sequence[str],
+) -> None:
+    index: dict[str, list[str]] = {}
+    for existing_key in env:
+        index.setdefault(existing_key.upper(), []).append(existing_key)
+
+    for key in removals:
+        for existing_key in index.pop(key.upper(), ()):
+            env.pop(existing_key, None)
+
+    for key, value in assignments:
+        upper = key.upper()
+        for existing_key in index.pop(upper, ()):
+            env.pop(existing_key, None)
+        env[key] = value
+        index[upper] = [key]
 
 
 def launch_ue_game(
@@ -1688,9 +2204,24 @@ def launch_ue_game(
     mute_boot: bool = False,
     mute_until_record: bool = False,
     mute_snapshot: dict[tuple[str, str, int], bool] | None = None,
+    mute_versions: dict[_MuteKey, str] | None = None,
     audio_backend: Any = None,
+    launch_env: Sequence[str] = (),
+    launch_unset_env: Sequence[str] = (),
 ) -> tuple[str, int]:
     """Background launch arms the in-process window guard before the first swap chain."""
+    raw_env = _validate_launch_env_sequence(launch_env, "--launch-env")
+    raw_unset = _validate_launch_env_sequence(launch_unset_env, "--launch-unset-env")
+    if (raw_env or raw_unset) and (
+        mode not in ("background", "foreground")
+        or not isinstance(exe_path, (str, os.PathLike))
+        or not str(exe_path).strip()
+    ):
+        raise CaptureError(
+            "--launch-env and --launch-unset-env require --launch-mode background or foreground and --exe"
+        )
+    assignments, removals = _parse_launch_env(raw_env, raw_unset)
+
     exe = Path(exe_path)
     if not exe.is_file():
         raise CaptureError(f"Executable not found: {exe_path}")
@@ -1703,19 +2234,29 @@ def launch_ue_game(
         command += " -nosound"
 
     env = os.environ.copy()
+    if assignments or removals:
+        _apply_launch_env(env, assignments, removals)
     eff_app_id = (steam_app_id or "").strip() or _detect_steam_app_id_for_exe(exe)
     if eff_app_id:
-        env["SteamAppId"] = eff_app_id
-        env["SteamGameId"] = eff_app_id
-        env["SteamOverlayGameId"] = eff_app_id
+        _apply_launch_env(
+            env,
+            (
+                ("SteamAppId", eff_app_id),
+                ("SteamGameId", eff_app_id),
+                ("SteamOverlayGameId", eff_app_id),
+            ),
+            (),
+        )
 
     fg_before = _get_foreground_hwnd() if mode == "background" else 0
     si = subprocess.STARTUPINFO()
     if mode == "background":
-        env["UECAP_BACKGROUND"] = "1"
+        _apply_launch_env(env, (("UECAP_BACKGROUND", "1"),), ())
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = subprocess.SW_HIDE
-    proc = subprocess.Popen(
+    elif mode == "foreground":
+        _apply_launch_env(env, (), ("UECAP_BACKGROUND",))
+    proc = _spawn_launch_process(
         command,
         cwd=str(exe.parent),
         env=env,
@@ -1725,48 +2266,106 @@ def launch_ue_game(
 
     apply_boot_mute = bool(mute_boot or mute_until_record)
     active_mute_snap = mute_snapshot if mute_snapshot is not None else ({} if apply_boot_mute else None)
-    seen_tree_pids: set[int] = {proc.pid}
+    boot_versions = mute_versions if mute_versions is not None else {}
+
+    def finish_launch(pipe: str, pid: int) -> tuple[str, int]:
+        if active_mute_snap and pid != proc.pid:
+            # The pipe may be owned by a child. Establish its baseline before retiring the launcher copy.
+            child_versions: dict[_MuteKey, str] = {}
+            with _mute_state_lock(pid):
+                _publish_mute_locked(pid, active_mute_snap, child_versions)
+            with _mute_state_lock(proc.pid):
+                _forget_restored_mute_locked(proc.pid, active_mute_snap, boot_versions)
+            boot_versions.clear()
+            boot_versions.update(child_versions)
+        return pipe, pid
+
+    tree = proc if isinstance(proc, _LaunchTree) else _LaunchTree(proc.pid)
     pending_windows: dict[int, dict[str, Any]] = {}
     window_snapshot = None
     native_sticky_pipe: str | None = None
     last_mute_err: Exception | None = None
+    saw_pipe: str | None = None
+    busy_pipe: str | None = None
+    last_status: dict[str, Any] | None = None
+    last_status_pipe: str | None = None
+    last_status_err: str | None = None
+    exited_since: float | None = None
+    root_tree_exited = False
+
+    def _format_launch_detail() -> str:
+        if saw_pipe is None:
+            if busy_pipe:
+                return f"pipe {busy_pipe} appeared but was busy"
+            return "no capture pipe appeared in the launch process tree"
+        if last_status is not None:
+            summary = (
+                f"pipe {last_status_pipe} responded "
+                f"(pid={last_status.get('pid')}, hooks_installed={last_status.get('hooks_installed')}, "
+                f"swapchain={last_status.get('swapchain_width')}x{last_status.get('swapchain_height')})"
+            )
+            if last_status_err:
+                summary += f"; latest status RPC failed: {last_status_err}"
+            return summary
+        return f"pipe {saw_pipe} appeared but status RPC failed: {last_status_err or 'no response'}"
+
     deadline = time.monotonic() + wait_pipe_s
+
+    def launch_rpc(pipe: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CaptureError("Launch RPC deadline expired")
+        return pipe_rpc(pipe, payload, timeout_s=min(timeout_s, remaining))
+
     try:
         while time.monotonic() < deadline:
-            tree_pids = _process_tree(proc.pid)
-            seen_tree_pids.update(tree_pids)
+            probe_pids = tree.refresh()
+            live_pids = set(probe_pids)
             if mode == "background":
-                _push_pid_windows_to_bottom(seen_tree_pids, fg_before, pending=pending_windows)
-            if apply_boot_mute:
+                _push_pid_windows_to_bottom(live_pids, fg_before, pending=pending_windows, caller_pids=tree.caller_pids)
+            if apply_boot_mute and live_pids:
                 try:
-                    set_process_audio_mute(
-                        proc.pid, True, snapshot=active_mute_snap, backend=audio_backend, pids=seen_tree_pids
-                    )
+                    with _mute_state_lock(proc.pid):
+                        try:
+                            set_process_audio_mute(
+                                proc.pid, True, snapshot=active_mute_snap, backend=audio_backend, pids=live_pids
+                            )
+                        finally:
+                            if active_mute_snap:
+                                _publish_mute_locked(proc.pid, active_mute_snap, boot_versions)
                     last_mute_err = None
                 except CaptureError as exc:
                     last_mute_err = exc
-            for cpid in tree_pids:
+            for cpid in probe_pids:
                 p_name = rf"\\.\pipe\{_CAPTURE_PIPE_PREFIX}{cpid}"
-                if not _pipe_exists_fast(p_name):
+                availability = _pipe_availability(p_name)
+                if availability == "busy":
+                    busy_pipe = p_name
                     continue
+                if availability != "ready":
+                    continue
+                saw_pipe = p_name
                 if mode == "background":
                     # The launch guard is live before a swap chain exists.
                     # A boot timeout or a lost arm reply also needs rollback.
                     native_sticky_pipe = p_name
                 try:
-                    st = pipe_rpc(p_name, {"op": "status"}, timeout_s=0.6)
-                except Exception:
+                    st = launch_rpc(p_name, {"op": "status"}, timeout_s=0.6)
+                except Exception as status_exc:
+                    last_status_err = f"{p_name}: {status_exc}"
                     continue
+                last_status = st
+                last_status_pipe = p_name
+                last_status_err = None
                 if st.get("pid") == cpid and st.get("hooks_installed") and int(st.get("swapchain_width") or 0) >= 64:
                     if apply_boot_mute and last_mute_err is not None:
                         raise CaptureError(f"Boot audio mute failed: {last_mute_err}")
                     if mode == "background":
                         while True:
-                            seen_tree_pids.update(_process_tree(proc.pid))
                             u = _window_api()
                             before = {h: _placement(u, h, p, cls)
-                                      for h, (p, cls) in _tree_windows(u, seen_tree_pids).items()}
-                            wc_res = pipe_rpc(
+                                      for h, (p, cls) in _tree_windows(u, live_pids, caller_pids=tree.caller_pids).items()}
+                            wc_res = launch_rpc(
                                 p_name,
                                 {
                                     "op": "window_ctl",
@@ -1787,46 +2386,64 @@ def launch_ue_game(
                                 raise CaptureError(
                                     f"Background launch window_ctl(unocclude_bottom) failed: {wc_res}"
                                 )
-                            seen_tree_pids.update(_process_tree(proc.pid))
                             push_diag = _window_diagnostics()
                             pushed_sync = _push_pid_windows_to_bottom(
-                                seen_tree_pids, fg_before, sync_zorder=True, diag=push_diag,
+                                live_pids, fg_before, sync_zorder=True, diag=push_diag, caller_pids=tree.caller_pids,
                                 snapshot=window_snapshot, main_hwnd=main_hwnd, before=before,
                             )
-                            wc_q = pipe_rpc(p_name, {"op": "window_ctl", "mode": "query"}, timeout_s=1.0)
+                            wc_q = launch_rpc(p_name, {"op": "window_ctl", "mode": "query"}, timeout_s=1.0)
                             win_visible_ok = (wc_q.get("visible") is True) and not bool(wc_q.get("iconic"))
                             target_hwnd = int(wc_q.get("hwnd") or main_hwnd)
-                            seen_tree_pids.update(_process_tree(proc.pid))
-                            if cpid != proc.pid:
-                                seen_tree_pids.update(_process_tree(cpid))
-                            _verify_tree_windows(seen_tree_pids, target_hwnd, fg_before, push_diag)
+                            # The status/previous verification round supplied the push set.
+                            # Sample once after query so newly spawned siblings cannot escape verification.
+                            live_pids = set(tree.refresh())
+                            if cpid not in live_pids:
+                                raise CaptureError(f"Cannot verify live window owner PID {cpid}")
+                            _verify_tree_windows(live_pids, target_hwnd, fg_before, push_diag, caller_pids=tree.caller_pids)
                             fg_still_target = bool(wc_q.get("foreground")) or push_diag["fg_still_target"]
                             if (wc_q.get("ok") and win_visible_ok and target_hwnd == main_hwnd
                                     and wc_q.get("cloaked", True) and wc_q.get("sticky_bottom", True)
                                     and pushed_sync > 0 and push_diag["ok"] and not fg_still_target):
-                                return p_name, cpid
+                                return finish_launch(p_name, cpid)
                             last_win_err = (
                                 "Background launch failed window verification "
                                 f"(visible={win_visible_ok}, pushed_sync={pushed_sync}, fg_still_target={fg_still_target}, "
                                 f"wc_res={wc_res}, wc_q={wc_q}, push_diag={push_diag})"
                             )
-                            if time.monotonic() >= deadline:
+                            if time.monotonic() + 0.1 >= deadline:
                                 raise CaptureError(last_win_err)
                             time.sleep(0.1)
-                    return p_name, cpid
-            time.sleep(0.15)
-        raise CaptureError(f"UECapture pipe did not report an active SwapChain for launch PID {proc.pid} within {wait_pipe_s}s.")
+                    return finish_launch(p_name, cpid)
+            root_rc = proc.poll()
+            if root_rc is None or not tree.all_exited:
+                exited_since = None
+            else:
+                now = time.monotonic()
+                if exited_since is None:
+                    exited_since = now
+                elif now - exited_since >= _LAUNCH_EXIT_GRACE_S:
+                    root_tree_exited = True
+                    raise CaptureError(
+                        f"Launched process PID {proc.pid} exited with code {root_rc} "
+                        f"before reporting an active SwapChain ({_format_launch_detail()})"
+                    )
+            time.sleep(min(0.15, max(0.0, deadline - time.monotonic())))
+        raise CaptureError(
+            f"UECapture pipe did not report an active SwapChain for launch PID {proc.pid} "
+            f"within {wait_pipe_s}s ({_format_launch_detail()})"
+        )
     except Exception as exc:
-        if mode == "background":
+        if mode == "background" and not root_tree_exited:
             try:
-                if not native_sticky_pipe:
-                    native_sticky_pipe = _late_launch_pipe(proc.pid, seen_tree_pids)
+                # Cleanup has its own bounded budget after the launch deadline.
+                if not native_sticky_pipe or _extract_pid_from_pipe(native_sticky_pipe) not in tree.refresh():
+                    native_sticky_pipe = _late_launch_pipe(tree)
                 if native_sticky_pipe:
                     restored_native = pipe_rpc(native_sticky_pipe, {"op": "window_ctl", "mode": "restore"}, timeout_s=2.0)
                     if restored_native.get("sticky_bottom") or (restored_native.get("found") and not restored_native.get("ok")):
-                        exc = CaptureError(f"{exc}. Native window rollback incomplete: {restored_native}")
+                        exc = _append_error_sentence(exc, f"Native window rollback incomplete: {restored_native}")
             except Exception as restore_exc:
-                exc = CaptureError(f"{exc}. Native window rollback failed: {restore_exc}")
+                exc = _append_error_sentence(exc, f"Native window rollback failed: {restore_exc}")
         if window_snapshot is None and pending_windows:
             # No pipe HWND was ever identified. A target console can still
             # be unminimized safely without guessing which GUI is the game.
@@ -1838,21 +2455,27 @@ def launch_ue_game(
             try:
                 restored = window_snapshot.restore()
                 if not restored["ok"]:
-                    exc = CaptureError(f"{exc}. Window rollback incomplete: {restored}")
+                    exc = _append_error_sentence(exc, f"Window rollback incomplete: {restored}")
             except (CaptureError, OSError) as restore_exc:
-                exc = CaptureError(f"{exc}. Window rollback failed: {restore_exc}")
+                exc = _append_error_sentence(exc, f"Window rollback failed: {restore_exc}")
         if apply_boot_mute and active_mute_snap:
             try:
-                restore_process_audio_mute(
-                    active_mute_snap, root_pid=proc.pid, backend=audio_backend, pids=seen_tree_pids
-                )
+                live_pids = set(tree.refresh())
+                with _mute_state_lock(proc.pid):
+                    ours = _owned_mute_locked(proc.pid, active_mute_snap, boot_versions)
+                    live_snap = {key: val for key, val in ours.items() if key[2] in live_pids}
+                    if live_snap:
+                        restore_process_audio_mute(
+                            live_snap, root_pid=proc.pid, backend=audio_backend, pids=live_pids
+                        )
+                    _forget_restored_mute_locked(proc.pid, ours, boot_versions)
                 active_mute_snap.clear()
             except CaptureError as rest_exc:
                 snap_path = _save_mute_snapshot_file(proc.pid, active_mute_snap)
                 exc = CaptureError(
-                    f"{exc}; ALSO failed to restore boot audio mute (snapshot preserved at {snap_path}): {rest_exc}"
+                    f"{str(exc).rstrip('.')}; ALSO failed to restore boot audio mute (snapshot preserved at {snap_path}): {rest_exc}"
                 )
-        if mode == "background":
+        if mode == "background" and not root_tree_exited:
             restore_pid = _extract_pid_from_pipe(native_sticky_pipe or "") or proc.pid
             raise CaptureError(
                 f"{exc}\nPID {restore_pid} may still be initializing with its windows hidden in the background. "
@@ -1862,6 +2485,8 @@ def launch_ue_game(
         if isinstance(exc, (OSError, ValueError, KeyError, TypeError)):
             raise CaptureError(f"Background launch failed: {exc}") from exc
         raise exc
+    finally:
+        tree.close()
 
 
 def _default_rpc_timeout_s(payload: dict[str, Any]) -> float:
@@ -2587,6 +3212,15 @@ def mux_qpc_aligned_audio(
         tmp.unlink(missing_ok=True)
 
 
+def _norm_path_key(path: str) -> str:
+    """Return a canonical case-folded path key so 8.3 short paths match resolved paths."""
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        resolved = os.path.abspath(path)
+    return os.path.normcase(os.path.abspath(resolved))
+
+
 def _file_has_audio_stream(video_path: str) -> bool:
     """Directly probe `a:0` (independent of video-only `probe_video_file()`) to detect an existing audio stream."""
     ffprobe = _find_ffmpeg_tool("ffprobe.exe")
@@ -2618,6 +3252,48 @@ def _mux_and_verify_session_audio(st: dict[str, Any], out_path: str, audio_codec
     return True, ""
 
 
+def _verify_audio_sidecar(st: dict[str, Any]) -> tuple[bool, str]:
+    aud_info = st.get("audio")
+    if not isinstance(aud_info, dict):
+        return True, ""
+    sidecar_p = aud_info.get("sidecar_path")
+    if not sidecar_p:
+        return True, ""
+    sp = Path(sidecar_p)
+    if not sp.is_file() or sp.stat().st_size <= 0:
+        return False, f"Audio evidence sidecar missing or empty: {sidecar_p}"
+    try:
+        sc_data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"Audio evidence sidecar unreadable ({sidecar_p}): {exc}"
+    if not isinstance(sc_data, dict):
+        return False, f"Audio evidence sidecar must be a JSON object: {sidecar_p}"
+    st_sid = st.get("session_id")
+    if "session_id" in sc_data:
+        sid = sc_data["session_id"]
+        if type(sid) is not int or ("session_id" in st and (type(st_sid) is not int or sid != st_sid)):
+            return False, f"Audio evidence sidecar session_id mismatch ({sid} != {st_sid}): {sidecar_p}"
+    if "backend" in sc_data:
+        backend = sc_data["backend"]
+        if (not isinstance(backend, str) or not backend.strip()
+                or ("backend" in aud_info and backend != aud_info["backend"])):
+            return False, f"Audio evidence sidecar backend mismatch ({backend} != {aud_info.get('backend')}): {sidecar_p}"
+    if "ok" in sc_data and not isinstance(sc_data["ok"], bool):
+        return False, f"Audio evidence sidecar ok must be a boolean: {sidecar_p}"
+    if sc_data.get("ok") is False and aud_info.get("ok") is True:
+        return False, f"Audio evidence sidecar reports ok=false despite status ok=true: {sidecar_p}"
+    if "output_path" in aud_info and "output_path" in sc_data:
+        st_wav, sc_wav = aud_info["output_path"], sc_data["output_path"]
+        if (not isinstance(st_wav, str) or not isinstance(sc_wav, str) or bool(st_wav) != bool(sc_wav)
+                or (st_wav and _norm_path_key(sc_wav) != _norm_path_key(st_wav))):
+            return False, f"Audio evidence sidecar output_path mismatch ({sc_wav} != {st_wav}): {sidecar_p}"
+    if "audio_delivery" in sc_data:
+        for source in (st, aud_info):
+            if "audio_delivery" in source and sc_data["audio_delivery"] != source["audio_delivery"]:
+                return False, f"Audio evidence sidecar audio_delivery mismatch: {sidecar_p}"
+    return True, ""
+
+
 def _verify_native_wav_deliverables(st: dict[str, Any]) -> tuple[bool, str]:
     aud_info = st.get("audio")
     if not isinstance(aud_info, dict):
@@ -2627,18 +3303,9 @@ def _verify_native_wav_deliverables(st: dict[str, Any]) -> tuple[bool, str]:
     if aud_info.get("silent_due_to_session_mute") and not (aud_info.get("ok") is True and st.get("allow_session_mute") is True):
         return False, "Audio capture detected silent_due_to_session_mute: game stopped upstream render packets under session mute"
 
-    sidecar_p = aud_info.get("sidecar_path")
-    if sidecar_p:
-        sp = Path(sidecar_p)
-        if not sp.is_file() or sp.stat().st_size <= 0:
-            return False, f"Audio evidence sidecar missing or empty: {sidecar_p}"
-        try:
-            json.loads(sp.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            return False, f"Audio evidence sidecar unreadable ({sidecar_p}): {exc}"
-
-    if aud_info.get("backend") == "video_only":
-        return True, ""
+    ok_sc, err_sc = _verify_audio_sidecar(st)
+    if not ok_sc:
+        return False, err_sc
 
     tracks = aud_info.get("tracks") or []
     wav_paths: list[str] = []
@@ -2647,9 +3314,11 @@ def _verify_native_wav_deliverables(st: dict[str, Any]) -> tuple[bool, str]:
             wp = tr.get("wav_path")
             if wp:
                 wav_paths.append(str(wp))
-    elif aud_info.get("output_path"):
+    if (not tracks or aud_info.get("explicit_mix_generated") is True) and aud_info.get("output_path"):
         wav_paths.append(str(aud_info["output_path"]))
 
+    # A derived mix is an independent deliverable even when the source tracks exist.
+    wav_paths = list({_norm_path_key(wp): wp for wp in wav_paths}.values())
     if not wav_paths:
         return False, "No native WAV output path reported for session audio"
 
@@ -2671,6 +3340,13 @@ def _verify_session_audio_deliverables(st: dict[str, Any], out_path: str) -> tup
         aud_info.get("ok") is True and st.get("allow_session_mute") is True
     ):
         return False, "Audio capture detected silent_due_to_session_mute"
+
+    # Native status only selects this backend for an opted-in session with no live render stream.
+    if isinstance(aud_info, dict) and aud_info.get("backend") == "video_only":
+        st["audio_muxed"] = False
+        if aud_info.get("ok") is not True or st.get("allow_video_only_on_audio_unavailable", True) is not True:
+            return False, "Audio capture did not authorize a successful video_only fallback"
+        return _verify_audio_sidecar(st)
 
     has_embedded_audio = _file_has_audio_stream(out_path)
     raw_delivery = str(st.get("audio_delivery") or "").strip().lower()
@@ -2694,7 +3370,7 @@ def _verify_session_audio_deliverables(st: dict[str, Any], out_path: str) -> tup
             ok_wav, err_wav = _verify_native_wav_deliverables(st)
             st["audio_wav_verified"] = ok_wav
             return ok_wav, err_wav
-        return True, ""
+        return _verify_audio_sidecar(st)
 
     # Embedded audio not yet present: only loopback QPC mux fallback runs host-side (requiring explicit audio_codec
     # AND explicit allow_unverified_audio_mux when status carries Tier 3 / unverified film_sync metadata!).
@@ -2714,7 +3390,7 @@ def _verify_session_audio_deliverables(st: dict[str, Any], out_path: str) -> tup
             ok_wav, err_wav = _verify_native_wav_deliverables(st)
             st["audio_wav_verified"] = ok_wav
             return ok_wav, err_wav
-        return True, ""
+        return _verify_audio_sidecar(st)
 
     return False, f"Requested audio_delivery='{raw_delivery}' did not produce embedded audio stream in {out_path}"
 
@@ -2805,6 +3481,12 @@ def _verify_completed_session(
         return False, f"Session did not reach completed state (state={st.get('state')}, stop_reason={st.get('stop_reason')}, last_error={st.get('last_error')})"
     if not st.get("ok", False):
         return False, f"Capture failed: {st.get('stop_reason')} ({st.get('last_error')})"
+    if st.get("host_deadline_reached") and st.get("stop_reason") not in ("max_frames_reached", "max_duration_reached", "auto_idle_detected"):
+        return False, (
+            f"Host wait deadline reached before requested capture target completed "
+            f"(stop_reason={st.get('stop_reason')}, encoded_frames={int(st.get('encoded_frames') or 0)}); "
+            f"partial output preserved at {out_path or st.get('output_path', '')}"
+        )
 
     enc_frames = int(st.get("encoded_frames") or 0)
     exp_frames = int(st.get("expected_frames") if st.get("expected_frames") is not None else enc_frames)
@@ -2818,7 +3500,7 @@ def _verify_completed_session(
         if not p.is_file() or p.stat().st_size <= 0:
             return False, f"Output video {out_path} missing or empty"
         st_out = st.get("output_path")
-        if st_out and os.path.normcase(os.path.abspath(st_out)) != os.path.normcase(os.path.abspath(out_path)):
+        if st_out and _norm_path_key(st_out) != _norm_path_key(out_path):
             return False, f"Output path mismatch (status reported {st_out}, expected {out_path})"
         if min_mtime_ns is not None and p.stat().st_mtime_ns < min_mtime_ns:
             return False, f"Output file {out_path} predates current session (stale file)"
@@ -2885,17 +3567,49 @@ def run_doctor(pid: int | None, pipe: str | None) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="uecap_agent", description="UE4SS Universal Capture Agent Controller")
+    # argparse can quote any token (including abbreviated options and values
+    # parsed as positionals). Never format its raw error for an env-bearing argv.
+    args = list(sys.argv[1:] if argv is None else argv)
+    sensitive = any(
+        token.startswith("--") and len(token) > 2 and flag.startswith(token.partition("=")[0])
+        for token in args for flag in ("--launch-env", "--launch-unset-env")
+    )
+
+    class LaunchParser(argparse.ArgumentParser):
+        def error(self, message):
+            if sensitive:
+                message = ("invalid arguments (values hidden). Place --launch-env KEY=VALUE "
+                           "and --launch-unset-env KEY before the subcommand")
+            super().error(message)
+
+    ap = LaunchParser(prog="uecap_agent", description="UE4SS Universal Capture Agent Controller")
     ap.add_argument("--pid", type=int, help="Target game PID (auto-discovered if omitted)")
     ap.add_argument("--pipe", help=r"Explicit Named Pipe path (e.g. \\.\pipe\ue4ss_capture_1234)")
     ap.add_argument("--launch-mode", choices=["attach", "background", "foreground"], default="attach",
                     help="Attach to running process, or launch --exe in background (zero focus steal) or foreground")
     ap.add_argument("--exe", help="Game executable path when --launch-mode is background or foreground")
     ap.add_argument("--launch-args", default="", help="Optional command-line arguments when launching --exe")
+    ap.add_argument(
+        "--launch-env",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Set an environment variable for the launched process (repeatable; last value wins)",
+    )
+    ap.add_argument(
+        "--launch-unset-env",
+        action="append",
+        default=[],
+        metavar="KEY",
+        help="Remove an inherited environment variable before applying --launch-env (repeatable)",
+    )
     ap.add_argument("--steam-app-id", default="", help="Explicit SteamAppId/SteamGameId/SteamOverlayGameId override")
     ap.add_argument("--wait-pipe", type=float, default=45.0, help="Seconds to wait for UECapture pipe when launching --exe")
     ap.add_argument("--no-sound", action="store_true", help="Pass -nosound when launching --exe (forbidden with audio capture)")
     ap.add_argument("--mute-boot", action="store_true", help="WASAPI mute process tree during boot/prep (conflicts with --capture-audio)")
+    ap.add_argument("--keep-boot-mute", action="store_true",
+                    help="With --mute-boot, retain mute after a successful RPC until mute-process --mode restore. "
+                         "Conflicts with --mute-until-record. Unsupported for doctor, mute-process, record, stop and wait.")
     ap.add_argument("--mute-until-record", action="store_true", help="WASAPI mute during boot/prep and restore before recording")
 
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -3013,18 +3727,42 @@ def main(argv: list[str] | None = None) -> int:
 
     p_stop = sub.add_parser("stop", help="Stop active capture, flush GPU ring, and verify output")
     p_stop.add_argument("--timeout", type=float, default=30.0, help="Native stop drain budget in seconds (default: 30)")
+    p_stop.add_argument("--expected-session-id", type=int, help="Only stop this session ID")
+    p_stop.add_argument("--expected-request-id", help="Only stop the matching start request")
     p_stop.add_argument("--restore-mute", action="store_true", help="Restore saved WASAPI mute state for target PID")
     p_stop.add_argument("--contact-sheet", action="store_true")
 
     p_wait = sub.add_parser("wait", help="Wait until active capture finishes over Named Pipe")
     p_wait.add_argument("--timeout", type=float, default=300.0)
+    p_wait.add_argument("--restore-mute", action="store_true", help="Restore saved WASAPI mute after the session ends")
     p_wait.add_argument("--contact-sheet", action="store_true")
 
-    ns = ap.parse_args(argv)
+    ns = ap.parse_args(args)
     mute_snapshot: dict[tuple[str, str, int], bool] = {}
     launch_cmdline = ns.launch_args or ""
 
     try:
+        if ns.keep_boot_mute:
+            if not ns.mute_boot:
+                raise CaptureError("--keep-boot-mute requires --mute-boot")
+            if ns.mute_until_record:
+                raise CaptureError("--keep-boot-mute conflicts with --mute-until-record")
+            if ns.cmd in ("doctor", "mute-process", "record", "stop", "wait"):
+                raise CaptureError(f"--keep-boot-mute is unsupported for {ns.cmd}")
+
+        if ns.launch_env or ns.launch_unset_env:
+            if ns.cmd in ("doctor", "mute-process"):
+                raise CaptureError(
+                    f"--launch-env and --launch-unset-env are not supported "
+                    f"with {ns.cmd}, which does not launch a process"
+                )
+            if ns.launch_mode not in ("background", "foreground") or not ns.exe or not ns.exe.strip():
+                raise CaptureError(
+                    "--launch-env and --launch-unset-env require "
+                    "--launch-mode background or foreground and --exe"
+                )
+            _parse_launch_env(ns.launch_env, ns.launch_unset_env)
+
         if ns.cmd == "doctor":
             print(json.dumps(run_doctor(ns.pid, ns.pipe), indent=2, ensure_ascii=False))
             return 0
@@ -3060,32 +3798,12 @@ def main(argv: list[str] | None = None) -> int:
             if ns.mode == "query":
                 res_m: Any = {"ok": True, "pid": target_pid, "sessions": query_process_audio_mute(target_pid)}
             elif ns.mode in ("mute", "unmute"):
-                snap = _load_mute_snapshot_file(target_pid)
-                had_prior_snap = bool(snap)
-                try:
-                    snap, changed = set_process_audio_mute(target_pid, ns.mode == "mute", snapshot=snap)
-                except CaptureError as exc:
-                    if snap:
-                        try:
-                            restore_process_audio_mute(snap, root_pid=target_pid)
-                        except CaptureError as r_exc:
-                            snap_path = _save_mute_snapshot_file(target_pid, snap)
-                            raise CaptureError(
-                                f"{exc}; rollback failed (snapshot preserved at {snap_path}): {r_exc}"
-                            ) from exc
-                        if had_prior_snap:
-                            snap_path = _save_mute_snapshot_file(target_pid, snap)
-                            raise CaptureError(
-                                f"{exc} (rolled back partial change; prior snapshot preserved at {snap_path})"
-                            ) from exc
-                        raise CaptureError(f"{exc} (rolled back partial mute change)") from exc
-                    raise
-                _save_mute_snapshot_file(target_pid, snap)
-                res_m = {"ok": True, "pid": target_pid, "mode": ns.mode, "sessions": changed}
+                changed = _change_saved_mute(target_pid, ns.mode == "mute")
+                res_m = {"ok": True, "pid": target_pid, "mode": ns.mode, "sessions": changed or []}
+                if changed is None:
+                    res_m["skipped_audio_capture_active"] = True
             else:
-                snap = _load_mute_snapshot_file(target_pid)
-                stats = restore_process_audio_mute(snap, root_pid=target_pid)
-                _mute_state_file(target_pid).unlink(missing_ok=True)
+                stats = _restore_saved_mute(target_pid, explicit=True)
                 res_m = {"ok": True, "pid": target_pid, "mode": "restore", **stats}
             print(json.dumps(res_m, indent=2, ensure_ascii=False))
             return 0
@@ -3145,6 +3863,20 @@ def main(argv: list[str] | None = None) -> int:
         restore_mute_err: str | None = None
         restore_snap_path: str | None = None
         active_exc: Exception | None = None
+        mute_versions: dict[_MuteKey, str] = {}
+        pause_token = ""
+        pause_session: dict | None = None
+
+        def emit_command(reply: dict[str, Any]) -> int:
+            nonlocal keep_mute_for_session
+            if (ns.keep_boot_mute or ns.cmd == "start") and reply.get("ok") is True and target_pid and mute_snapshot:
+                # Changes were published at SetMute time. Never resurrect a consumed snapshot.
+                keep_mute_for_session = True
+            if ns.cmd in ("status", "probe"):
+                print(json.dumps(reply, indent=2, ensure_ascii=False))
+                return 0
+            return _emit_rpc_result(reply)
+
         try:
             if ns.launch_mode in ("background", "foreground") and ns.exe:
                 pipe_name, launched_pid = launch_ue_game(
@@ -3157,8 +3889,14 @@ def main(argv: list[str] | None = None) -> int:
                     mute_boot=ns.mute_boot,
                     mute_until_record=ns.mute_until_record,
                     mute_snapshot=mute_snapshot,
+                    mute_versions=mute_versions,
+                    launch_env=ns.launch_env,
+                    launch_unset_env=ns.launch_unset_env,
                 )
                 target_pid = launched_pid
+                if mute_snapshot and not mute_versions:
+                    with _mute_state_lock(target_pid):
+                        _publish_mute_locked(target_pid, mute_snapshot, mute_versions)
                 launched_background = ns.launch_mode == "background"
                 boot_mute_applied_in_launch = bool(ns.mute_boot or ns.mute_until_record)
             else:
@@ -3170,7 +3908,7 @@ def main(argv: list[str] | None = None) -> int:
                     or wants_audio_precheck
                     or bool(ns.mute_boot)
                     or bool(ns.mute_until_record)
-                    or (ns.cmd == "stop" and bool(ns.restore_mute))
+                    or (ns.cmd in ("stop", "wait") and bool(ns.restore_mute))
                 )
                 if need_status_pid_check:
                     server_pid: int | None = None
@@ -3206,19 +3944,22 @@ def main(argv: list[str] | None = None) -> int:
                 if (proc_info and proc_info.get("cmdline_ok") and target_pid == proc_info.get("pid"))
                 else None
             )
+            if target_pid and wants_audio_precheck and not eff_allow_sess_mute:
+                pause_token = uuid.uuid4().hex
+                with _mute_state_lock(target_pid):
+                    _set_pause_locked(target_pid, pause_token, {
+                        "owner": os.getpid(), "created": _process_created(os.getpid()),
+                    })
             if not boot_mute_applied_in_launch and target_pid and (ns.mute_boot or ns.mute_until_record):
-                loaded_snap = _load_mute_snapshot_file(target_pid)
-                if loaded_snap:
-                    prior_snap = dict(loaded_snap)
-                    mute_snapshot.update(prior_snap)
-                    mute_loaded_from_disk = True
+                with _mute_state_lock(target_pid):
+                    prior_snap = _read_mute_snapshot_locked(target_pid, mute_versions)
+                mute_snapshot.update(prior_snap)
+                mute_loaded_from_disk = bool(prior_snap)
 
             if ns.cmd == "status":
-                print(json.dumps(pipe_rpc(pipe_name, {"op": "status"}), indent=2, ensure_ascii=False))
-                session_rc = 0
+                session_rc = emit_command(pipe_rpc(pipe_name, {"op": "status"}))
             elif ns.cmd == "probe":
-                print(json.dumps(pipe_rpc(pipe_name, {"op": "probe_encoders"}, timeout_s=20.0), indent=2, ensure_ascii=False))
-                session_rc = 0
+                session_rc = emit_command(pipe_rpc(pipe_name, {"op": "probe_encoders"}, timeout_s=20.0))
             elif ns.cmd == "window-ctl":
                 before = _before_window_rpc(target_pid) if ns.mode == "unocclude_bottom" else {}
                 fg_before_wc = _get_foreground_hwnd() if ns.mode == "unocclude_bottom" else 0
@@ -3250,9 +3991,9 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     if not wc_res["host_window_restore"]["ok"]:
                         wc_res.update(ok=False, error="host_window_restore_failed")
-                session_rc = _emit_rpc_result(wc_res)
+                session_rc = emit_command(wc_res)
             elif ns.cmd == "camera-status":
-                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "camera_status"}))
+                session_rc = emit_command(pipe_rpc(pipe_name, {"op": "camera_status"}))
             elif ns.cmd == "camera-ctl":
                 cam_req: dict[str, Any] = {"op": "camera_ctl", "wait_ms": ns.wait_ms}
                 if ns.json:
@@ -3263,7 +4004,7 @@ def main(argv: list[str] | None = None) -> int:
                     cam_req["op"] = "camera_ctl"
                 if ns.mode:
                     cam_req["mode"] = ns.mode
-                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, cam_req))
+                session_rc = emit_command(pipe_rpc(pipe_name, cam_req))
             elif ns.cmd == "sequence-ctl":
                 parsed_seq = json.loads(ns.json)
                 if isinstance(parsed_seq, list):
@@ -3273,15 +4014,15 @@ def main(argv: list[str] | None = None) -> int:
                     seq_req.setdefault("wait_ms", ns.wait_ms)
                 else:
                     raise CaptureError("--json for sequence-ctl must be a JSON array or object")
-                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, seq_req))
+                session_rc = emit_command(pipe_rpc(pipe_name, seq_req))
             elif ns.cmd == "trigger-timeline":
-                session_rc = _emit_rpc_result(
+                session_rc = emit_command(
                     pipe_rpc(pipe_name, {"op": "trigger_timeline", "source": ns.source, "wait_ms": ns.wait_ms})
                 )
             elif ns.cmd == "restore-camera":
-                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "restore_camera", "wait_ms": ns.wait_ms}))
+                session_rc = emit_command(pipe_rpc(pipe_name, {"op": "restore_camera", "wait_ms": ns.wait_ms}))
             elif ns.cmd == "restore-all":
-                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "restore_all", "wait_ms": ns.wait_ms}))
+                session_rc = emit_command(pipe_rpc(pipe_name, {"op": "restore_all", "wait_ms": ns.wait_ms}))
             elif ns.cmd == "audio-start":
                 cur_st_probe = initial_st_probe
                 if ns.mute_until_record:
@@ -3290,8 +4031,9 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception:
                         pass
                 if ns.mute_until_record and target_pid and mute_snapshot and not _is_status_session_active(cur_st_probe):
-                    pre_unmute_snap = dict(mute_snapshot)
-                    restore_process_audio_mute(mute_snapshot, root_pid=target_pid)
+                    with _mute_state_lock(target_pid):
+                        pre_unmute_snap = _owned_mute_locked(target_pid, mute_snapshot, mute_versions)
+                        restore_process_audio_mute(pre_unmute_snap, root_pid=target_pid)
                     mute_snapshot.clear()
                     unmuted_for_record = True
                 validate_audio_capture_preconditions(
@@ -3320,15 +4062,18 @@ def main(argv: list[str] | None = None) -> int:
                     if "owns_audio" in err_low or "independent audio recording" in err_low or "already" in err_low:
                         rejected_audio_capture_active = True
                 elif unmuted_for_record:
-                    if mute_loaded_from_disk and target_pid:
-                        _mute_state_file(target_pid).unlink(missing_ok=True)
+                    if target_pid:
+                        with _mute_state_lock(target_pid):
+                            _forget_restored_mute_locked(target_pid, pre_unmute_snap, mute_versions)
                         mute_loaded_from_disk = False
                     unmuted_for_record = False
-                session_rc = _emit_rpc_result(aud_res)
+                if aud_res.get("ok") is True:
+                    pause_session = {"pipe": pipe_name, "audio_only": True}
+                session_rc = emit_command(aud_res)
             elif ns.cmd == "audio-stop":
-                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "audio_stop"}))
+                session_rc = emit_command(pipe_rpc(pipe_name, {"op": "audio_stop"}))
             elif ns.cmd == "audio-status":
-                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "audio_status"}))
+                session_rc = emit_command(pipe_rpc(pipe_name, {"op": "audio_status"}))
             elif ns.cmd in ("start", "record"):
                 cur_st_probe = initial_st_probe
                 if ns.mute_boot or ns.mute_until_record:
@@ -3339,10 +4084,23 @@ def main(argv: list[str] | None = None) -> int:
                 session_already_active = _is_status_session_active(cur_st_probe)
                 if not session_already_active:
                     if not boot_mute_applied_in_launch and ns.mute_boot and not ns.mute_until_record and target_pid:
-                        set_process_audio_mute(target_pid, True, snapshot=mute_snapshot)
+                        _prune_audio_pauses(target_pid)
+                        with _mute_state_lock(target_pid):
+                            if _live_pauses_locked(target_pid):
+                                mute_snapshot.clear()  # This command never acquired any audio state.
+                                raise CaptureError("Cannot apply boot mute during protected audio capture")
+                            mute_versions.clear()
+                            prior_snap = _read_mute_snapshot_locked(target_pid, mute_versions)
+                            mute_loaded_from_disk = bool(prior_snap)
+                            mute_snapshot = dict(prior_snap)
+                            try:
+                                set_process_audio_mute(target_pid, True, snapshot=mute_snapshot)
+                            finally:
+                                _publish_mute_locked(target_pid, mute_snapshot, mute_versions)
                     if ns.mute_until_record and ns.capture_audio and target_pid and mute_snapshot:
-                        pre_unmute_snap = dict(mute_snapshot)
-                        restore_process_audio_mute(mute_snapshot, root_pid=target_pid)
+                        with _mute_state_lock(target_pid):
+                            pre_unmute_snap = _owned_mute_locked(target_pid, mute_snapshot, mute_versions)
+                            restore_process_audio_mute(pre_unmute_snap, root_pid=target_pid)
                         mute_snapshot.clear()
                         unmuted_for_record = True
                 if ns.capture_audio:
@@ -3513,6 +4271,7 @@ def main(argv: list[str] | None = None) -> int:
                             deadline = time.monotonic() + float(req.get("engine_ack_timeout_ms", 5000)) / 1000 + 2
                             last_ack_err: Exception | None = None
                             while res.get("state") == "starting" and time.monotonic() < deadline:
+                                _check_start_status(pipe_name, res, req_id, owned_sid, wait_for_drain=False)
                                 time.sleep(.02)
                                 try:
                                     res = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=2)
@@ -3524,43 +4283,51 @@ def main(argv: list[str] | None = None) -> int:
                                     continue
                                 if res.get("session_id") != sid or res.get("request_id", req_id) != req_id:
                                     raise CaptureError(f"Session {sid} changed while awaiting GameThread acknowledgement")
-                            if res.get("state") not in ("recording", "completed"):
+                            if res.get("state") not in ("recording", "draining", "completed"):
                                 raise CaptureError(
                                     res.get("last_error")
                                     or (str(last_ack_err) if last_ack_err else "GameThread acknowledgement deadline expired")
                                 )
 
-                        if ns.mute_until_record and target_pid:
-                            if mute_snapshot:
-                                restore_process_audio_mute(mute_snapshot, root_pid=target_pid)
-                                mute_snapshot.clear()
-                            if mute_loaded_from_disk:
-                                _mute_state_file(target_pid).unlink(missing_ok=True)
-                                mute_loaded_from_disk = False
-                            unmuted_for_record = False
-
+                        _check_start_status(pipe_name, res, req_id, owned_sid, wait_for_drain=ns.cmd == "start")
                         _apply_session_windows(
                             pipe_name, target_pid, req, res, fg_before_start,
                             launched_background=launched_background, before=before,
+                            wait_for_drain=ns.cmd == "start",
                         )
+                        _check_start_status(pipe_name, res, req_id, owned_sid, wait_for_drain=ns.cmd == "start")
+                        if ns.cmd == "start" and ns.restore_window and res.get("state") == "completed":
+                            _finish_window_restore(target_pid, res, expected_owner=(req_id, owned_sid))
+                            if res.get("ok") is False:
+                                raise CaptureError(res.get("error") or "host_window_restore_failed")
+
+                        if ns.mute_until_record and target_pid:
+                            with _mute_state_lock(target_pid):
+                                if mute_snapshot:
+                                    restore_process_audio_mute(
+                                        _owned_mute_locked(target_pid, mute_snapshot, mute_versions), root_pid=target_pid)
+                                _forget_restored_mute_locked(target_pid, pre_unmute_snap or mute_snapshot, mute_versions)
+                                mute_snapshot.clear()
+                                mute_loaded_from_disk = False
+                            unmuted_for_record = False
+
                         if ns.cmd == "start":
-                            if ns.restore_window and res.get("state") in ("completed", "failed", "idle"):
-                                _finish_window_restore(target_pid, res, expected_owner=(req_id, owned_sid))
-                            if mute_snapshot and target_pid:
-                                _save_mute_snapshot_file(target_pid, mute_snapshot)
-                                keep_mute_for_session = True
+                            if pause_token and _is_status_session_active(res):
+                                pause_session = {"pipe": pipe_name, "session_id": owned_sid, "request_id": req_id}
+                            session_rc = emit_command(res)
                             owned_session_needs_abort = False
-                            session_rc = _emit_rpc_result(res)
                         else:
                             expected_sid = res.get("session_id")
                             expected_wall = max(30.0, (ns.duration or (ns.max_frames / max(1.0, ns.fps)) or 10.0) * 15.0)
                             deadline = time.monotonic() + expected_wall
                             final_st = res
+                            host_deadline_reached = False
                             while time.monotonic() < deadline:
                                 if not final_st.get("recording") and final_st.get("state") in ("completed", "failed", "idle"):
                                     break
                                 final_st = pipe_rpc(pipe_name, {"op": "wait", "timeout_ms": 2000}, timeout_s=6.0)
-                            if final_st.get("recording"):
+                            if final_st.get("recording") or final_st.get("state") in ("starting", "recording", "draining"):
+                                host_deadline_reached = (final_st.get("state") != "draining")
                                 stop_req: dict[str, Any] = {
                                     "op": "stop",
                                     "timeout_ms": 30000,
@@ -3569,6 +4336,8 @@ def main(argv: list[str] | None = None) -> int:
                                 if isinstance(expected_sid, int) and expected_sid > 0:
                                     stop_req["expected_session_id"] = expected_sid
                                 final_st = pipe_rpc(pipe_name, stop_req, timeout_s=55.0)
+                            if host_deadline_reached and final_st.get("stop_reason") not in ("max_frames_reached", "max_duration_reached", "auto_idle_detected"):
+                                final_st["host_deadline_reached"] = True
                             if not final_st.get("recording"):
                                 owned_session_needs_abort = False
                     except BaseException as exc:
@@ -3621,86 +4390,84 @@ def main(argv: list[str] | None = None) -> int:
             active_exc = exc
             raise
         finally:
-            if target_pid and (unmuted_for_record or (not keep_mute_for_session and mute_snapshot)):
-                preserve_existing_snap = False
-                active_audio_capture = (
-                    rejected_audio_capture_active
-                    or (rejected_capture_audio_flag is True)
-                    or _is_status_audio_capturing(initial_st_probe)
-                    or _is_status_audio_capturing(cur_st_probe)
-                )
-                post_status_ok = False
-                post_audio_ok = False
-                post_st: dict[str, Any] | None = None
-                aud_st_now: dict[str, Any] | None = None
-                if mute_loaded_from_disk or unmuted_for_record:
-                    preserve_existing_snap = (
-                        _is_status_session_active(initial_st_probe)
-                        or _is_status_session_active(cur_st_probe)
-                        or start_rejected_active
+            try:
+                if target_pid and (unmuted_for_record or (not keep_mute_for_session and mute_snapshot)):
+                    preserve_existing_snap = False
+                    active_audio_capture = (
+                        rejected_audio_capture_active
+                        or (rejected_capture_audio_flag is True)
+                        or _is_status_audio_capturing(initial_st_probe)
+                        or _is_status_audio_capturing(cur_st_probe)
                     )
-                    if pipe_name and rejected_capture_audio_flag is None:
-                        try:
-                            post_st = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=1.0)
-                            post_status_ok = isinstance(post_st, dict)
-                            if _is_status_session_active(post_st):
-                                preserve_existing_snap = True
-                            if _is_status_audio_capturing(post_st):
-                                active_audio_capture = True
-                                preserve_existing_snap = True
-                        except Exception:
-                            pass
-                        if not active_audio_capture:
+                    post_status_ok = False
+                    post_audio_ok = False
+                    post_st: dict[str, Any] | None = None
+                    aud_st_now: dict[str, Any] | None = None
+                    if mute_loaded_from_disk or unmuted_for_record:
+                        preserve_existing_snap = (
+                            (mute_loaded_from_disk and ns.keep_boot_mute)
+                            or _is_status_session_active(initial_st_probe)
+                            or _is_status_session_active(cur_st_probe)
+                            or start_rejected_active
+                        )
+                        if pipe_name and rejected_capture_audio_flag is None and not ns.keep_boot_mute:
                             try:
-                                aud_st_now = pipe_rpc(pipe_name, {"op": "audio_status"}, timeout_s=1.0)
-                                post_audio_ok = isinstance(aud_st_now, dict)
-                                if post_audio_ok and aud_st_now.get("active") is True:
+                                post_st = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=1.0)
+                                post_status_ok = isinstance(post_st, dict)
+                                if _is_status_session_active(post_st):
+                                    preserve_existing_snap = True
+                                if _is_status_audio_capturing(post_st):
                                     active_audio_capture = True
                                     preserve_existing_snap = True
                             except Exception:
                                 pass
-                confirmed_non_audio = (rejected_capture_audio_flag is False) or (
-                    post_status_ok
-                    and not active_audio_capture
-                    and (
-                        (isinstance(post_st, dict) and post_st.get("capture_audio_active") is False)
-                        or (post_audio_ok and isinstance(aud_st_now, dict) and aud_st_now.get("active") is not True)
-                    )
-                )
-                try:
-                    if unmuted_for_record:
-                        if preserve_existing_snap and pre_unmute_snap and not active_audio_capture and confirmed_non_audio:
-                            remute_map = {k: True for k in pre_unmute_snap}
-                            restore_process_audio_mute(remute_map, root_pid=target_pid)
-                        elif not preserve_existing_snap or active_audio_capture:
-                            if mute_loaded_from_disk:
-                                _mute_state_file(target_pid).unlink(missing_ok=True)
-                                mute_loaded_from_disk = False
-                    else:
-                        snap_to_restore = (
-                            {k: v for k, v in mute_snapshot.items() if k not in prior_snap}
-                            if preserve_existing_snap
-                            else mute_snapshot
+                            if not active_audio_capture:
+                                try:
+                                    aud_st_now = pipe_rpc(pipe_name, {"op": "audio_status"}, timeout_s=1.0)
+                                    post_audio_ok = isinstance(aud_st_now, dict)
+                                    if post_audio_ok and aud_st_now.get("active") is True:
+                                        active_audio_capture = True
+                                        preserve_existing_snap = True
+                                except Exception:
+                                    pass
+                    confirmed_non_audio = (rejected_capture_audio_flag is False) or (
+                        post_status_ok
+                        and not active_audio_capture
+                        and (
+                            (isinstance(post_st, dict) and post_st.get("capture_audio_active") is False)
+                            or (post_audio_ok and isinstance(aud_st_now, dict) and aud_st_now.get("active") is not True)
                         )
-                        if snap_to_restore:
-                            restore_process_audio_mute(snap_to_restore, root_pid=target_pid)
-                        if not preserve_existing_snap:
-                            mute_snapshot.clear()
-                            if mute_loaded_from_disk:
-                                _mute_state_file(target_pid).unlink(missing_ok=True)
-                                mute_loaded_from_disk = False
-                except CaptureError as r_exc:
-                    snap_to_save = (
-                        (pre_unmute_snap or prior_snap)
-                        if (preserve_existing_snap and not active_audio_capture and confirmed_non_audio)
-                        else mute_snapshot
                     )
-                    restore_snap_path = str(_save_mute_snapshot_file(target_pid, snap_to_save))
-                    restore_mute_err = str(r_exc)
-                    if active_exc is not None:
-                        raise CaptureError(
-                            f"{active_exc}; ALSO failed to restore WASAPI audio mute (snapshot preserved at {restore_snap_path}): {r_exc}"
-                        ) from active_exc
+                    try:
+                        with _mute_state_lock(target_pid):
+                            if unmuted_for_record:
+                                if preserve_existing_snap and pre_unmute_snap and not active_audio_capture and confirmed_non_audio:
+                                    remute_map = {k: True for k in _owned_mute_locked(target_pid, pre_unmute_snap, mute_versions)}
+                                    restore_process_audio_mute(remute_map, root_pid=target_pid)
+                                elif not preserve_existing_snap or active_audio_capture:
+                                    _forget_restored_mute_locked(target_pid, pre_unmute_snap, mute_versions)
+                            else:
+                                ours = _owned_mute_locked(target_pid, mute_snapshot, mute_versions)
+                                snap_to_restore = {k: v for k, v in ours.items()
+                                                   if not preserve_existing_snap or k not in prior_snap}
+                                if snap_to_restore:
+                                    restore_process_audio_mute(snap_to_restore, root_pid=target_pid)
+                                    _forget_restored_mute_locked(target_pid, snap_to_restore, mute_versions)
+                    except CaptureError as r_exc:
+                        snap_to_save = pre_unmute_snap or mute_snapshot
+                        restore_snap_path = str(_save_mute_snapshot_file(target_pid, snap_to_save))
+                        restore_mute_err = str(r_exc)
+                        if active_exc is not None:
+                            raise CaptureError(
+                                f"{active_exc}; ALSO failed to restore WASAPI audio mute (snapshot preserved at {restore_snap_path}): {r_exc}"
+                            ) from active_exc
+
+            finally:
+                if pause_token and target_pid:
+                    if pause_session:
+                        pause_session.update(owner=target_pid, created=_process_created(target_pid))
+                    with _mute_state_lock(target_pid):
+                        _set_pause_locked(target_pid, pause_token, pause_session)
 
         if restore_mute_err is not None:
             snap_note = f" (unrestored snapshot preserved at {restore_snap_path})" if restore_snap_path else ""
@@ -3710,13 +4477,22 @@ def main(argv: list[str] | None = None) -> int:
 
         if ns.cmd == "stop":
             stop_ms = max(100, int(ns.timeout * 1000))
-            st = pipe_rpc(pipe_name, {"op": "stop", "timeout_ms": stop_ms}, timeout_s=max(55.0, ns.timeout + 25.0))
+            stop_payload = {"op": "stop", "timeout_ms": stop_ms}
+            for key in ("expected_session_id", "expected_request_id"):
+                if getattr(ns, key) is not None:
+                    stop_payload[key] = getattr(ns, key)
+            st = pipe_rpc(pipe_name, stop_payload, timeout_s=max(55.0, ns.timeout + 25.0))
+            if st.get("owner_mismatch") or any(
+                key in stop_payload and st.get(key.removeprefix("expected_")) != stop_payload[key]
+                for key in ("expected_session_id", "expected_request_id")
+            ):
+                return _emit_rpc_result(dict(st, ok=False, owner_mismatch=True, error="active_session_owner_mismatch"))
+            _retire_audio_pause(target_pid, st)
             _finish_window_restore(target_pid, st)
-            if ns.restore_mute and target_pid:
-                snap = _load_mute_snapshot_file(target_pid)
-                if snap:
-                    st["mute_restored"] = restore_process_audio_mute(snap, root_pid=target_pid)
-                    _mute_state_file(target_pid).unlink(missing_ok=True)
+            if ns.restore_mute and target_pid and not _is_status_session_active(st):
+                restored = _restore_saved_mute(target_pid)
+                if restored is not None:
+                    st["mute_restored"] = restored
             out_p = st.get("output_path")
             probe_res = None
             if out_p:
@@ -3746,7 +4522,12 @@ def main(argv: list[str] | None = None) -> int:
                 st = pipe_rpc(pipe_name, {"op": "wait", "timeout_ms": 2000}, timeout_s=6.0)
                 if not st.get("recording") and st.get("state") in ("completed", "failed", "idle"):
                     break
+            _retire_audio_pause(target_pid, st)
             _finish_window_restore(target_pid, st)
+            if ns.restore_mute and target_pid and st.get("state") in ("completed", "failed", "idle") and not st.get("recording"):
+                restored = _restore_saved_mute(target_pid)
+                if restored is not None:
+                    st["mute_restored"] = restored
             out_p = st.get("output_path")
             probe_res = None
             if out_p and not st.get("recording"):

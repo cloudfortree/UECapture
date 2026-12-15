@@ -4,7 +4,6 @@
 #include "simd_pack.h"
 
 #include <d3d10.h>
-#include <d3dcompiler.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -89,156 +88,9 @@ struct ScopedD3D11ComputeState {
     }
 };
 
-static const char* kD3D11ComputeHlsl = R"(
-cbuffer Params : register(b0) {
-    uint  srcW;
-    uint  srcH;
-    uint  dstW;
-    uint  dstH;
-    uint  srcColorKind;
-    uint  outputHdr10Pq;
-    float exposureScale;
-    uint  padding;
-};
-
-Texture2D<float4> SrcTex : register(t0);
-
-float3 SrgbToLinear(float3 c) {
-    c = saturate(c);
-    float3 lo = c / 12.92;
-    float3 hi = pow((c + 0.055) / 1.055, 2.4);
-    return (c <= 0.04045) ? lo : hi;
-}
-
-float3 LinearToSrgb(float3 c) {
-    c = saturate(c);
-    float3 lo = c * 12.92;
-    float3 hi = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
-    return (c <= 0.0031308) ? lo : hi;
-}
-
-float3 LinearToBt709(float3 value) {
-    float3 x = saturate(value);
-    return (x < 0.018) ? 4.5 * x : 1.099 * pow(x, 0.45) - 0.099;
-}
-
-float3 PqToLinearNits(float3 pq) {
-    pq = saturate(pq);
-    const float m1 = 0.1593017578125;
-    const float m2 = 78.84375;
-    const float c1 = 0.8359375;
-    const float c2 = 18.8515625;
-    const float c3 = 18.6875;
-    float3 p   = pow(max(pq, 0.0), 1.0 / m2);
-    float3 num = max(p - c1, 0.0);
-    float3 den = max(c2 - c3 * p, 1e-6);
-    return 10000.0 * pow(num / den, 1.0 / m1);
-}
-
-float3 LinearNitsToPq(float3 nits) {
-    float3 y = clamp(nits / 10000.0, 0.0, 1.0);
-    const float m1 = 0.1593017578125;
-    const float m2 = 78.84375;
-    const float c1 = 0.8359375;
-    const float c2 = 18.8515625;
-    const float c3 = 18.6875;
-    float3 ym = pow(max(y, 0.0), m1);
-    return saturate(pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2));
-}
-
-float3 AcesTonemap(float3 x) {
-    x = max(x, 0.0);
-    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
-}
-
-float3 Bt2020ToBt709(float3 c) {
-    return float3(
-         1.660491 * c.r - 0.587641 * c.g - 0.072850 * c.b,
-        -0.124550 * c.r + 1.132900 * c.g - 0.008349 * c.b,
-        -0.018151 * c.r - 0.100579 * c.g + 1.118730 * c.b);
-}
-
-float3 LoadLinear(int2 p) {
-    p.x = clamp(p.x, 0, int(srcW) - 1);
-    p.y = clamp(p.y, 0, int(srcH) - 1);
-    float3 c = SrcTex.Load(int3(p, 0)).rgb;
-    if (srcColorKind == 1u) {
-        return max(c, 0.0) * exposureScale;
-    }
-    if (srcColorKind == 2u) {
-        float3 nits = PqToLinearNits(c);
-        if (outputHdr10Pq != 0u) return nits;
-        return max(Bt2020ToBt709(nits), 0.0) * (exposureScale / 80.0);
-    }
-    return SrgbToLinear(c);
-}
-
-float3 SampleBilinearLinear(float u, float v) {
-    float fx = u * float(srcW) - 0.5;
-    float fy = v * float(srcH) - 0.5;
-    int x0 = int(floor(fx));
-    int y0 = int(floor(fy));
-    float tx = fx - float(x0);
-    float ty = fy - float(y0);
-    float3 c00 = LoadLinear(int2(x0, y0));
-    float3 c10 = LoadLinear(int2(x0 + 1, y0));
-    float3 c01 = LoadLinear(int2(x0, y0 + 1));
-    float3 c11 = LoadLinear(int2(x0 + 1, y0 + 1));
-    return lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
-}
-
-#ifdef ENTRY_CONVERT
-RWTexture2D<float4> OutImg : register(u0);
-[numthreads(16, 16, 1)]
-void CS_Convert11(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= dstW || dtid.y >= dstH) return;
-    float3 lin = (dstW == srcW && dstH == srcH)
-        ? LoadLinear(int2(dtid.xy))
-        : SampleBilinearLinear((float(dtid.x) + 0.5) / float(dstW), (float(dtid.y) + 0.5) / float(dstH));
-    float3 enc;
-    if (outputHdr10Pq != 0u) {
-        if (srcColorKind != 2u) {
-            float3 nits = lin * (80.0 / exposureScale);
-            lin = float3(dot(nits,float3(.627404,.329283,.043313)), dot(nits,float3(.069097,.919540,.011362)),
-                         dot(nits,float3(.016391,.088013,.895595)));
-        }
-        enc = LinearNitsToPq(lin);
-    } else {
-        if (srcColorKind != 0u) lin = AcesTonemap(lin);
-        enc = srcColorKind == 0u ? LinearToSrgb(lin) : LinearToBt709(lin);
-    }
-    OutImg[dtid.xy] = float4(enc, 1.0);
-}
-#endif
-
-#ifdef ENTRY_TELEMETRY
-RWBuffer<uint> OutLuma : register(u0);
-[numthreads(8, 8, 1)]
-void CS_Telemetry11(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= 8u || dtid.y >= 8u) return;
-    float acc = 0.0;
-    [unroll]
-    for (uint sy = 0u; sy < 2u; ++sy) {
-        [unroll]
-        for (uint sx = 0u; sx < 2u; ++sx) {
-            float u = (float(dtid.x) * 2.0 + float(sx) + 0.5) / 16.0;
-            float v = (float(dtid.y) * 2.0 + float(sy) + 0.5) / 16.0;
-            float3 lin = LoadLinear(int2(uint(u * float(srcW)), uint(v * float(srcH))));
-            float3 disp;
-            if (srcColorKind == 2u && outputHdr10Pq != 0u) {
-                disp = LinearNitsToPq(lin);
-                acc += dot(disp, float3(0.2627, 0.6780, 0.0593));
-            } else {
-                if (srcColorKind != 0u) lin = AcesTonemap(lin);
-                disp = LinearToSrgb(lin);
-                acc += dot(disp, float3(0.2126, 0.7152, 0.0722));
-            }
-        }
-    }
-    OutLuma[dtid.y * 8u + dtid.x] = uint(saturate(acc * 0.25) * 255.0 + 0.5);
-}
-#endif
-)";
+// Build-time precompiled Shader Model 5.0 (`cs_5_0`) DXBC from `native/shaders/uecap_d3d11_cs.hlsl`.
+#include "uecap_cs_convert11.h"
+#include "uecap_cs_telemetry11.h"
 
 } // namespace
 
@@ -276,6 +128,13 @@ RuntimeGpuCapabilities D3D11Backend::GetCapabilities() const {
     RuntimeGpuCapabilities c = m_caps;
     ReleaseSRWLockShared(&m_metaLock);
     return c;
+}
+
+uint32_t D3D11Backend::GetActiveSlotCount() const {
+    AcquireSRWLockShared(&m_d11Lock);
+    const uint32_t slots = m_zeroCopyActive.load(std::memory_order_acquire) ? m_zcSlotCount : m_activeStagingSlots;
+    ReleaseSRWLockShared(&m_d11Lock);
+    return slots;
 }
 
 std::string D3D11Backend::GetZeroCopyEncoderSummary() const {
@@ -352,49 +211,44 @@ bool D3D11Backend::ProbeCapabilitiesFromSwapChain(IDXGISwapChain* sc) {
     return true;
 }
 
-bool D3D11Backend::EnsureComputeResourcesLocked() {
-    if (m_csInitAttempted) {
-        return (m_csConvert != nullptr) && (m_csTelemetry != nullptr);
-    }
-    m_csInitAttempted = true;
-    if (!m_device) return false;
-
-    HMODULE hComp = hook::LoadSystem32Module(L"d3dcompiler_47.dll");
-    if (!hComp) return false;
-    auto fnCompile = reinterpret_cast<pD3DCompile>(GetProcAddress(hComp, "D3DCompile"));
-    if (!fnCompile) return false;
-
-    const D3D_SHADER_MACRO defConv[] = { { "ENTRY_CONVERT", "1" }, { nullptr, nullptr } };
-    const D3D_SHADER_MACRO defTel[]  = { { "ENTRY_TELEMETRY", "1" }, { nullptr, nullptr } };
-
-    ComPtr<ID3DBlob> convBlob, telBlob, errBlob;
-    if (SUCCEEDED(fnCompile(kD3D11ComputeHlsl, std::strlen(kD3D11ComputeHlsl), "cs11_conv", defConv, nullptr, "CS_Convert11", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, convBlob.GetAddressOf(), errBlob.GetAddressOf())) && convBlob) {
-        m_device->CreateComputeShader(convBlob->GetBufferPointer(), convBlob->GetBufferSize(), nullptr, &m_csConvert);
-    }
-    errBlob.Reset();
-    if (SUCCEEDED(fnCompile(kD3D11ComputeHlsl, std::strlen(kD3D11ComputeHlsl), "cs11_tel", defTel, nullptr, "CS_Telemetry11", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, telBlob.GetAddressOf(), errBlob.GetAddressOf())) && telBlob) {
-        m_device->CreateComputeShader(telBlob->GetBufferPointer(), telBlob->GetBufferSize(), nullptr, &m_csTelemetry);
-    }
+void D3D11Backend::ComputeResources::Initialize(ID3D11Device* device) {
+    device->CreateComputeShader(g_uecap_cs_convert11, sizeof(g_uecap_cs_convert11), nullptr, &convert);
+    device->CreateComputeShader(g_uecap_cs_telemetry11, sizeof(g_uecap_cs_telemetry11), nullptr, &telemetry);
 
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = sizeof(Cs11Params);
     cbd.Usage     = D3D11_USAGE_DEFAULT;
     cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    m_device->CreateBuffer(&cbd, nullptr, &m_csConstBuf);
+    device->CreateBuffer(&cbd, nullptr, &constants);
 
     D3D11_BUFFER_DESC ubd{};
     ubd.ByteWidth = 64 * sizeof(uint32_t);
     ubd.Usage     = D3D11_USAGE_DEFAULT;
     ubd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
-    if (SUCCEEDED(m_device->CreateBuffer(&ubd, nullptr, &m_telUavBuf)) && m_telUavBuf) {
+    if (SUCCEEDED(device->CreateBuffer(&ubd, nullptr, &telemetryBuffer)) && telemetryBuffer) {
         D3D11_UNORDERED_ACCESS_VIEW_DESC uvd{};
         uvd.Format              = DXGI_FORMAT_R32_UINT;
         uvd.ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
         uvd.Buffer.FirstElement = 0;
         uvd.Buffer.NumElements  = 64;
-        m_device->CreateUnorderedAccessView(m_telUavBuf, &uvd, &m_telUav);
+        device->CreateUnorderedAccessView(telemetryBuffer.Get(), &uvd, &telemetryView);
     }
+}
 
+bool D3D11Backend::EnsureComputeResourcesLocked(ComputeResources* staged) {
+    if (!m_csInitAttempted && m_device) {
+        ComputeResources local;
+        if (!staged) {
+            local.Initialize(m_device);
+            staged = &local;
+        }
+        m_csInitAttempted = true;
+        m_csConvert = staged->convert.Detach();
+        m_csTelemetry = staged->telemetry.Detach();
+        m_csConstBuf = staged->constants.Detach();
+        m_telUavBuf = staged->telemetryBuffer.Detach();
+        m_telUav = staged->telemetryView.Detach();
+    }
     return (m_csConvert != nullptr) && (m_csTelemetry != nullptr) && (m_csConstBuf != nullptr) && (m_telUav != nullptr);
 }
 
@@ -540,7 +394,7 @@ bool D3D11Backend::DispatchTelemetry11Locked(
     return true;
 }
 
-bool D3D11Backend::EnsureDeviceLocked(ID3D11Device* dev, IDXGISwapChain* sc) {
+bool D3D11Backend::EnsureDeviceLocked(ID3D11Device* dev, IDXGISwapChain* sc, ComputeResources* staged) {
     if (!dev) return false;
     if (dev == m_device && m_ctx) {
         HRESULT rem = m_device->GetDeviceRemovedReason();
@@ -574,7 +428,7 @@ bool D3D11Backend::EnsureDeviceLocked(ID3D11Device* dev, IDXGISwapChain* sc) {
         m_device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence), reinterpret_cast<void**>(&m_zcRelFence));
     }
 
-    EnsureComputeResourcesLocked();
+    EnsureComputeResourcesLocked(staged);
 
     RuntimeGpuCapabilities caps = ProbeD3D11GpuCapabilities(dev, sc);
     AcquireSRWLockExclusive(&m_metaLock);
@@ -604,6 +458,22 @@ void D3D11Backend::SetContextMultithreadProtectionLocked(bool enableForSession) 
         }
         mt->Release();
     }
+}
+
+bool D3D11Backend::WarmupDevice(ID3D11Device* dev, ComputeResources& staged) {
+    if (!dev) return false;
+    AcquireSRWLockShared(&m_d11Lock);
+    const bool cold = !m_sessionArmed && (m_device != dev || !m_ctx);
+    ReleaseSRWLockShared(&m_d11Lock);
+    if (cold) staged.Initialize(dev);
+    return cold;
+}
+
+void D3D11Backend::PublishWarmup(ID3D11Device* dev, ComputeResources& staged) {
+    AcquireSRWLockExclusive(&m_d11Lock);
+    if (!m_sessionArmed && SUCCEEDED(dev->GetDeviceRemovedReason()))
+        EnsureDeviceLocked(dev, nullptr, &staged);
+    ReleaseSRWLockExclusive(&m_d11Lock);
 }
 
 bool D3D11Backend::BeginSession(
@@ -709,9 +579,15 @@ void D3D11Backend::CompleteZeroCopySlot(uint32_t slotIdx, uint64_t expectedGen, 
 bool D3D11Backend::EndSession(bool trimIdlePool) {
     AcquireSRWLockExclusive(&m_d11Lock);
     m_sessionArmed = false;
+    const bool wasZc = m_zeroCopyActive.load(std::memory_order_acquire);
     ReleaseSRWLockExclusive(&m_d11Lock);
 
-    bool stopOk = m_nvZeroCopy.Stop(15000) && !m_nvZeroCopy.HadQuarantinedSlots();
+    bool stopOk = true;
+    if (wasZc) {
+        stopOk = m_nvZeroCopy.Stop(15000) && !m_nvZeroCopy.HadQuarantinedSlots();
+    } else {
+        m_nvZeroCopy.Stop(2000);
+    }
 
     AcquireSRWLockExclusive(&m_d11Lock);
     m_zeroCopyActive.store(false, std::memory_order_release);
@@ -1094,6 +970,12 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
         UINT copySrcBindFlags      = bbDesc.BindFlags;
         if (bbDesc.SampleDesc.Count > 1) {
             if (!m_msaaResolve || m_resolveW != bbDesc.Width || m_resolveH != bbDesc.Height || m_resolveFmt != cleanFmt) {
+                if (!CanAllocateCaptureTexture(m_caps.adapterLuid, uint64_t(bbDesc.Width) * bbDesc.Height * simd::BytesPerPixel(cleanFmt))) {
+                    backBuffer.Reset();
+                    ReleaseSRWLockExclusive(&m_d11Lock);
+                    if (errBuf && errCap) std::snprintf(errBuf, errCap, "D3D11 MSAA resolve texture exceeds VRAM budget");
+                    return false;
+                }
                 if (m_msaaResolve) { m_msaaResolve->Release(); m_msaaResolve = nullptr; }
                 D3D11_TEXTURE2D_DESC resDesc{};
                 resDesc.Width      = bbDesc.Width;
@@ -1207,6 +1089,12 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
     ID3D11Resource* copySource = backBuffer.Get();
     if (bbDesc.SampleDesc.Count > 1) {
         if (!m_msaaResolve || m_resolveW != bbDesc.Width || m_resolveH != bbDesc.Height || m_resolveFmt != cleanFmt) {
+            if (!CanAllocateCaptureTexture(m_caps.adapterLuid, uint64_t(bbDesc.Width) * bbDesc.Height * simd::BytesPerPixel(cleanFmt))) {
+                backBuffer.Reset();
+                ReleaseSRWLockExclusive(&m_d11Lock);
+                if (errBuf && errCap) std::snprintf(errBuf, errCap, "D3D11 MSAA resolve texture exceeds VRAM budget");
+                return false;
+            }
             if (m_msaaResolve) { m_msaaResolve->Release(); m_msaaResolve = nullptr; }
             D3D11_TEXTURE2D_DESC resDesc{};
             resDesc.Width      = bbDesc.Width;
@@ -1368,7 +1256,7 @@ bool D3D11Backend::ConsumeFrames(
                     ReleaseSRWLockExclusive(&m_d11Lock);
                     break;
                 }
-                if (!flushAll && m_zcInFlight < m_zcSlotCount - 1) {
+                if (!flushAll && m_zcSlotCount > 1 && m_zcInFlight < m_zcSlotCount - 1) {
                     ReleaseSRWLockExclusive(&m_d11Lock);
                     break;
                 }
@@ -1410,29 +1298,40 @@ bool D3D11Backend::ConsumeFrames(
 
             if (zs.hasGpuTelemetry && zs.telStagingBuf && m_mtProtected && m_ctx) {
                 D3D11_MAPPED_SUBRESOURCE tm{};
-                if (SUCCEEDED(m_ctx->Map(zs.telStagingBuf, 0, D3D11_MAP_READ, flushAll ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT, &tm)) && tm.pData) {
+                HRESULT mhr = m_ctx->Map(zs.telStagingBuf, 0, D3D11_MAP_READ,
+                                         flushAll ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT, &tm);
+                if (!flushAll && mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                    // Some drivers refresh cached retirement state on the first nonblocking Map.
+                    mhr = m_ctx->Map(zs.telStagingBuf, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &tm);
+                }
+                if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                    if (!flushAll && m_zcSlotCount > 1 && m_zcInFlight < m_zcSlotCount - 1) {
+                        ReleaseSRWLockExclusive(&m_d11Lock);
+                        break;
+                    }
+                    mhr = m_ctx->Map(zs.telStagingBuf, 0, D3D11_MAP_READ, 0u, &tm);
+                }
+                if (SUCCEEDED(mhr) && tm.pData) {
                     const uint32_t* lumaWords = static_cast<const uint32_t*>(tm.pData);
-                    double sum = 0.0, sumSq = 0.0, madSum = 0.0;
-                    uint8_t curGrid[64]{};
+                    double sum = 0.0, sumSq = 0.0;
                     for (int k = 0; k < 64; ++k) {
                         uint8_t lv = static_cast<uint8_t>(std::min<uint32_t>(255u, lumaWords[k]));
-                        curGrid[k] = lv;
+                        zf.telemetry.sampleGrid[k] = lv;
                         sum   += lv;
                         sumSq += static_cast<double>(lv) * lv;
-                        if (m_zcHasPrev) {
-                            madSum += std::abs(static_cast<int>(lv) - static_cast<int>(m_zcPrevGrid[k]));
-                        }
                     }
                     m_ctx->Unmap(zs.telStagingBuf, 0);
-                    std::memcpy(m_zcPrevGrid, curGrid, 64);
+                    // CaptureManager advances the single motion baseline strictly after verdict commit and skip_initial_frames.
                     zf.telemetry.lumaMean      = sum / 64.0;
                     double var                 = std::max(0.0, (sumSq / 64.0) - zf.telemetry.lumaMean * zf.telemetry.lumaMean);
                     zf.telemetry.lumaStd       = std::sqrt(var);
-                    zf.telemetry.motionMad     = m_zcHasPrev ? (madSum / 64.0) : 0.0;
+                    zf.telemetry.motionMad     = 0.0;
                     zf.telemetry.isBlackFrame  = (zf.telemetry.lumaMean < 3.0 && zf.telemetry.lumaStd < 2.0);
-                    zf.telemetry.isFrozenFrame = (m_zcHasPrev && zf.telemetry.motionMad < 0.08);
+                    zf.telemetry.isFrozenFrame = false;
                     zf.telemetry.valid         = true;
-                    m_zcHasPrev                = true;
+                    zf.telemetry.hasSampleGrid = true;
+                } else if (mhr == DXGI_ERROR_DEVICE_REMOVED || mhr == DXGI_ERROR_DEVICE_RESET) {
+                    m_deviceRemovedHr.store(mhr, std::memory_order_relaxed);
                 }
             }
 

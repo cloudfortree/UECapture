@@ -231,7 +231,7 @@ struct MockUObject {
 };
 
 struct MockUObjectItem {
-    MockUObject* obj         = nullptr;
+    void*        obj         = nullptr;
     bool         unreachable = false;
     int32_t      serial      = 100;
 };
@@ -309,9 +309,14 @@ MockUObject g_clsLevelSeqPlayer{};
 void*       g_lp0PtrSlot = nullptr;
 
 std::vector<MockUObjectItem> g_objItems;
+MockFunction g_reloadedPlayLooping{};
+MockUObject g_extraActors[128]{};
+constexpr size_t kPlaySlot = 25;
+constexpr size_t kLoopSlot = 26;
 bool g_prevHudDestroyed    = false;
 bool g_prevSeqDestroyed    = false;
 bool g_prevWorld1Destroyed = false;
+bool g_prevKslDestroyed    = false;
 
 MockField g_propUseFixedFrameRate{};
 MockField g_propFixedFrameRate{};
@@ -955,6 +960,11 @@ void InitMockSchemaOnce() {
     g_pConvStrName_In    = { L"InString", L"StrProperty", 0, 16, 1, kCpfParm, 0, &g_pConvStrName_Ret, nullptr };
     g_fnConvStringToName = { L"Conv_StringToName", 24, &g_pConvStrName_In };
 
+    for (size_t i = 0; i < 128; ++i) {
+        g_extraActors[i].fullName = L"Actor /Game/Test:PersistentLevel.Other_" + std::to_wstring(i);
+        g_extraActors[i].classObj = &g_clsActor;
+    }
+    g_reloadedPlayLooping = g_fnSeqPlayLooping;
     g_objItems = {
         { &g_objGe, false, 100 },               // 0
         { &g_objGi, false, 101 },               // 1
@@ -981,6 +991,16 @@ void InitMockSchemaOnce() {
         { &g_objSpawnedCams[1], true, 122 },    // 22
         { &g_objSpawnedCams[2], true, 123 },    // 23
         { &g_objSpawnedCams[3], true, 124 },    // 24
+        { &g_fnSeqPlay, false, 125 },           // 25
+        { &g_fnSeqPlayLooping, false, 0 },      // 26
+        { &g_fnSeqPlayTo, false, 127 },
+        { &g_fnCreateSeqPlayer, false, 128 },
+        { &g_fnSetCamCutsDis, false, 129 },
+        { &g_fnSetViewTarget, false, 130 },
+        { &g_structVector, false, 0 },
+        { &g_structRotator, false, 132 },
+        { &g_structTViewTarget, false, 133 },
+        { &g_objKismetStringCdo, false, 134 },
     };
     });
 }
@@ -1184,6 +1204,8 @@ void SyncObjectsFromState() {
     else if (g_state.pendingViewTargetKind == 3) pvtPtr = &g_objFollowActor;
     g_objCam.objRef2 = EncodeObjSlot(pvtPtr);
 
+    g_objItems[kPlaySlot].serial = g_state.replaceHookFunctions ? 225 : 125;
+    g_objItems[kLoopSlot].obj = g_state.replaceHookFunctions ? &g_reloadedPlayLooping : &g_fnSeqPlayLooping;
     g_objItems[17].unreachable = !g_state.hasFollowActor;
     g_objItems[17].obj         = g_state.hasFollowActor ? &g_objFollowActor : nullptr;
     g_objItems[18].unreachable = !g_state.hasFollowActor;
@@ -1227,6 +1249,7 @@ void SyncObjectsFromState() {
     syncDestroy(11, &g_objSeqActor, g_state.seqDestroyed, prevSeqCopy);
     syncDestroy(12, &g_objSeqPlayer, g_state.seqDestroyed, g_prevSeqDestroyed);
     syncDestroy(3, &g_objWorld1, g_state.world1Destroyed, g_prevWorld1Destroyed);
+    syncDestroy(5, &g_objKsl, g_state.kslDestroyed, g_prevKslDestroyed);
 }
 
 void SyncStateFromObjects() {
@@ -1465,14 +1488,18 @@ bool __cdecl Mock_UnregisterCallback(uint64_t id) {
 
 void* __cdecl Mock_StaticFindObjectSlow(void*, void*, const wchar_t* name, bool) {
     SyncDynamicSchemas();
+    ++g_state.staticFindSlowCalls;
     if (!name) return nullptr;
     if (std::wcsstr(name, L":")) {
         if (std::wcsstr(name, L"CreateLevelSequencePlayer"))    return &g_fnCreateSeqPlayer;
         if (std::wcsstr(name, L":GetSequence"))                 return g_state.seqPlayerOnlyGetSequence ? &g_fnGetSequence : nullptr;
         if (std::wcsstr(name, L"SetDisableCameraCuts"))         return &g_fnSetCamCutsDis;
-        if (std::wcsstr(name, L"PlayLooping"))                  return &g_fnSeqPlayLooping;
+        if (std::wcsstr(name, L"PlayLooping")) {
+            ++g_state.loopingLookups;
+            return g_objItems[kLoopSlot].obj;
+        }
         if (std::wcsstr(name, L"PlayTo"))                       return &g_fnSeqPlayTo;
-        if (std::wcsstr(name, L":Play"))                        return &g_fnSeqPlay;
+        if (std::wcsstr(name, L":Play")) { ++g_state.playLookups; return &g_fnSeqPlay; }
         if (std::wcsstr(name, L"StopAtCurrentTime"))            return &g_fnSeqStopCur;
         if (std::wcsstr(name, L":Stop"))                        return &g_fnSeqStop;
         if (std::wcsstr(name, L"SetViewTargetWithBlend"))       return &g_fnSetViewTarget;
@@ -1487,7 +1514,7 @@ void* __cdecl Mock_StaticFindObjectSlow(void*, void*, const wchar_t* name, bool)
         if (std::wcsstr(name, L"SetFieldOfView"))               return &g_fnSetFov;
         if (std::wcsstr(name, L"DoesSocketExist"))              return &g_fnDoesSocketExist;
         if (std::wcsstr(name, L"GetSocketLocation"))            return &g_fnGetSocketLoc;
-        if (std::wcsstr(name, L"SetFrameRange"))                return &g_fnSetFrameRange;
+        if (std::wcsstr(name, L"SetFrameRange")) { ++g_state.rangeLookups; return &g_fnSetFrameRange; }
         if (std::wcsstr(name, L"GetStartTime"))                 return &g_fnGetStartTime;
         if (std::wcsstr(name, L"GetCurrentTime"))               return &g_fnGetCurrentTime;
         if (std::wcsstr(name, L"GetEndTime"))                   return &g_fnGetEndTime;
@@ -1497,14 +1524,14 @@ void* __cdecl Mock_StaticFindObjectSlow(void*, void*, const wchar_t* name, bool)
     if (std::wcscmp(name, L"/Script/Engine.CameraActor") == 0)     return &g_objCamActorCls;
     if (std::wcsstr(name, L"Default__KismetStringLibrary"))        return &g_objKismetStringCdo;
     if (std::wcsstr(name, L"Default__LevelSequencePlayer"))        return &g_objLevelSeqPlayerCdo;
-    if (std::wcsstr(name, L"KismetSystemLibrary"))                 return &g_objKsl;
+    if (std::wcsstr(name, L"KismetSystemLibrary"))                 return g_state.kslDestroyed ? nullptr : &g_objKsl;
     if (std::wcsstr(name, L"GameplayStatics"))                     return &g_objGps;
     if (std::wcsstr(name, L"GameUserSettings"))                    return &g_objGusCdo;
     if (std::wcscmp(name, L"/Script/CoreUObject.IntPoint") == 0) {
         ++g_state.intPointStaticFindHits;
         return &g_structIntPoint;
     }
-    if (std::wcscmp(name, L"/Script/CoreUObject.Vector") == 0)             return &g_structVector;
+    if (std::wcscmp(name, L"/Script/CoreUObject.Vector") == 0) { ++g_state.vectorLookups; return &g_structVector; }
     if (std::wcscmp(name, L"/Script/CoreUObject.Rotator") == 0)            return &g_structRotator;
     if (std::wcscmp(name, L"/Script/CoreUObject.Quat") == 0)               return &g_structQuat;
     if (std::wcscmp(name, L"/Script/CoreUObject.Transform") == 0)          return &g_structTransform;
@@ -1519,6 +1546,7 @@ void* __cdecl Mock_StaticFindObjectSlow(void*, void*, const wchar_t* name, bool)
 
 void* __cdecl Mock_FindFirstOfW(const wchar_t* cls) {
     InitMockSchemaOnce();
+    ++g_state.findFirstOfCalls;
     MaybeTriggerInCallbackSelfUninstall();
     if (cls && std::wcscmp(cls, L"GameEngine") == 0) return &g_objGe;
     return nullptr;
@@ -1526,6 +1554,7 @@ void* __cdecl Mock_FindFirstOfW(const wchar_t* cls) {
 
 void __cdecl Mock_FindAllOfW(const wchar_t* cls, std::vector<void*>& out) {
     SyncDynamicSchemas();
+    ++g_state.findAllOfCalls;
     out.clear();
     if (!cls) return;
     if (std::wcscmp(cls, L"GameInstance") == 0 && g_state.giValid) {
@@ -1541,8 +1570,12 @@ void __cdecl Mock_FindAllOfW(const wchar_t* cls, std::vector<void*>& out) {
         out.push_back(&g_objSlomo);
     } else if (std::wcscmp(cls, L"SkeletalMeshComponent") == 0 && g_state.hasFollowActor) {
         out.push_back(&g_objFollowSkel);
-    } else if ((std::wcscmp(cls, L"BP_HeroCharacter_C") == 0 || std::wcscmp(cls, L"Actor") == 0) && g_state.hasFollowActor) {
-        out.push_back(&g_objFollowActor);
+    } else if (std::wcscmp(cls, L"BP_HeroCharacter_C") == 0 || std::wcscmp(cls, L"Actor") == 0) {
+        if (std::wcscmp(cls, L"Actor") == 0) {
+            ++g_state.actorLookups;
+            if (g_state.manyActors) for (auto& actor : g_extraActors) out.push_back(&actor);
+        }
+        if (g_state.hasFollowActor) out.push_back(&g_objFollowActor);
         if (std::wcscmp(cls, L"Actor") == 0) {
             for (size_t i = 0; i < kMockSpawnedCamPoolSize; ++i) {
                 if (g_spawnedCamAlive[i]) out.push_back(&g_objSpawnedCams[i]);
@@ -1678,6 +1711,7 @@ bool __fastcall Mock_UObjectIsUnreachable(void* obj) {
     if (o == &g_objSeqActor && (!g_state.hasSeqActor || g_state.seqDestroyed)) return true;
     if (o == &g_objSeqPlayer && (!g_state.hasSeqActor || g_state.seqDestroyed)) return true;
     if (o == &g_objWorld1 && g_state.world1Destroyed) return true;
+    if (o == &g_objKsl && g_state.kslDestroyed) return true;
     return false;
 }
 
@@ -1692,7 +1726,13 @@ void* __fastcall Mock_UObjectGetWorld(const void* obj) {
 }
 
 std::wstring* __fastcall Mock_UObjectGetFullName(const void* obj, std::wstring* outUninit, void*) {
+    ++g_state.fullNameCalls;
+    if (obj == &g_fnSeqPlayLooping || obj == &g_reloadedPlayLooping)
+        return new (outUninit) std::wstring(L"Function /Script/MovieScene.MovieSceneSequencePlayer:PlayLooping");
+    if (obj == &g_structVector)
+        return new (outUninit) std::wstring(L"ScriptStruct /Script/CoreUObject.Vector");
     auto* o = static_cast<const MockUObject*>(obj);
+    if (o && o->fullName.starts_with(L"Actor /Game/Test:PersistentLevel.Other_")) ++g_state.extraActorNameCalls;
     return new (outUninit) std::wstring(o ? o->fullName : L"");
 }
 
@@ -1777,6 +1817,7 @@ void* __fastcall Mock_UObjectGetValPtrByName(void* obj, const wchar_t* name) {
 }
 
 void* __fastcall Mock_UObjectGetFuncByName(void* obj, const wchar_t* name) {
+    ++g_state.getFuncCalls;
     SyncDynamicSchemas();
     if (!obj || !name) return nullptr;
     auto* o = static_cast<MockUObject*>(obj);
@@ -2049,6 +2090,7 @@ void* __fastcall Mock_FStringDtor(FStringAbi* self) {
 }
 
 void __fastcall Mock_UObjectProcessEvent(void* obj, void* uFn, void* parms) {
+    ++g_state.processEventCalls;
     SyncStateFromObjects();
     auto* fn  = static_cast<MockFunction*>(uFn);
     auto* buf = static_cast<uint8_t*>(parms);
@@ -2172,6 +2214,7 @@ void __fastcall Mock_UObjectProcessEvent(void* obj, void* uFn, void* parms) {
         g_cvars[key]        = num;
         g_cvarPriority[key] = 7; // ECVF_SetByConsole
     } else if (fn == &g_fnGetFrameCount) {
+        ++g_state.getFrameCountCalls;
         if (g_state.getFrameCountEnteredEvt) {
             SetEvent(g_state.getFrameCountEnteredEvt);
             if (g_state.holdGetFrameCountEvt) {
@@ -2639,7 +2682,7 @@ void __cdecl Mock_ResetState() {
     g_registeredUnrealInitCb = nullptr;
     g_state = MockEngineState{};
     g_state.gameThreadId = GetCurrentThreadId();
-    g_prevHudDestroyed = g_prevSeqDestroyed = g_prevWorld1Destroyed = false;
+    g_prevHudDestroyed = g_prevSeqDestroyed = g_prevWorld1Destroyed = g_prevKslDestroyed = false;
     for (size_t i = 0; i < kMockSpawnedCamPoolSize; ++i) {
         g_spawnedCamAlive[i] = false;
         g_objSpawnedCams[i].vecX = g_objSpawnedCams[i].vecY = g_objSpawnedCams[i].vecZ = 0.0;

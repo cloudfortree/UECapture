@@ -1339,6 +1339,7 @@ bool TestCase12C_ConcurrentUnregisterAndAntiDeadlock(const std::filesystem::path
         // Arm self-uninstall inside the next reflection call executed FROM INSIDE `DispatchModEngineTick`!
         ms->selfUninstallModOnNextReflectionCall = mod;
         host.pumpEngineTick(1.0f / 60.0f);
+        CHECK(!ms->selfUninstallModOnNextReflectionCall, "12C-2 did not reach the in-callback uninstall hook");
         CHECK(!ms->selfDeadlockDetected, "In-callback self-uninstall triggered UnregisterCallback self-deadlock!");
         CHECK(fnWaitDef(5000) == 1, "Deferred teardown thread did not complete within 5000ms!");
         CHECK(ms->activeCallbackCount == 0, "Deferred teardown did not unregister all callbacks!");
@@ -1381,10 +1382,15 @@ bool TestCase12C_ConcurrentUnregisterAndAntiDeadlock(const std::filesystem::path
         CHECK(host.getState()->activeCallbackCount == 0, "Post-quarantine reload uninstall failed");
     }
 
+    // A no-baseline restore enters the authoritative reflection path without creating a capture.
+    auto pumpOverlap = [&](bool authoritative) {
+        if (authoritative) host.pumpEngineTick(1.0f / 60.0f);
+        else host.pumpProcessEvent();
+    };
     // 4. Round-3 P0 #2: Hot-reload `start_mod()` invoked IMMEDIATELY while old in-callback deferred teardown
     //    is STILL draining (`unregisterDelayMs = 80ms`) -> MUST serialize behind old teardown so old teardown
     //    NEVER detaches new reflection or resets new bridge_level to 0!
-    {
+    for (bool authoritative : {false, true}) {
         host.resetState();
         auto* ms = host.getState();
         ms->ue4ssInitialized = true; // Hot-reload activates Level 2 immediately inside start_mod
@@ -1394,8 +1400,11 @@ bool TestCase12C_ConcurrentUnregisterAndAntiDeadlock(const std::filesystem::path
         CHECK(ms->activeCallbackCount == 3, "Overlap test expected 3 active callbacks");
 
         ms->unregisterDelayMs = 80; // 3 callbacks * 80ms = ~240ms in-flight deferred teardown window!
+        if (authoritative) {
+            CHECK(Contains(CmdJson(hMod, R"({"op":"restore_engine"})"), "queued_restore"), "Failed to arm GT work");
+        }
         ms->selfUninstallModOnNextReflectionCall = modOld;
-        host.pumpEngineTick(1.0f / 60.0f);
+        pumpOverlap(authoritative);
         CHECK(!ms->selfDeadlockDetected, "Overlap test self-uninstall deadlocked!");
 
         // Immediately launch new `start_mod()` on another thread WITHOUT waiting for deferred teardown first!
@@ -1431,7 +1440,7 @@ bool TestCase12C_ConcurrentUnregisterAndAntiDeadlock(const std::filesystem::path
     // 5. Round-4 P0 #2: In-callback uninstall when deferred teardown `CreateThread` FAILS -> MUST preserve startup
     //    barrier while old GT callback is STILL on the stack (refusing concurrent `start_mod`), and ONLY allow
     //    reload after the old GT callback exits (draining the fallback teardown cleanly on the non-callback thread)!
-    {
+    for (bool authoritative : {false, true}) {
         host.resetState();
         auto* ms = host.getState();
         ms->ue4ssInitialized = true;
@@ -1452,12 +1461,15 @@ bool TestCase12C_ConcurrentUnregisterAndAntiDeadlock(const std::filesystem::path
 
         ms->callbackEnteredHoldEvt               = hEnteredHold;
         ms->holdCallbackExitEvt                  = hReleaseHold;
+        if (authoritative) {
+            CHECK(Contains(CmdJson(hMod, R"({"op":"restore_engine"})"), "queued_restore"), "Failed to arm GT work");
+        }
         ms->selfUninstallModOnNextReflectionCall = modOld;
         fnFailThread(1);
 
         // Launch GT callback on a thread so it stays paused on the callback stack AFTER `uninstall_mod` returns!
         std::thread gtThread([&]() {
-            host.pumpEngineTick(1.0f / 60.0f);
+            pumpOverlap(authoritative);
         });
         CHECK(WaitForSingleObject(hEnteredHold, 3000) == WAIT_OBJECT_0,
               "GT thread did not reach post-uninstall callback hold point!");
@@ -1505,7 +1517,7 @@ bool TestCase12C_ConcurrentUnregisterAndAntiDeadlock(const std::filesystem::path
     //     UECapture `inFlight` dropped to 0 -> `WorkerThreadProc` takes ownership of `UnregisterCallback`, so
     //     `StartMod()` strictly honors `waitBudgetMs` (returns nullptr quickly, NEVER deadlocks!), keeps barrier
     //     held until real unregister completes, and succeeds cleanly once host executor exits!
-    {
+    for (bool authoritative : {false, true}) {
         host.resetState();
         auto* ms = host.getState();
         ms->ue4ssInitialized = true;
@@ -1526,12 +1538,15 @@ bool TestCase12C_ConcurrentUnregisterAndAntiDeadlock(const std::filesystem::path
 
         ms->unregisterEnteredEvt                 = hUnregEntered;
         ms->holdUnregisterCallbackEvt            = hUnregHold;
+        if (authoritative) {
+            CHECK(Contains(CmdJson(hMod, R"({"op":"restore_engine"})"), "queued_restore"), "Failed to arm GT work");
+        }
         ms->selfUninstallModOnNextReflectionCall = modOld;
         fnFailThread(1);
 
         // GT callback unwinds UECapture's `~ScopedGtCallback()` (`inFlight -> 0`) and wakes `WorkerThreadProc`;
         // `WorkerThreadProc` enters `UnregisterCallback()` and blocks on `hUnregHold` (simulating host WaitForExecutorsToFinish!).
-        host.pumpEngineTick(1.0f / 60.0f);
+        pumpOverlap(authoritative);
         CHECK(WaitForSingleObject(hUnregEntered, 3000) == WAIT_OBJECT_0,
               "12C-5b WorkerThreadProc did not take over UnregisterCallback after CreateThread failure!");
 
@@ -1562,7 +1577,7 @@ bool TestCase12C_ConcurrentUnregisterAndAntiDeadlock(const std::filesystem::path
     // 5c. Round-5 P0 #2: In-callback uninstall with `CreateThread` failure AND NO subsequent `start_mod()` or
     //     `uecap_wait_deferred_teardowns_for_test()` -> background `WorkerThreadProc` MUST automatically drain
     //     teardown, unregister host callbacks, invoke baseDtor, AND stop standalone `audio_start`!
-    {
+    for (bool authoritative : {false, true}) {
         host.resetState();
         auto* ms = host.getState();
         ms->ue4ssInitialized = true;
@@ -1580,9 +1595,12 @@ bool TestCase12C_ConcurrentUnregisterAndAntiDeadlock(const std::filesystem::path
         std::string preAudSt = CmdJson(hMod, R"({"op":"audio_status"})");
         CHECK(Contains(preAudSt, "\"active\":true"), ("12C-5c audio_start did not become active: " + preAudSt).c_str());
 
+        if (authoritative) {
+            CHECK(Contains(CmdJson(hMod, R"({"op":"restore_engine"})"), "queued_restore"), "Failed to arm GT work");
+        }
         ms->selfUninstallModOnNextReflectionCall = modOld;
         fnFailThread(1);
-        host.pumpEngineTick(1.0f / 60.0f);
+        pumpOverlap(authoritative);
 
         // Do NOT call `start_mod()` and do NOT call `uecap_wait_deferred_teardowns_for_test()`!
         bool autoDrained = false;
@@ -1792,6 +1810,7 @@ bool TestCase12H_UnloadRestorePreservationAndSignalSafety(const std::filesystem:
         CHECK(ms->bUseFixedFrameRate && std::fabs(ms->fixedFrameRate - 48.0f) < 0.01f, "12H-4b-i apply failed");
         ms->directShutdownOnNextReflectionCall = true;
         host.pumpEngineTick(1.0f / 60.0f);
+        CHECK(!ms->directShutdownOnNextReflectionCall, "12H-4b-i did not reach reentrant shutdown");
         CHECK(!ms->selfDeadlockDetected, "12H-4b-i reentrant uecap_shutdown triggered self-deadlock!");
         CHECK(!ms->bUseFixedFrameRate && std::fabs(ms->fixedFrameRate - 37.0f) < 0.01f,
               "12H-4b-i reentrant uecap_shutdown did not restore FixedFrameRate on outer GT scope exit!");
@@ -2279,6 +2298,14 @@ bool TestRetailProfileHandshake() {
     CHECK(sink.snap.state == "recording" && ctrl.RestoreEngineStateSyncOnGameThread() &&
           refl.gusRequests.size() == 4 && refl.liveRes == original, "11G rejected console did not use GUS both ways");
 
+    const wchar_t* fgNames[] = {L"r.Streamline.DLSSG.Enable", L"r.NGX.DLSSG.Enable",
+                                L"r.FidelityFX.FI.Enabled", L"r.XeFG.Enabled"};
+    for (auto name : fgNames) refl.cvars[name] = 1;
+    start(R"({"profile":"agent_fast","fixed_fps":60,"disable_frame_gen":false,"super_realtime":"off"})");
+    tick();
+    CHECK(sink.snap.state == "recording", "11G explicit FG preservation failed");
+    for (auto name : fgNames) CHECK(refl.cvars[name] == 1, "11G profile overrode explicit FG preservation");
+    CHECK(ctrl.RestoreEngineStateSyncOnGameThread(), "11G preserve-FG restore failed");
     for (const char* locked : {"r.OneFrameThreadLag", "r.Streamline.DLSSG.Enable", "r.NGX.DLSSG.Enable",
                                 "r.FidelityFX.FI.Enabled", "r.XeFG.Enabled"}) {
         refl.lockedCvar.assign(locked, locked + std::strlen(locked));
@@ -2711,7 +2738,10 @@ bool TestCase12D_DeployFailClosedAndAtomicSwap(
 
         // Retry after releasing lock -> MUST recover cleanly and complete upgrade!
         std::string diagRetry;
+        const auto retryStartMs = GetTickCount64();
         int rcRetry = RunHiddenProcess(cmd, 30000, &diagRetry);
+        std::printf("[Case 12D] Scenario 6c retry after unlock rc=%d elapsed_ms=%llu\n",
+                    rcRetry, static_cast<unsigned long long>(GetTickCount64() - retryStartMs));
         CHECK(rcRetry == 0, ("deploy.ps1 Scenario 6c retry after unlock failed! rc=" + std::to_string(rcRetry) + " out=" + diagRetry).c_str());
         CHECK(std::filesystem::is_regular_file(dstMod / L"user_custom_preset.json"),
               "Scenario 6c lost user_custom_preset.json after recovery!");
@@ -5436,6 +5466,21 @@ bool TestCase13_Layer1CameraFadeSequencerAndLifo(
         exp2.pumpProcessEvent(); // Same 10.5 again -> must remain 80.0
         CHECK(std::fabs(msD->lastCameraFov - 80.0) < 0.1,
               "Second ProcessEvent on same 10.5 frame must NOT double-advance CamSeq timeline");
+        msD->realTimeSeconds = 11.0;
+        CHECK(Contains(sendRpcPe(exp2, hModD,
+            R"({"op":"camera_ctl","mode":"follow","socket":"head","trigger":"immediate","smooth_hz":1,"keyframes":[{"t":0,"dx":0,"yaw":0,"fov":70},{"t":1,"dx":100,"yaw":60,"fov":90}]})"),
+            "\"armed\":true"), "13D-9 smoothed PE-only arm failed");
+        msD->realTimeSeconds = 11.5;
+        exp2.pumpProcessEvent();
+        const double fov = msD->lastCameraFov, x = msD->lastCameraX, yaw = msD->lastCameraYaw;
+        const double alpha = 1.0 - std::exp(-0.5);
+        CHECK(std::fabs(fov - (70 + 10 * alpha)) < 0.05 && std::fabs(yaw - 30 * alpha) < 0.05 &&
+              std::fabs(x - (msD->socketHeadX + 50 * alpha)) < 0.05, "13D-9 expected an intermediate smoothed pose");
+        const int sameFrameFinds = msD->findAllOfCalls;
+        for (int i = 0; i < 10; ++i) exp2.pumpProcessEvent();
+        CHECK(msD->findAllOfCalls == sameFrameFinds, "13D-9 duplicate PE re-enumerated camera controllers");
+        CHECK(msD->lastCameraFov == fov && msD->lastCameraX == x && msD->lastCameraYaw == yaw,
+              "13D-9 duplicate PE overwrote smoothed pose");
         sendRpcPe(exp2, hModD, R"({"op":"restore_all"})");
         exp2.uninstallMod(modD);
 
@@ -6460,9 +6505,16 @@ bool TestCase14_ZeroSerialWeakAndBlueprintVmHooks(
     // Pause GT strictly AFTER top-of-frame OnVerifiedGameThreadSyncHooks and BEFORE SubmitEngineAck / OnGameThreadTick
     // via getFrameCountEnteredEvt/holdGetFrameCountEvt so commands/sessions arrive mid-tick from idle state.
 
+    // Keep the baseline idle. Queue a no-op engine restore only on the measured authoritative
+    // tick to reach the existing GetFrameCount barrier, with no camera/sequence hooks requested.
+    auto pumpRace = [&](bool authoritative) {
+        if (authoritative) exp.pumpEngineTick(1.0f / 60.0f);
+        else exp.pumpProcessEvent();
+    };
+
     // 14F-1: sequence_ctl (on_new_play=true) arriving after top-of-frame hook sync MUST register all 6 ScriptHooks
     //        on GT before ok:true returns AND intercept a same-frame Blueprint Play without waiting for tick N+1.
-    {
+    for (bool authoritative : {false, true}) {
         exp.resetState();
         ms = exp.getState();
         ms->hasGetFrameCount = true;
@@ -6474,7 +6526,7 @@ bool TestCase14_ZeroSerialWeakAndBlueprintVmHooks(
         CHECK(modF1 != nullptr, "14F-1 start_mod failed");
         exp.fireUnrealInit(modF1);
         HMODULE hModF1 = exp.getModHandle();
-        exp.pumpEngineTick(1.0f / 60.0f);
+        pumpRace(authoritative);
         CHECK(ms->activeCallbackCount == 3 && ms->activeScriptHookCount == 0,
               "14F-1 baseline must start idle with 0 ScriptHooks");
 
@@ -6483,12 +6535,15 @@ bool TestCase14_ZeroSerialWeakAndBlueprintVmHooks(
         HANDLE hRunBp   = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         HANDLE hBpDone  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         CHECK(hEntered && hHold && hRunBp && hBpDone, "14F-1 CreateEventW failed");
+        if (authoritative) {
+            CHECK(Contains(CmdJson(hModF1, R"({"op":"restore_engine"})"), "queued_restore"), "Failed to arm GT work");
+        }
         ms->getFrameCountEnteredEvt = hEntered;
         ms->holdGetFrameCountEvt    = hHold;
         ms->frameCount              = 2;
 
         std::thread gtThread([&]() {
-            exp.pumpEngineTick(1.0f / 60.0f); // Strictly Tick N; NO Tick N+1 before Blueprint Play
+            pumpRace(authoritative); // Strictly Tick N; NO Tick N+1 before Blueprint Play
             if (WaitForSingleObject(hRunBp, 3000) == WAIT_OBJECT_0) {
                 exp.simBlueprintSeqAndCut(true);
                 SetEvent(hBpDone);
@@ -6541,7 +6596,7 @@ bool TestCase14_ZeroSerialWeakAndBlueprintVmHooks(
 
     // 14F-2: camera_ctl (anti_cut) arriving after top-of-frame hook sync MUST register all 6 ScriptHooks
     //        before ok:true returns AND suppress same-frame Blueprint external cut without Tick N+1.
-    {
+    for (bool authoritative : {false, true}) {
         exp.resetState();
         ms = exp.getState();
         ms->hasGetFrameCount = true;
@@ -6551,7 +6606,7 @@ bool TestCase14_ZeroSerialWeakAndBlueprintVmHooks(
         CHECK(modF2 != nullptr, "14F-2 start_mod failed");
         exp.fireUnrealInit(modF2);
         HMODULE hModF2 = exp.getModHandle();
-        exp.pumpEngineTick(1.0f / 60.0f);
+        pumpRace(authoritative);
         CHECK(ms->activeCallbackCount == 3 && ms->activeScriptHookCount == 0,
               "14F-2 baseline must start idle with 0 ScriptHooks");
 
@@ -6561,12 +6616,15 @@ bool TestCase14_ZeroSerialWeakAndBlueprintVmHooks(
         HANDLE hRunBp   = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         HANDLE hBpDone  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         CHECK(hEntered && hHold && hRunBp && hBpDone, "14F-2 CreateEventW failed");
+        if (authoritative) {
+            CHECK(Contains(CmdJson(hModF2, R"({"op":"restore_engine"})"), "queued_restore"), "Failed to arm GT work");
+        }
         ms->getFrameCountEnteredEvt = hEntered;
         ms->holdGetFrameCountEvt    = hHold;
         ms->frameCount              = 2;
 
         std::thread gtThread([&]() {
-            exp.pumpEngineTick(1.0f / 60.0f); // Strictly Tick N
+            pumpRace(authoritative); // Strictly Tick N
             if (WaitForSingleObject(hRunBp, 3000) == WAIT_OBJECT_0) {
                 exp.simBlueprintSeqAndCut(true);
                 SetEvent(hBpDone);
@@ -6622,7 +6680,7 @@ bool TestCase14_ZeroSerialWeakAndBlueprintVmHooks(
 
     // 14F-3: start with session camera_ctl + sequence_playback_ranges arriving after top-of-frame hook sync +
     //        direct ApplyPendingSessionOnGameThread hook-sync & rollback contract.
-    {
+    for (bool authoritative : {false, true}) {
         exp.resetState();
         ms = exp.getState();
         ms->hasGetFrameCount = true;
@@ -6634,7 +6692,7 @@ bool TestCase14_ZeroSerialWeakAndBlueprintVmHooks(
         CHECK(modF3 != nullptr, "14F-3 start_mod failed");
         exp.fireUnrealInit(modF3);
         HMODULE hModF3 = exp.getModHandle();
-        exp.pumpEngineTick(1.0f / 60.0f);
+        pumpRace(authoritative);
         CHECK(ms->activeCallbackCount == 3 && ms->activeScriptHookCount == 0,
               "14F-3 baseline must start idle with 0 ScriptHooks");
 
@@ -6671,16 +6729,19 @@ bool TestCase14_ZeroSerialWeakAndBlueprintVmHooks(
             }
         } cf3{ ms, hEntered, hHold, hTick1Done, hRunTick2, hTick2Done, hRunBp, hBpDone, {} };
 
+        if (authoritative) {
+            CHECK(Contains(CmdJson(hModF3, R"({"op":"restore_engine"})"), "queued_restore"), "Failed to arm GT work");
+        }
         ms->getFrameCountEnteredEvt = hEntered;
         ms->holdGetFrameCountEvt    = hHold;
         ms->frameCount              = 2;
 
         cf3.t = std::thread([&]() {
-            exp.pumpEngineTick(1.0f / 60.0f); // Tick 1: Apply executes
+            pumpRace(authoritative); // Tick 1: Apply executes
             SetEvent(hTick1Done);
             if (WaitForSingleObject(hRunTick2, 3000) == WAIT_OBJECT_0) {
                 ms->frameCount = 3;
-                exp.pumpEngineTick(1.0f / 60.0f); // Tick 2: VerifyActiveHandshake -> ApplyPendingSessionOnGameThread
+                pumpRace(authoritative); // Tick 2: VerifyActiveHandshake -> ApplyPendingSessionOnGameThread
                 SetEvent(hTick2Done);
                 if (WaitForSingleObject(hRunBp, 3000) == WAIT_OBJECT_0) {
                     exp.simBlueprintSeqAndCut(true); // Immediate same-frame Blueprint Play without Tick N+1!
@@ -8765,6 +8826,289 @@ bool TestCase16_GtRhiSyncCvarsAndConcurrentShutdown(const std::filesystem::path&
     return true;
 }
 
+bool TestCase17_StaticFindCacheAndIdleGtFastPath(const std::filesystem::path& binDir, const std::filesystem::path& mainDll, const std::filesystem::path& workDir) {
+    std::printf("[TEST] Case 17: Idle EngineTickPre zero-reflection fast path, StaticFind weak-handle cache (normal & zero-serial), invalidation, ProcessEventPre caching & reload reset\n");
+    MockHostBindings host;
+    CHECK(host.Load(binDir / L"mock_ue4ss_exp.dll"), "Case 17 failed to load mock_ue4ss_exp.dll");
+
+    // 1. Idle authoritative EngineTickPre: 100 ticks -> 0 StaticFind/FindFirstOf/FindAllOf calls, game_ticks +100.
+    host.resetState();
+    auto* ms = host.getState();
+    ms->hasGetFrameCount = true;
+    ms->frameCount       = 1000;
+    ms->currentWorldDt   = 1.0 / 60.0;
+    void* mod = host.loadAndStartMod(mainDll.c_str());
+    CHECK(mod != nullptr, "Case 17 start_mod failed");
+    host.fireUnrealInit(mod);
+    HMODULE hMod = host.getModHandle();
+
+    const uint64_t ticksIdle0 = ExtractU64Field(CmdJson(hMod, R"({"op":"status"})"), "game_ticks");
+    const int sfIdle0 = ms->staticFindSlowCalls;
+    const int ffIdle0 = ms->findFirstOfCalls;
+    const int faIdle0 = ms->findAllOfCalls;
+    for (int i = 0; i < 100; ++i) {
+        ++ms->frameCount;
+        host.pumpEngineTick(1.0f / 60.0f);
+    }
+    const std::string stIdle1 = CmdJson(hMod, R"({"op":"status"})");
+    const uint64_t ticksIdle1 = ExtractU64Field(stIdle1, "game_ticks");
+    CHECK(ms->staticFindSlowCalls == sfIdle0,
+          ("Case 17 idle EngineTickPre called StaticFindObject_InternalSlow! delta=" +
+           std::to_string(ms->staticFindSlowCalls - sfIdle0) + " status=" + stIdle1).c_str());
+    CHECK(ms->findFirstOfCalls == ffIdle0, "Case 17 idle EngineTickPre called FindFirstOf!");
+    CHECK(ms->findAllOfCalls == faIdle0, "Case 17 idle EngineTickPre called FindAllOf!");
+    CHECK(ticksIdle1 == ticksIdle0 + 100, "Case 17 idle EngineTickPre did not advance game_ticks by 100!");
+
+    // 2. Active recording: warmup populates StaticFind cache, next 100 ticks perform 0 slow StaticFind scans.
+    CHECK(Contains(CmdJson(hMod, "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(workDir / L"case17_cache.mp4") +
+        "\",\"fixed_fps\":60}"), "\"state\":\"starting\""), "Case 17 start failed");
+    for (int i = 0; i < 3; ++i) {
+        ++ms->frameCount;
+        host.pumpEngineTick(1.0f / 60.0f);
+    }
+    CHECK(Contains(CmdJson(hMod, R"({"op":"status"})"), "\"state\":\"recording\""),
+          "Case 17 did not reach recording state after warmup!");
+    const int sfRec0 = ms->staticFindSlowCalls;
+    const int ffRec = ms->findFirstOfCalls, faRec = ms->findAllOfCalls, namesRec = ms->fullNameCalls;
+    const int peRec = ms->processEventCalls, funcsRec = ms->getFuncCalls, fcRec = ms->getFrameCountCalls;
+    const uint64_t ticksRec0 = ExtractU64Field(CmdJson(hMod, R"({"op":"status"})"), "game_ticks");
+    CHECK(sfRec0 >= sfIdle0 + 2, "Case 17 expected initial StaticFind cache population during warmup!");
+    for (int i = 0; i < 100; ++i) {
+        ++ms->frameCount;
+        host.pumpEngineTick(1.0f / 60.0f);
+    }
+    const uint64_t ticksRec1 = ExtractU64Field(CmdJson(hMod, R"({"op":"status"})"), "game_ticks");
+    CHECK(ms->staticFindSlowCalls == sfRec0, "Case 17 active recording repeated StaticFindObject_InternalSlow instead of hitting cache!");
+    CHECK(ms->findFirstOfCalls == ffRec && ms->findAllOfCalls == faRec && ms->fullNameCalls == namesRec,
+          "Case 17 recording did repeated world/controller discovery or full-name lookups");
+    CHECK(ms->processEventCalls == peRec + 100 && ms->getFuncCalls == funcsRec + 100 &&
+          ms->getFrameCountCalls == fcRec + 100, "Case 17 stable recording must only invoke GetFrameCount");
+    CHECK(ticksRec1 == ticksRec0 + 100, "Case 17 active recording did not advance game_ticks by 100!");
+
+    // 3. Cache invalidation when KSL becomes unreachable/destroyed, then zero-serial CDO re-caching without FWeakObjectPtr ctor.
+    ms->kslDestroyed = true;
+    const int sfInv0 = ms->staticFindSlowCalls;
+    ++ms->frameCount;
+    host.pumpEngineTick(1.0f / 60.0f);
+    CHECK(ms->staticFindSlowCalls > sfInv0, "Case 17 destroyed KSL did not invalidate StaticFind cache!");
+
+    const int fcLost = ms->getFrameCountCalls;
+    ms->kslDestroyed  = false;
+    ms->zeroSerialKsl = true;
+    for (int i = 0; i < 2; ++i) {
+        ++ms->frameCount;
+        host.pumpEngineTick(1.0f / 60.0f);
+    }
+    CHECK(!ms->zeroSerialWeakCtorCalled, "Case 17 zero-serial KSL caching invoked host FWeakObjectPtr ctor!");
+    CHECK(ms->getFrameCountCalls == fcLost + 2, "Case 17 GetFrameCount did not recover after KSL became reachable");
+    const int sfZs0 = ms->staticFindSlowCalls;
+    for (int i = 0; i < 20; ++i) {
+        ++ms->frameCount;
+        host.pumpEngineTick(1.0f / 60.0f);
+    }
+    CHECK(ms->staticFindSlowCalls == sfZs0, "Case 17 zero-serial KSL was not cached across ticks!");
+
+    const uint64_t tickZs = ExtractU64Field(CmdJson(hMod, R"({"op":"status"})"), "game_ticks");
+    for (int i = 0; i < 8; ++i) host.pumpEngineTick(1.0f / 60.0f);
+    CHECK(ms->getFrameCountCalls == fcLost + 30 &&
+          ExtractU64Field(CmdJson(hMod, R"({"op":"status"})"), "game_ticks") == tickZs,
+          "Case 17 restored GetFrameCount must deduplicate identical samples");
+
+    // 4. No Present here: verify the idle fast path after failure/completion and restore.
+    // Cases 15/16 exercise actual swap-chain commits, media and same-process retry.
+    CmdJson(hMod, R"({"op":"stop","timeout_ms":2000})");
+    for (int i = 0; i < 2; ++i) {
+        ++ms->frameCount;
+        host.pumpEngineTick(1.0f / 60.0f);
+    }
+    CmdJson(hMod, R"({"op":"wait","timeout_ms":2000})");
+    for (int i = 0; i < 2; ++i) {
+        ++ms->frameCount;
+        host.pumpEngineTick(1.0f / 60.0f);
+    }
+    CHECK(!ms->bUseFixedFrameRate && std::fabs(ms->fixedFrameRate - 37.0f) < 0.01f,
+          "Case 17 stop did not restore FixedFrameRate!");
+    const std::string stPost = CmdJson(hMod, R"({"op":"status"})");
+    CHECK(Contains(stPost, "\"state\":\"completed\"") || Contains(stPost, "\"state\":\"failed\"") || Contains(stPost, "\"state\":\"idle\""),
+          ("Case 17 expected inactive state after stop + restore ticks! status=" + stPost).c_str());
+    const int sfPost0 = ms->staticFindSlowCalls;
+    const int ffPost0 = ms->findFirstOfCalls;
+    const int faPost0 = ms->findAllOfCalls;
+    for (int i = 0; i < 20; ++i) {
+        ++ms->frameCount;
+        host.pumpEngineTick(1.0f / 60.0f);
+    }
+    CHECK(ms->staticFindSlowCalls == sfPost0 && ms->findFirstOfCalls == ffPost0 && ms->findAllOfCalls == faPost0,
+          ("Case 17 post-stop inactive EngineTickPre did not resume zero-reflection fast path! dSF=" +
+           std::to_string(ms->staticFindSlowCalls - sfPost0) + " dFF=" + std::to_string(ms->findFirstOfCalls - ffPost0) +
+           " dFA=" + std::to_string(ms->findAllOfCalls - faPost0) + " status=" + stPost).c_str());
+    // Travel while idle, then arm a persistent camera directly in the new world.
+    CHECK(Contains(SendRpcSyncWithTicks(host, hMod, R"({"op":"restore_all"})"), "\"ok\":true"),
+          "Case 17 idle restore failed");
+    CHECK(ms->vectorLookups == 0 && ms->rangeLookups == 0 && ms->playLookups == 0,
+          "Case 17 idle restore eagerly loaded CamSeq metadata");
+    ms->useWorld2 = true;
+    ms->giValid = true;
+    ms->manyActors = true;
+    ms->ue5DoubleLayout = true;
+    auto tick = [&]() { ++ms->frameCount; host.pumpEngineTick(static_cast<float>(ms->currentWorldDt)); };
+    tick();
+    const auto follow = SendRpcSyncWithTicks(host, hMod,
+        R"({"op":"camera_ctl","mode":"follow","target_actor_name":"Hero_0","socket":"head","trigger":"immediate","keyframes":[{"t":0,"dx":0,"dy":0,"dz":0,"fov":70}]})");
+    CHECK(Contains(follow, "\"armed\":true") && ms->activeScriptHookCount == 6, follow.c_str());
+    CHECK(ms->extraActorNameCalls == 128 && ms->actorLookups == 1,
+          "Case 17 named follow must read each candidate name once");
+    CHECK(ms->vectorLookups == 1 && ms->rangeLookups == 0 && ms->playLookups == 1 && ms->loopingLookups == 1,
+          "Case 17 camera should load only camera/shared metadata and reuse hook lookups");
+    tick();
+    const int followScans = ms->findAllOfCalls;
+    for (int i = 0; i < 32; ++i) tick();
+    CHECK(ms->findAllOfCalls == followScans, "Case 17 stable active camera rediscovered controller");
+    ms->hasFollowActor = false;
+    tick();
+    for (int i = 0; i < 10; ++i) tick();
+    CHECK(ms->actorLookups == 2 && ms->extraActorNameCalls == 256, "Case 17 missing target scanned during backoff");
+    ms->hasFollowActor = true;
+    ms->socketHeadX += 300;
+    Sleep(275);
+    tick();
+    CHECK(ms->actorLookups == 3 && ms->extraActorNameCalls == 384 && std::fabs(ms->lastCameraX - ms->socketHeadX) < 0.1,
+          "Case 17 did not reacquire the respawned actor/socket");
+    CHECK(Contains(SendRpcSyncWithTicks(host, hMod, R"({"op":"restore_all"})"), "\"armed\":false"),
+          "Case 17 camera restore failed");
+    for (int i = 0; i < 60 && ms->activeScriptHookCount; ++i) { Sleep(10); tick(); }
+    CHECK(!ms->activeScriptHookCount && ms->playLookups == 1 && ms->loopingLookups == 1,
+          "Case 17 unregister did not reuse cached UFunctions");
+
+    // Replace one serial and one zero-serial slot between unregistration and re-registration.
+    ms->replaceHookFunctions = true;
+    ms->useWorld2 = false;
+    ms->seqStartFrame = 0;
+    ms->seqEndFrame = 300;
+    tick();
+    const auto seq = SendRpcSyncWithTicks(host, hMod,
+        R"({"op":"sequence_ctl","ranges":[{"sequence_contains":"CS_BossIntro","start_frame":10,"duration_frames":40,"on_new_play":true}]})");
+    CHECK(Contains(seq, "\"ok\":true") && ms->activeScriptHookCount == 6, seq.c_str());
+    CHECK(ms->playLookups == 2 && ms->loopingLookups == 2 && ms->rangeLookups == 1 && !ms->zeroSerialWeakCtorCalled,
+          "Case 17 stale UFunction cache survived serial/zero-serial slot replacement");
+    for (int i = 0; i < 80; ++i) host.simSeqCreateAndPlay(true);
+    tick();
+    const auto ranges = CmdJson(hMod, R"({"op":"camera_status"})");
+    size_t readbacks = 0;
+    for (size_t pos = 0; (pos = ranges.find("\"requested_start\"", pos)) != std::string::npos; ++pos) ++readbacks;
+    CHECK(readbacks == 64 && ms->seqStartFrame == 10 && ms->seqEndFrame == 50,
+          ("Case 17 expected bounded range readbacks, got " + std::to_string(readbacks)).c_str());
+    CHECK(Contains(SendRpcSyncWithTicks(host, hMod, R"({"op":"restore_all"})"), "\"ok\":true") &&
+          ms->seqStartFrame == 0 && ms->seqEndFrame == 300, "Case 17 history eviction lost the restore baseline");
+    ms->useWorld2 = true;
+    tick();
+    CHECK(Contains(CmdJson(hMod, "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(workDir / L"case17_retry.mp4") +
+          "\",\"fixed_fps\":48}"), "\"state\":\"starting\""), "Case 17 post-travel restart failed");
+    tick(); // Apply changes the engine rate; the next world delta must reflect it.
+    ms->currentWorldDt = 1.0 / 48.0;
+    tick(); tick();
+    const auto retryStatus = CmdJson(hMod, R"({"op":"status"})");
+    CHECK(Contains(retryStatus, "\"state\":\"recording\"") && ms->bUseFixedFrameRate &&
+          std::fabs(ms->fixedFrameRate - 48.0f) < 0.01f, ("Case 17 post-travel handshake failed " + retryStatus).c_str());
+    const int faBound = ms->findAllOfCalls, ffBound = ms->findFirstOfCalls;
+    for (int i = 0; i < 10; ++i) tick();
+    CHECK(ms->findAllOfCalls == faBound && ms->findFirstOfCalls == ffBound, "Case 17 stable LocalPlayers binding rediscovered");
+    ms->giValid = false;
+    tick();
+    CHECK(ms->findAllOfCalls > faBound, "Case 17 invalid GameInstance did not force full discovery");
+    SendRpcSyncWithTicks(host, hMod, R"({"op":"stop","timeout_ms":2000})");
+    tick(); tick();
+    CHECK(!ms->bUseFixedFrameRate && std::fabs(ms->fixedFrameRate - 37.0f) < 0.01f, "Case 17 retry restore failed");
+    host.uninstallMod(mod);
+    CHECK(ms->activeCallbackCount == 0, "Case 17 initial uninstall leaked callbacks!");
+
+    // 5. Hot-reload creates a fresh empty cache; ProcessEventPre fallback also hits StaticFind cache across 50 ticks.
+    host.resetState();
+    ms = host.getState();
+    ms->hasGetFrameCount = true;
+    ms->frameCount       = 2000;
+    void* mod2 = host.loadAndStartMod(mainDll.c_str());
+    CHECK(mod2 != nullptr, "Case 17 reload start_mod failed");
+    host.fireUnrealInit(mod2);
+    host.pumpProcessEvent();
+    ++ms->frameCount;
+    host.pumpProcessEvent();
+    const int sfPe0 = ms->staticFindSlowCalls;
+    const uint64_t ticksPe0 = ExtractU64Field(CmdJson(hMod, R"({"op":"status"})"), "game_ticks");
+    CHECK(sfPe0 >= 2, "Case 17 reloaded mod did not start with an empty StaticFind cache!");
+    const int ffPe = ms->findFirstOfCalls, faPe = ms->findAllOfCalls, namesPe = ms->fullNameCalls;
+    const int pePe = ms->processEventCalls, funcsPe = ms->getFuncCalls, fcPe = ms->getFrameCountCalls;
+    for (int i = 0; i < 512; ++i) host.pumpProcessEvent();
+    CHECK(ms->findFirstOfCalls == ffPe && ms->findAllOfCalls == faPe && ms->fullNameCalls == namesPe &&
+          ms->processEventCalls == pePe + 512 && ms->getFuncCalls == funcsPe + 512 &&
+          ms->getFrameCountCalls == fcPe + 512, "Case 17 same-frame PE did more than GetFrameCount");
+    CHECK(ExtractU64Field(CmdJson(hMod, R"({"op":"status"})"), "game_ticks") == ticksPe0,
+          "Case 17 duplicate PE advanced game_ticks");
+    for (int i = 0; i < 50; ++i) {
+        ++ms->frameCount;
+        host.pumpProcessEvent();
+    }
+    const uint64_t ticksPe1 = ExtractU64Field(CmdJson(hMod, R"({"op":"status"})"), "game_ticks");
+    CHECK(ms->staticFindSlowCalls == sfPe0, "Case 17 ProcessEventPre fallback repeated StaticFindObject_InternalSlow!");
+    CHECK(ticksPe1 == ticksPe0 + 50, "Case 17 ProcessEventPre fallback did not advance game_ticks by 50!");
+    auto peRpc = [&](const std::string& req) {
+        std::string response;
+        std::atomic<bool> done{false};
+        std::thread caller([&] { response = CmdJson(hMod, req); done.store(true); });
+        for (int i = 0; i < 200 && !done.load(); ++i) {
+            ++ms->frameCount;
+            host.pumpProcessEvent();
+            Sleep(2);
+        }
+        caller.join();
+        return response;
+    };
+    ms->currentWorldDt = 1.0 / 60.0;
+    CHECK(Contains(CmdJson(hMod, "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(workDir / L"pe_pending.mp4") +
+        "\",\"fixed_fps\":60}"), "\"state\":\"starting\""), "Case 17 PE apply start");
+    ++ms->frameCount;
+    host.pumpProcessEvent();
+    CHECK(ms->bUseFixedFrameRate, "Case 17 PE did not apply");
+    const int vf = ms->findFirstOfCalls, va = ms->findAllOfCalls;
+    for (int i = 0; i < 4000; ++i) host.pumpProcessEvent();
+    CHECK(ms->findFirstOfCalls == vf && ms->findAllOfCalls == va &&
+          Contains(CmdJson(hMod, R"({"op":"status"})"), "\"state\":\"starting\""), "Case 17 duplicate PE verified or enumerated");
+    ++ms->frameCount;
+    host.pumpProcessEvent();
+    CHECK(Contains(CmdJson(hMod, R"({"op":"status"})"), "\"state\":\"recording\""), "Case 17 next PE failed verify");
+    peRpc(R"({"op":"stop","timeout_ms":2000})");
+    CHECK(!ms->bUseFixedFrameRate, "Case 17 pending verify restore");
+    ms->hasSeqActor = true;
+    ms->seqStartFrame = 0;
+    ms->seqEndFrame = 300;
+    CHECK(Contains(peRpc(R"({"op":"sequence_ctl","ranges":[{"sequence_contains":"CS_BossIntro","start_frame":10,"duration_frames":40,"on_new_play":true}]})"),
+                   "\"ok\":true"), "Case 17 PE-only sequence start");
+    const int seqScans = ms->findAllOfCalls;
+    for (int i = 0; i < 6000; ++i) host.pumpProcessEvent();
+    CHECK(ms->findAllOfCalls == seqScans, "Case 17 duplicate sequence PE enumerated controllers");
+    const auto plays = ms->seqSetFrameRangeCalls;
+    host.simSeqCreateAndPlay(true);
+    CHECK(ms->seqSetFrameRangeCalls > plays, "Case 17 sequence PE skipped a Play event");
+    CHECK(Contains(peRpc(R"({"op":"restore_all"})"), "\"ok\":true"), "Case 17 PE-only restore");
+    ms->pcValid = false;
+    ms->giValid = false;
+    ++ms->frameCount;
+    host.pumpProcessEvent();
+    const int absent = ms->findAllOfCalls;
+    for (int i = 0; i < 4000; ++i) host.pumpProcessEvent();
+    CHECK(ms->findAllOfCalls == absent, "Case 17 missing PC rescanned in same frame");
+    ms->pcValid = true;
+    ++ms->frameCount;
+    host.pumpProcessEvent();
+    CHECK(ms->findAllOfCalls > absent, "Case 17 new frame did not retry missing context");
+    std::printf("[PASS] PE duplicate scans: verify 0/4000, sequence 0/6000, missing PC 0/4000\n");
+    host.uninstallMod(mod2);
+    CHECK(ms->activeCallbackCount == 0, "Case 17 reload uninstall leaked callbacks!");
+
+    std::printf("[PASS] Case 17: Idle zero-reflection fast path, StaticFind cache (normal/zero-serial/invalidation/PE/reload) passed\n");
+    return true;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -8842,6 +9186,7 @@ int wmain(int argc, wchar_t** argv) {
         ok = TestCase14_ZeroSerialWeakAndBlueprintVmHooks(binDir, mainDll, workDir) && ok;
         ok = TestCase15_GtAudioAnchorStartingDrainAndRollback(workDir) && ok;
         ok = TestCase16_GtRhiSyncCvarsAndConcurrentShutdown(workDir) && ok;
+        ok = TestCase17_StaticFindCacheAndIdleGtFastPath(binDir, mainDll, workDir) && ok;
     }
 
     const uint64_t dllBytesAfter = std::filesystem::file_size(mainDll);

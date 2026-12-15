@@ -493,7 +493,6 @@ RuntimeGpuCapabilities ProbeD3D12GpuCapabilities(ID3D12Device* device, IDXGISwap
         {
             RuntimeGpuCapabilities copy = entry;
             ReleaseSRWLockShared(&s_lock);
-            QueryLiveVramBudget(luid, copy.vramBudgetBytes, copy.vramUsageBytes);
             return copy;
         }
     }
@@ -527,7 +526,8 @@ RuntimeGpuCapabilities ProbeD3D12GpuCapabilities(ID3D12Device* device, IDXGISwap
             testCopyQ->Release();
         }
     }
-    caps.supportsComputePrepass = (hook::LoadSystem32Module(L"d3dcompiler_47.dll") != nullptr);
+    HMODULE hD3d12 = hook::LoadSystem32Module(L"d3d12.dll");
+    caps.supportsComputePrepass = (hD3d12 != nullptr && GetProcAddress(hD3d12, "D3D12SerializeRootSignature") != nullptr);
 
     ProbeNvencOnAdapterLuid(luid, swapChain, caps);
     FinalizeRingDefaults(caps);
@@ -571,7 +571,6 @@ RuntimeGpuCapabilities ProbeD3D11GpuCapabilities(ID3D11Device* device, IDXGISwap
         if (entry.adapterLuid.LowPart == luid.LowPart && entry.adapterLuid.HighPart == luid.HighPart) {
             RuntimeGpuCapabilities copy = entry;
             ReleaseSRWLockShared(&s_lock11);
-            QueryLiveVramBudget(luid, copy.vramBudgetBytes, copy.vramUsageBytes);
             return copy;
         }
     }

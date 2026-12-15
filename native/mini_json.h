@@ -145,6 +145,7 @@ private:
                     default: return false;
                 }
             } else {
+                if (static_cast<unsigned char>(c) < 0x20) return false;
                 out.push_back(c);
             }
         }

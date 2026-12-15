@@ -102,8 +102,13 @@ public:
     uint64_t GetEncodedPackets() const { return m_packetsLocked.load(std::memory_order_relaxed); }
     uint64_t GetMuxedPackets() const { return m_packetsMuxed.load(std::memory_order_relaxed); }
     uint64_t GetCompressedBytes() const { return m_compressedBytes.load(std::memory_order_relaxed); }
-    int      GetActiveSplitMode() const { return m_activeSplitMode.load(); }
-    bool     HadMuxError() const { return m_muxFailed.load(std::memory_order_acquire) || m_completionFailed.load(std::memory_order_acquire); }
+    int         GetActiveSplitMode() const { return m_activeSplitMode.load(std::memory_order_relaxed); }
+    uint32_t    GetSplitReconfigAttempts() const { return m_splitReconfigAttempts.load(std::memory_order_relaxed); }
+    uint32_t    GetSplitReconfigSuccesses() const { return m_splitReconfigSuccesses.load(std::memory_order_relaxed); }
+    int         GetSplitReconfigLastStatus() const { return m_splitReconfigLastStatus.load(std::memory_order_relaxed); }
+    std::string GetEffectiveChroma() const { return m_effectiveChroma; }
+    std::string GetChromaFallbackReason() const { return m_chromaFallbackReason; }
+    bool        HadMuxError() const { return m_muxFailed.load(std::memory_order_acquire) || m_completionFailed.load(std::memory_order_acquire); }
     bool     HadQuarantinedSlots() const { return m_anySlotQuarantined.load(std::memory_order_acquire); }
 
 private:
@@ -164,6 +169,11 @@ private:
     bool                         m_realtimeTimeline  = false;
     bool                         m_asyncMode         = false;
     std::atomic<int>             m_activeSplitMode{0};
+    std::atomic<uint32_t>        m_splitReconfigAttempts{0};
+    std::atomic<uint32_t>        m_splitReconfigSuccesses{0};
+    std::atomic<int>             m_splitReconfigLastStatus{0};
+    std::string                  m_effectiveChroma   = "420";
+    std::string                  m_chromaFallbackReason;
     NV_ENC_INITIALIZE_PARAMS     m_initialParams{};
     NV_ENC_CONFIG                m_initialConfig{};
     const std::atomic<double>*   m_submitRate = nullptr;
@@ -211,6 +221,7 @@ private:
     HANDLE                       m_muxStdin          = nullptr;
     HANDLE                       m_muxProc           = nullptr;
     std::wstring                 m_outputPath;
+    bool                         m_outputBarrierPending = false;
     std::atomic<uint64_t>        m_packetsLocked{ 0 };
     std::atomic<uint64_t>        m_packetsMuxed{ 0 };
     std::atomic<uint64_t>        m_compressedBytes{ 0 };

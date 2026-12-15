@@ -64,10 +64,12 @@ public:
 private:
     HWND ResolveTargetWindow(HWND preferredHwnd, uint32_t pid) const;
 
-    bool DisarmLocked();
+    bool DisarmLocked(bool lowerMaskedBeforeUnmask = false);
     std::mutex            m_operations;
     HWND                  m_savedHwnd             = nullptr;
     bool                  m_hasSavedState         = false;
+    bool                  m_savedFromBackground   = false;
+    bool                  m_launchedInBackground  = false;
     HWND                  m_precedingWindow       = nullptr;
     bool                  m_wasTopmost            = false;
     bool                  m_changedZOrder         = false;

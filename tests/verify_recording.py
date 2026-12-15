@@ -89,6 +89,11 @@ def video(path, pattern, count, timing):
     tolerance = Fraction(1000000, 180000) + Fraction(1, 2) if path.stem == "test13_qsv_vfr" else (
         Fraction(1) if timing == "vfr" else tick * 1000000)
     assert max(errors) <= tolerance, (path.name, float(max(errors)), [float(t) for t in pts[:8]])
+    if timing == "vfr" and path.suffix.lower() == ".mp4":
+        pkt_info = json.loads(run("ffprobe", "-v", "error", "-select_streams", "v:0",
+                                  "-show_entries", "packet=duration", "-of", "json", path)).get("packets") or []
+        last_dur = int(pkt_info[-1].get("duration") or 0) if pkt_info else 0
+        assert last_dur > 1, (path.name, "degenerate_vfr_last_packet_duration", last_dur)
     if "p010" in path.stem:
         assert "10" in stream["pix_fmt"] and stream["color_transfer"] == "smpte2084", stream
     result = dict(file=path.name, frames=count, unique=len(set(hashes)), **stream,

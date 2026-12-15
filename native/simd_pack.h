@@ -32,12 +32,14 @@ struct ColorPipelinePlan {
 };
 
 struct FrameTelemetry {
-    double lumaMean      = 0.0; // [0..255] perceptual BT.709 luma
-    double lumaStd       = 0.0; // [0..128]
-    double motionMad     = 0.0; // Mean abs diff vs previous sampled grid [0..255]
-    bool   isBlackFrame  = false;
-    bool   isFrozenFrame = false;
-    bool   valid         = false;
+    double  lumaMean       = 0.0; // [0..255] perceptual BT.709 luma
+    double  lumaStd        = 0.0; // [0..128]
+    double  motionMad      = 0.0; // Mean abs diff vs previous sampled grid [0..255]
+    bool    isBlackFrame   = false;
+    bool    isFrozenFrame  = false;
+    bool    valid          = false;
+    uint8_t sampleGrid[64]{};
+    bool    hasSampleGrid  = false;
 };
 
 // Runtime CPU ISA check (CPUID + OSXSAVE + XGETBV YMM state validation).

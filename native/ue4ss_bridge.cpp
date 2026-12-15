@@ -11,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -66,7 +67,20 @@ void AppendBootLog(const std::wstring& modRoot, const std::string& line) {
     HANDLE hf = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) return;
-    std::string msg = line + "\r\n";
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char prefix[64]{};
+    const int prefixLen = std::snprintf(
+        prefix, sizeof(prefix), "[%04u-%02u-%02u %02u:%02u:%02u.%03u][pid=%lu] ",
+        static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth), static_cast<unsigned>(st.wDay),
+        static_cast<unsigned>(st.wHour), static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
+        static_cast<unsigned>(st.wMilliseconds), static_cast<unsigned long>(GetCurrentProcessId()));
+    std::string msg;
+    if (prefixLen > 0) {
+        msg.append(prefix, static_cast<size_t>(std::min<int>(prefixLen, static_cast<int>(sizeof(prefix) - 1))));
+    }
+    msg += line;
+    msg += "\r\n";
     DWORD written = 0;
     WriteFile(hf, msg.data(), static_cast<DWORD>(msg.size()), &written, nullptr);
     CloseHandle(hf);
@@ -733,6 +747,10 @@ public:
     }
 
     void* ResolveWeak(WeakObjectHandle handle) override {
+        return ResolveWeakRef(handle);
+    }
+
+    void* ResolveWeakRef(const WeakObjectHandle& handle) {
         if (handle.IsNull()) return nullptr;
         ScopedReflectionGuard g;
         try {
@@ -793,7 +811,12 @@ public:
         }
     }
 
-    std::vector<void*> FindAllNonDefaultByClass(const wchar_t* className) {
+    std::vector<void*> FindNamedCandidates(const wchar_t* cls, std::vector<std::wstring>& names) override {
+        names.clear();
+        return FindAllNonDefaultByClass(cls, &names);
+    }
+
+    std::vector<void*> FindAllNonDefaultByClass(const wchar_t* className, std::vector<std::wstring>* names = nullptr) {
         std::vector<void*> out;
         if (!m_api.findAllOfW) return out;
         ScopedReflectionGuard g;
@@ -801,13 +824,16 @@ public:
             std::vector<void*> raw;
             m_api.findAllOfW(className, raw);
             out.reserve(raw.size());
+            if (names) names->reserve(raw.size());
             for (void* obj : raw) {
                 if (!IsValidObject(obj)) continue;
                 std::wstring fn = m_api.CallGetFullName(obj);
                 if (fn.find(L"Default__") != std::wstring::npos) continue;
                 out.push_back(obj);
+                if (names) names->push_back(std::move(fn));
             }
         } catch (...) {
+            if (names) names->clear();
             out.clear();
         }
         return out;
@@ -2029,14 +2055,48 @@ public:
 
 private:
     void* StaticFind(const wchar_t* fullPath) {
-        if (!m_api.staticFindSlow) return nullptr;
-        ScopedReflectionGuard g;
-        try {
-            void* obj = m_api.staticFindSlow(nullptr, nullptr, fullPath, false);
-            return IsValidObject(obj) ? obj : nullptr;
-        } catch (...) {
-            return nullptr;
+        if (!fullPath || !*fullPath || !m_api.staticFindSlow) return nullptr;
+        const std::wstring_view key(fullPath);
+        std::shared_ptr<const WeakObjectHandle> cached;
+        {
+            std::lock_guard lock(m_cacheMu);
+            auto it = m_staticFindCache.find(key);
+            if (it != m_staticFindCache.end()) cached = it->second;
         }
+        // Pin the entry, including its zero-serial name, across reentrant host calls.
+        if (cached) {
+            void* resolved = ResolveWeakRef(*cached);
+            if (resolved && IsValidObject(resolved)) return resolved;
+        }
+        ScopedReflectionGuard g;
+        void* obj = nullptr;
+        try {
+            void* raw = m_api.staticFindSlow(nullptr, nullptr, fullPath, false);
+            if (IsValidObject(raw)) {
+                obj = raw;
+            }
+        } catch (...) {
+            obj = nullptr;
+        }
+        if (obj) {
+            WeakObjectHandle wh = MakeWeak(obj);
+            if (!wh.IsNull() && ResolveWeakRef(wh) == obj) {
+                auto entry = std::make_shared<const WeakObjectHandle>(std::move(wh));
+                std::lock_guard lock(m_cacheMu);
+                constexpr size_t kMaxStaticFindCacheEntries = 256;
+                if (m_staticFindCache.size() >= kMaxStaticFindCacheEntries && !m_staticFindCache.contains(key)) {
+                    m_staticFindCache.clear();
+                }
+                m_staticFindCache.insert_or_assign(std::wstring(key), std::move(entry));
+                return obj;
+            }
+        }
+        if (cached) {
+            std::lock_guard lock(m_cacheMu);
+            auto it = m_staticFindCache.find(key);
+            if (it != m_staticFindCache.end() && it->second == cached) m_staticFindCache.erase(it);
+        }
+        return obj;
     }
 
     bool SafeReadBoolInContainer(void* boolProp, const void* containerBase, bool& outVal) const {
@@ -2774,6 +2834,14 @@ private:
     }
 
     Ue4ssApiTable m_api{};
+    mutable std::mutex m_cacheMu;
+    struct PathHash {
+        using is_transparent = void;
+        size_t operator()(std::wstring_view path) const noexcept {
+            return std::hash<std::wstring_view>{}(path);
+        }
+    };
+    std::unordered_map<std::wstring, std::shared_ptr<const WeakObjectHandle>, PathHash, std::equal_to<>> m_staticFindCache;
 };
 
 // Reentry depth counter tracking active execution inside ANY UE4SS hook callback on the current thread.
@@ -2846,7 +2914,7 @@ bool IsRuntimeOnGameThread(const ModBridgeRuntime& rt) {
 void RegisterCamSeqScriptHooksOnGtLocked(ModBridgeRuntime& rt, const std::shared_ptr<ModCallbackGate>& gate) {
     if (!gate || !IsRuntimeOnGameThread(rt) ||
         !rt.api.regScriptHook || !rt.api.unregScriptHook ||
-        !rt.api.fframeLocals || !rt.api.staticFindSlow)
+        !rt.api.fframeLocals || !rt.reflection)
     {
         return;
     }
@@ -2869,7 +2937,7 @@ void RegisterCamSeqScriptHooksOnGtLocked(ModBridgeRuntime& rt, const std::shared
         if (alreadyRegistered) continue;
         void* uFn = nullptr;
         try {
-            uFn = rt.api.staticFindSlow(nullptr, nullptr, path, false);
+            uFn = rt.reflection->StaticFindObject(path);
         } catch (...) {
             uFn = nullptr;
         }
@@ -2904,9 +2972,9 @@ void UnregisterCamSeqScriptHooksOnGtLocked(ModBridgeRuntime& rt, bool allowHostU
         for (const auto& entry : rt.camSeqScriptHooks) {
             if (!entry.uFn || (entry.hookIds.first == 0 && entry.hookIds.second == 0)) continue;
             bool uFnLive = false;
-            if (rt.api.staticFindSlow) {
+            if (rt.reflection) {
                 try {
-                    void* cur = rt.api.staticFindSlow(nullptr, nullptr, entry.fullPath.c_str(), false);
+                    void* cur = rt.reflection->StaticFindObject(entry.fullPath.c_str());
                     uFnLive   = (cur == entry.uFn) && (!rt.api.isUnreachable || !rt.api.isUnreachable(cur));
                 } catch (...) {
                     uFnLive = false;
@@ -3272,6 +3340,9 @@ void DispatchModViewportTick(const std::shared_ptr<ModCallbackGate>& gate) {
 
 void DispatchModProcessEventFallback(const std::shared_ptr<ModCallbackGate>& gate) {
     if (tl_inReflectionCall) return;
+    // Dormant once a frame hook has taken over. The callback owns the gate.
+    if (gate && (gate->engineTicksSeen.load(std::memory_order_acquire) ||
+                 gate->viewportTicksSeen.load(std::memory_order_acquire))) return;
     ScopedGtCallback guard(gate);
     if (!guard.active) return;
     try {

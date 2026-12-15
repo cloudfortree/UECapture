@@ -578,10 +578,26 @@ bool NvEncD3D12ZeroCopy::StartCommonFromSharedHandles(
     const bool outputIs10Bit = cfg.allow10Bit && cc.supports10Bit && inputIs10Bit;
 
     uint32_t chromaIdc = 1;
-    if (cfg.chroma == "444" && cc.supportsYuv444 && m_codec != "av1") {
-        chromaIdc = 3;
-    } else if (cfg.chroma == "422" && cc.supportsYuv422 && (m_codec == "hevc" || m_codec == "h264")) {
-        chromaIdc = 2;
+    m_effectiveChroma = "420";
+    m_chromaFallbackReason.clear();
+    if (cfg.chroma == "444") {
+        if (m_codec == "av1") {
+            m_chromaFallbackReason = "av1_zerocopy_420_only";
+        } else if (!cc.supportsYuv444) {
+            m_chromaFallbackReason = "gpu_codec_no_yuv444_support";
+        } else {
+            chromaIdc = 3;
+            m_effectiveChroma = "444";
+        }
+    } else if (cfg.chroma == "422") {
+        if (m_codec != "hevc" && m_codec != "h264") {
+            m_chromaFallbackReason = "codec_zerocopy_no_yuv422";
+        } else if (!cc.supportsYuv422) {
+            m_chromaFallbackReason = "gpu_codec_no_yuv422_support";
+        } else {
+            chromaIdc = 2;
+            m_effectiveChroma = "422";
+        }
     }
 
     const auto vuiPrim   = cfg.isHdr10Pq ? NV_ENC_VUI_COLOR_PRIMARIES_BT2020           : NV_ENC_VUI_COLOR_PRIMARIES_BT709;
@@ -632,10 +648,22 @@ bool NvEncD3D12ZeroCopy::StartCommonFromSharedHandles(
     }
 
     // Split-Frame Gating uses ONLY the bound swapchain's actual accepted submit rate (`cfg.liveSubmitFps`) (`Perf #1`)!
+    // Use one shared formula for init and dynamic reconfiguration; apply 10% down-scale hysteresis only on dynamic updates.
+    auto selectAutoSplit = [](uint32_t w, uint32_t h, double rate, int maxEngines) -> NV_ENC_SPLIT_ENCODE_MODE {
+        if (maxEngines < 2 || rate <= 0.0) return NV_ENC_SPLIT_DISABLE_MODE;
+        constexpr double kPerEngine = 2560.0 * 1440.0 * 90.0;
+        const double pixels = static_cast<double>(w) * static_cast<double>(h) * rate;
+        const int strips = std::min(maxEngines, static_cast<int>(std::min(4.0, std::ceil(pixels / kPerEngine))));
+        if (strips >= 4) return NV_ENC_SPLIT_FOUR_FORCED_MODE;
+        if (strips == 3) return NV_ENC_SPLIT_THREE_FORCED_MODE;
+        if (strips == 2) return NV_ENC_SPLIT_TWO_FORCED_MODE;
+        return NV_ENC_SPLIT_DISABLE_MODE;
+    };
     m_submitRate = cfg.liveSubmitFps;
+    m_splitReconfigAttempts.store(0, std::memory_order_relaxed);
+    m_splitReconfigSuccesses.store(0, std::memory_order_relaxed);
+    m_splitReconfigLastStatus.store(0, std::memory_order_relaxed);
     const double effectiveSubmitFps = m_submitRate ? m_submitRate->load() : 0.0;
-    const double pixelsPerSec = static_cast<double>(cfg.width) * static_cast<double>(cfg.height) * effectiveSubmitFps;
-    const bool   highPixelRate = (pixelsPerSec >= 2560.0 * 1440.0 * 90.0);
 
     NV_ENC_SPLIT_ENCODE_MODE splitMode = NV_ENC_SPLIT_DISABLE_MODE;
     if (m_codec != "h264" && caps.numNvencEngines >= 2 && cfg.height >= 720) {
@@ -644,10 +672,8 @@ bool NvEncD3D12ZeroCopy::StartCommonFromSharedHandles(
             if (strips >= 4)      splitMode = NV_ENC_SPLIT_FOUR_FORCED_MODE;
             else if (strips == 3) splitMode = NV_ENC_SPLIT_THREE_FORCED_MODE;
             else                  splitMode = NV_ENC_SPLIT_TWO_FORCED_MODE;
-        } else if (!useRealUhq && highPixelRate) {
-            if (caps.numNvencEngines >= 4)      splitMode = NV_ENC_SPLIT_FOUR_FORCED_MODE;
-            else if (caps.numNvencEngines == 3) splitMode = NV_ENC_SPLIT_THREE_FORCED_MODE;
-            else                                splitMode = NV_ENC_SPLIT_TWO_FORCED_MODE;
+        } else if (!useRealUhq) {
+            splitMode = selectAutoSplit(cfg.width, cfg.height, effectiveSubmitFps, caps.numNvencEngines);
         }
     }
 
@@ -832,6 +858,15 @@ bool NvEncD3D12ZeroCopy::SpawnCopyMuxer(
         L" -i - -c:v copy -fps_mode passthrough ";
 
     if (m_realtimeTimeline) {
+        const uint64_t defFrameUs = static_cast<uint64_t>(std::max<long long>(
+            1LL, std::llround(1000000.0 / std::clamp(m_fps, 1.0, 240.0))));
+        const std::wstring defUsW = std::to_wstring(defFrameUs);
+        // IVF carries packet PTS without duration, so MP4 muxing can otherwise emit a 1 us
+        // (or unset) final sample duration under 1 MHz timescale. Preserve real PTS deltas and
+        // supply a bounded fallback duration only when packet duration is missing/<=1 us.
+        cmd += L"-bsf:v \"setts=duration=if(gt(DURATION\\,1)\\,DURATION\\,"
+               L"if(eq(PREV_INPTS\\,NOPTS)\\," + defUsW +
+               L"\\,if(gt(PTS-PREV_INPTS\\,1)\\,min(PTS-PREV_INPTS\\,1000000)\\," + defUsW + L")))\" ";
         cmd += L"-video_track_timescale 1000000 ";
     } else {
         cmd += L"-video_track_timescale 60000 ";
@@ -873,6 +908,7 @@ bool NvEncD3D12ZeroCopy::SpawnCopyMuxer(
     AcquireSRWLockExclusive(&m_procLock);
     m_muxStdin = inWr;
     m_muxProc  = pi.hProcess;
+    m_outputBarrierPending = true;
     ReleaseSRWLockExclusive(&m_procLock);
     return true;
 }
@@ -1176,18 +1212,31 @@ bool NvEncD3D12ZeroCopy::EncodeVramSlot(
     if (m_splitEngines >= 2 && m_submitRate && m_sent >= m_nextSplitCheck && m_fn.nvEncReconfigureEncoder) {
         const double rate = m_submitRate->load();
         if (rate > 0) {
+            constexpr double kPerEngine = 2560.0 * 1440.0 * 90.0;
             const double pixels = double(m_width) * m_height * rate;
-            const double perEngine = 2560.0 * 1440.0 * 90.0;
-            const auto strips = std::min(m_splitEngines, static_cast<int>(std::min(4.0, std::ceil(pixels / perEngine))));
+            int strips = std::min(m_splitEngines, static_cast<int>(std::min(4.0, std::ceil(pixels / kPerEngine))));
+            const int curMode = m_activeSplitMode.load(std::memory_order_relaxed);
+            const int curStrips = (curMode == static_cast<int>(NV_ENC_SPLIT_FOUR_FORCED_MODE)) ? 4 :
+                                  (curMode == static_cast<int>(NV_ENC_SPLIT_THREE_FORCED_MODE)) ? 3 :
+                                  (curMode == static_cast<int>(NV_ENC_SPLIT_TWO_FORCED_MODE)) ? 2 : 1;
+            // Apply 10% down-scale hysteresis to avoid repeated reconfiguration jitter right on the 40 fps 4K boundary.
+            if (strips < curStrips && pixels >= static_cast<double>(curStrips - 1) * kPerEngine * 0.90) {
+                strips = curStrips;
+            }
             const auto mode = strips >= 4 ? NV_ENC_SPLIT_FOUR_FORCED_MODE : strips == 3 ? NV_ENC_SPLIT_THREE_FORCED_MODE :
                               strips == 2 ? NV_ENC_SPLIT_TWO_FORCED_MODE : NV_ENC_SPLIT_DISABLE_MODE;
-            if (m_activeSplitMode.load() != static_cast<int>(mode)) {
+            if (curMode != static_cast<int>(mode)) {
                 NV_ENC_RECONFIGURE_PARAMS update{};
                 update.version = NvVer(m_apiVer, 2, true);
                 update.reInitEncodeParams = m_initialParams;
                 update.reInitEncodeParams.splitEncodeMode = mode;
-                if (m_fn.nvEncReconfigureEncoder(m_encoder, &update) == NV_ENC_SUCCESS)
-                    m_activeSplitMode.store(static_cast<int>(mode));
+                m_splitReconfigAttempts.fetch_add(1, std::memory_order_relaxed);
+                const NVENCSTATUS rcSt = m_fn.nvEncReconfigureEncoder(m_encoder, &update);
+                m_splitReconfigLastStatus.store(static_cast<int>(rcSt), std::memory_order_relaxed);
+                if (rcSt == NV_ENC_SUCCESS) {
+                    m_activeSplitMode.store(static_cast<int>(mode), std::memory_order_relaxed);
+                    m_splitReconfigSuccesses.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             m_nextSplitCheck = m_sent + 30;
         }
@@ -1358,6 +1407,8 @@ bool NvEncD3D12ZeroCopy::Stop(uint32_t timeoutMs) {
     HANDLE stdinToClose = m_muxStdin;
     m_muxStdin = nullptr;
     HANDLE procToWait = m_muxProc;
+    const bool checkBarrier = (procToWait != nullptr) && m_outputBarrierPending;
+    if (procToWait) m_outputBarrierPending = false;
     ReleaseSRWLockExclusive(&m_procLock);
 
     if (stdinToClose) {
@@ -1382,7 +1433,9 @@ bool NvEncD3D12ZeroCopy::Stop(uint32_t timeoutMs) {
     // Output File Flush & Exclusive-Write-Release Barrier:
     // Opening with `dwShareMode = FILE_SHARE_READ` (omitting `FILE_SHARE_WRITE`) succeeds ONLY after ffmpeg.exe
     // has released every write handle to the MP4/MKV file (including `+faststart` moov atom relocation)!
-    if (cleanStop && !m_outputPath.empty() && m_packetsMuxed.load(std::memory_order_acquire) > 0) {
+    // Bind the exclusive-write-release barrier strictly to the mux child actually reaped in this
+    // Stop() call so repeated Stop() calls on later readback sessions never re-check an archived MP4.
+    if (checkBarrier && cleanStop && !m_outputPath.empty() && m_packetsMuxed.load(std::memory_order_acquire) > 0) {
         bool fileReady = false;
         for (int attempt = 0; attempt < 50; ++attempt) {
             HANDLE hf = CreateFileW(m_outputPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);

@@ -405,22 +405,35 @@ bool RestoreTab(HWND hwnd) {
     return true;
 }
 
+struct UnmaskCtx {
+    bool ok         = true;
+    bool lowerFirst = false;
+};
+
 BOOL CALLBACK UnmaskWindow(HWND hwnd, LPARAM result) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid != GetCurrentProcessId()) return TRUE;
     const auto kind = reinterpret_cast<LONG_PTR>(GetPropW(hwnd, kMaskProp));
     if (!kind) return TRUE;
+    auto* ctx = reinterpret_cast<UnmaskCtx*>(result);
+    if (ctx->lowerFirst) {
+        constexpr UINT kAsyncFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, kAsyncFlags);
+        }
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, kAsyncFlags);
+    }
     if (!RestoreTab(hwnd) || (kind == OurCloak && !SetCloak(hwnd, FALSE)) ||
         (kind == HiddenConsole && !ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE))) {
-        if (IsWindow(hwnd)) *reinterpret_cast<bool*>(result) = false;
+        if (IsWindow(hwnd)) ctx->ok = false;
     } else {
         RemovePropW(hwnd, kMaskProp);
     }
     return TRUE;
 }
 
-bool DisarmMask() {
+bool DisarmMask(bool lowerMaskedBeforeUnmask = false) {
     if (g_bootBackground.exchange(false)) {
         g_stylePtr.Remove();
         g_style.Remove();
@@ -435,9 +448,10 @@ bool DisarmMask() {
     for (const auto& h : g_mask.hooks) UnhookWindowsHookEx(h.hook);
     g_mask.hooks.clear();
     ReleaseSRWLockExclusive(&g_mask.lock);
-    bool ok = true;
-    EnumWindows(UnmaskWindow, reinterpret_cast<LPARAM>(&ok));
-    return ok;
+    UnmaskCtx ctx{};
+    ctx.lowerFirst = lowerMaskedBeforeUnmask;
+    EnumWindows(UnmaskWindow, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.ok;
 }
 
 bool NeedsBottomReassert(HWND target, DWORD selfPid, HWND fgHwnd) {
@@ -612,6 +626,7 @@ void WindowGuard::Initialize() {
     // Direct initialization by a custom loader has no UE4SS start_mod scope.
     if (!g_bootBackground.load(std::memory_order_acquire)) GuardBootActivation();
     SetEnvironmentVariableW(L"UECAP_BACKGROUND", nullptr);
+    m_launchedInBackground = true;
     m_stickyIncludeSiblings = true;
     m_stickyBottomActive.store(true, std::memory_order_release);
     ArmMask(nullptr, true, true);
@@ -632,13 +647,15 @@ bool WindowGuard::DisarmStickyBottom() {
     return DisarmLocked();
 }
 
-bool WindowGuard::DisarmLocked() {
+bool WindowGuard::DisarmLocked(bool lowerMaskedBeforeUnmask) {
+    const bool lower = lowerMaskedBeforeUnmask || m_launchedInBackground;
+    m_launchedInBackground  = false;
     m_stickyBottomActive.store(false, std::memory_order_release);
     m_stickyPreferredHwnd   = nullptr;
     m_stickyRestoreFgHwnd   = nullptr;
     m_stickyIncludeSiblings = false;
     m_stickyLastCheckMs     = 0;
-    return DisarmMask();
+    return DisarmMask(lower);
 }
 
 WindowStatus WindowGuard::Query(HWND preferredSwapChainHwnd, uint32_t pid) const {
@@ -667,7 +684,10 @@ WindowStatus WindowGuard::ApplyMode(
 
     if (effMode == "restore") {
         // Disarm sticky-bottom BEFORE restoring z-order so the worker never fights restore.
-        const bool clean = DisarmLocked();
+        // Background-launched windows have no pre-session foreground placement, so avoid
+        // lifting them onto HWND_TOP (and lower masked windows before uncloaking).
+        const bool wasBgLaunch = m_launchedInBackground || m_savedFromBackground;
+        const bool clean = DisarmLocked(wasBgLaunch);
         bool doIconic = false;
         bool doHide   = false;
         HWND saved = nullptr, previous = nullptr;
@@ -684,10 +704,11 @@ WindowStatus WindowGuard::ApplyMode(
         }
         m_changedZOrder = false;
         m_hasSavedState = false;
+        m_savedFromBackground = false;
         m_savedHwnd = nullptr;
 
         if (saved) {
-            if (restoreOrder) {
+            if (restoreOrder && !wasBgLaunch) {
                 constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
                 if (wasTopmost) SetWindowPos(saved, HWND_TOPMOST, 0, 0, 0, 0, flags);
                 const bool sameBand = IsWindow(previous) &&
@@ -720,6 +741,7 @@ WindowStatus WindowGuard::ApplyMode(
             m_wasIconic     = curIconic;
             m_wasVisible    = curVisible;
             m_hasSavedState = true;
+            m_savedFromBackground = m_launchedInBackground;
         }
         if (effMode == "unocclude_bottom" && (!isFg || forceEvenIfForeground) && !m_changedZOrder) {
             m_precedingWindow = PrecedingWindowGroup(hwnd);
@@ -814,6 +836,22 @@ bool WindowGuard::MaintainStickyBottom(HWND preferredSwapChainHwnd, bool forceNo
     bool enforcedAny = false;
     if (mainHwnd && NeedsBottomReassert(mainHwnd, selfPid, curFg))
         enforcedAny = PushWindowToBottomAsync(mainHwnd);
+    if (m_stickyIncludeSiblings && m_launchedInBackground) {
+        struct SiblingLowerCtx { DWORD selfPid; HWND mainHwnd; HWND curFg; bool* enforced; };
+        SiblingLowerCtx sctx{ selfPid, mainHwnd, curFg, &enforcedAny };
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<SiblingLowerCtx*>(lp);
+            if (hwnd == c->mainHwnd) return TRUE;
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid == c->selfPid && reinterpret_cast<LONG_PTR>(GetPropW(hwnd, kMaskProp)) == OurCloak &&
+                NeedsBottomReassert(hwnd, c->selfPid, c->curFg))
+            {
+                if (PushWindowToBottomAsync(hwnd)) *c->enforced = true;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&sctx));
+    }
 
     // If THIS process owns the foreground lock (e.g., UE5 switched to WindowedFullscreen / HDR or
     // raised its window after boot/WM_DISPLAYCHANGE), hand focus immediately back to the user's window.

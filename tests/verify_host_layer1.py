@@ -352,7 +352,10 @@ class HostLayer1Tests(unittest.TestCase):
                 pipe_pids = host._enumerate_capture_pipe_pids()
                 self.assertIn(proc.pid, pipe_pids)
 
-                discovered = host.discover_ue_game_processes()
+                # Keep pipe-first discovery real but scope command-line/file probes to our own fixture.
+                candidates = [row for row in host._iter_toolhelp_processes() if row[0] == proc.pid]
+                with mock.patch.object(host, "_iter_toolhelp_processes", return_value=candidates):
+                    discovered = host.discover_ue_game_processes()
                 matches = [d for d in discovered if d["pid"] == proc.pid]
                 self.assertEqual(len(matches), 1, f"Expected PID {proc.pid} discovered pipe-first, got {discovered}")
                 m = matches[0]
@@ -366,7 +369,7 @@ class HostLayer1Tests(unittest.TestCase):
 
     def test_launch_preserves_ue_quoting_and_expands_short_basedir(self):
         with tempfile.TemporaryDirectory(prefix="Capture Root ") as td:
-            base = Path(td) / "Project Name" / "Binaries" / "Win64"
+            base = Path(td).resolve() / "Project Name" / "Binaries" / "Win64"
             base.mkdir(parents=True)
             buf = ctypes.create_unicode_buffer(32768)
             n = ctypes.windll.kernel32.GetShortPathNameW(str(base), buf, len(buf))
@@ -376,9 +379,10 @@ class HostLayer1Tests(unittest.TestCase):
             rest = r' -SomeOption="a b" -ExecCmds="echo -basedir=C:\X~1" -next'
             self.assertEqual(host._expand_ue_basedir(quoted + rest), quoted + rest)
             if "~" in short and short != str(base):
+                self.assertEqual(host._norm_path_key(short), host._norm_path_key(str(base)))
                 for value in (short, f'"{short}"'):
                     self.assertEqual(host._expand_ue_basedir("-basedir=" + value + rest), quoted + rest)
-            with mock.patch.object(subprocess, "Popen", side_effect=RuntimeError("stop before launch")) as launch:
+            with mock.patch.object(host, "_spawn_launch_process", side_effect=RuntimeError("stop before launch")) as launch:
                 with self.assertRaisesRegex(RuntimeError, "stop before launch"):
                     host.launch_ue_game(sys.executable, quoted + rest, "background")
                 self.assertEqual(launch.call_args.args[0], subprocess.list2cmdline([sys.executable]) + " " + quoted + rest)
@@ -388,7 +392,7 @@ class HostLayer1Tests(unittest.TestCase):
 
     def test_whole_quoted_basedir_reaches_windows_child_argv(self):
         with tempfile.TemporaryDirectory(prefix="Capture Root ") as td:
-            root = Path(td)
+            root = Path(td).resolve()
             base = root / "Project Name" / "Win64"
             base.mkdir(parents=True)
             buf = ctypes.create_unicode_buffer(32768)
@@ -410,7 +414,7 @@ class HostLayer1Tests(unittest.TestCase):
             ):
                 with self.subTest(arg=arg):
                     args = f"{probe} {nested}  {arg} -next"
-                    with mock.patch.object(subprocess, "Popen", side_effect=RuntimeError("capture command")) as launch:
+                    with mock.patch.object(host, "_spawn_launch_process", side_effect=RuntimeError("capture command")) as launch:
                         with self.assertRaisesRegex(RuntimeError, "capture command"):
                             host.launch_ue_game(sys.executable, args, "background")
                     # Pass the exact raw command and STARTUPINFO to a real Windows child.
@@ -478,7 +482,7 @@ class HostLayer1Tests(unittest.TestCase):
 
                 fg_before = host._get_foreground_hwnd()
                 try:
-                    with mock.patch.object(subprocess, "Popen", side_effect=wrapped_popen), \
+                    with mock.patch.object(host, "_spawn_launch_process", side_effect=wrapped_popen), \
                          mock.patch.object(host, "_push_pid_windows_to_bottom", wraps=host._push_pid_windows_to_bottom) as push_spy:
                         p_name, cpid = host.launch_ue_game(
                             str(fake_exe),
@@ -507,6 +511,37 @@ class HostLayer1Tests(unittest.TestCase):
                 finally:
                     for sp in spawned:
                         _terminate_child(sp)
+
+            # Verify generic launch_env / launch_unset_env precedence with existing AppID injection:
+            # auto-detected or explicit AppID takes precedence (with unique logical keys);
+            # an executable outside steamapps without an AppID preserves user env overrides.
+            app_keys = ("SteamAppId", "SteamGameId", "SteamOverlayGameId")
+            for target_exe, explicit_id, expected_vals in (
+                (fake_exe, None, {k: "246810" for k in app_keys}),
+                (fake_exe, "777888", {k: "777888" for k in app_keys}),
+                (Path(td) / "Standalone.exe", None, {"steamappid": "909090", "STEAMGAMEID": "919191"}),
+            ):
+                if not target_exe.exists():
+                    target_exe.write_bytes(b"MZ")
+                base_env = {**os.environ.copy(), **{k.upper(): "100" for k in app_keys}}
+                with mock.patch.object(os.environ, "copy", return_value=dict(base_env)), \
+                     mock.patch.object(host, "_spawn_launch_process", side_effect=RuntimeError("capture env")) as popen_mock:
+                    with self.assertRaisesRegex(RuntimeError, "capture env"):
+                        host.launch_ue_game(
+                            str(target_exe),
+                            "",
+                            "background",
+                            steam_app_id=explicit_id,
+                            launch_env=("steamappid=909090", "STEAMGAMEID=919191"),
+                            launch_unset_env=(app_keys[2].lower(),),
+                        )
+                captured_env = popen_mock.call_args.kwargs["env"]
+                self.assertEqual(len({k.upper() for k in captured_env}), len(captured_env))
+                for k, v in expected_vals.items():
+                    matches = [(ek, ev) for ek, ev in captured_env.items() if ek.upper() == k.upper()]
+                    self.assertEqual(matches, [(k, v)])
+                if target_exe.name == "Standalone.exe":
+                    self.assertFalse(any(ek.upper() == app_keys[2].upper() for ek in captured_env))
 
     def test_process_tree_mute_restore_preserves_orig_getmute_and_guardrails(self):
         # Process tree includes PID 1001 & child 1002; unrelated PID 2001 must remain untouched.
@@ -607,10 +642,10 @@ class HostLayer1Tests(unittest.TestCase):
                 {"device_id": "render0", "session_instance_id": "s_boot", "pid": 5555, "muted": False},
             ])
             snap: dict = {}
-            fake_proc = mock.MagicMock(pid=5555)
-            with mock.patch.object(subprocess, "Popen", return_value=fake_proc), \
-                 mock.patch.object(host, "_process_tree", return_value=[5555]), \
-                 mock.patch.object(host, "_pipe_exists_fast", return_value=False):
+            fake_proc = mock.MagicMock(pid=5555, **{"poll.return_value": None})
+            with mock.patch.object(host, "_spawn_launch_process", return_value=fake_proc), \
+                 mock.patch.object(host._LaunchTree, "refresh", return_value=[5555]), \
+                 mock.patch.object(host, "_pipe_availability", return_value="absent"):
                 with self.assertRaises(host.CaptureError):
                     host.launch_ue_game(
                         str(dummy_exe), "", "background", wait_pipe_s=0.25,
@@ -658,16 +693,16 @@ class HostLayer1Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dummy_exe = Path(td) / "FgFailGame.exe"
             dummy_exe.write_bytes(b"MZ")
-            fake_proc = mock.MagicMock(pid=6666)
+            fake_proc = mock.MagicMock(pid=6666, **{"poll.return_value": None})
 
             def fg_bad_rpc(_pipe, payload, timeout_s=None):
                 if payload.get("op") == "status":
                     return {"ok": True, "pid": 6666, "hooks_installed": True, "swapchain_width": 1920}
                 return {"ok": True, "foreground": True}
 
-            with mock.patch.object(subprocess, "Popen", return_value=fake_proc), \
-                 mock.patch.object(host, "_process_tree", return_value=[6666]), \
-                 mock.patch.object(host, "_pipe_exists_fast", return_value=True), \
+            with mock.patch.object(host, "_spawn_launch_process", return_value=fake_proc), \
+                 mock.patch.object(host._LaunchTree, "refresh", return_value=[6666]), \
+                 mock.patch.object(host, "_pipe_availability", return_value="ready"), \
                  mock.patch.object(host, "_push_pid_windows_to_bottom", return_value=1), \
                  mock.patch.object(host, "pipe_rpc", side_effect=fg_bad_rpc):
                 with self.assertRaises(host.CaptureError):
@@ -732,10 +767,10 @@ class HostLayer1Tests(unittest.TestCase):
             snap_lb = host._mute_state_file(7777)
             snap_lb.unlink(missing_ok=True)
             try:
-                fake_p = mock.MagicMock(pid=7777)
-                with mock.patch.object(subprocess, "Popen", return_value=fake_p), \
-                     mock.patch.object(host, "_process_tree", return_value=[7777]), \
-                     mock.patch.object(host, "_pipe_exists_fast", return_value=False):
+                fake_p = mock.MagicMock(pid=7777, **{"poll.return_value": None})
+                with mock.patch.object(host, "_spawn_launch_process", return_value=fake_p), \
+                     mock.patch.object(host._LaunchTree, "refresh", return_value=[7777]), \
+                     mock.patch.object(host, "_pipe_availability", return_value="absent"):
                     with self.assertRaises(host.CaptureError) as cm:
                         host.launch_ue_game(
                             str(dummy_exe), "", "background", wait_pipe_s=0.2,
@@ -819,7 +854,7 @@ class HostLayer1Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dummy_exe = Path(td) / "MultiCandGame.exe"
             dummy_exe.write_bytes(b"MZ")
-            fake_p = mock.MagicMock(pid=8800)
+            fake_p = mock.MagicMock(pid=8800, **{"poll.return_value": None})
 
             def cand_rpc(pipe, payload, timeout_s=None):
                 op = payload.get("op")
@@ -833,9 +868,9 @@ class HostLayer1Tests(unittest.TestCase):
 
             desktop = _FakeUser32({100: {"pid": 8802, "class": "UnrealWindow"},
                                    302: {"pid": 9000, "class": "External"}}, 302)
-            with mock.patch.object(subprocess, "Popen", return_value=fake_p), \
-                 mock.patch.object(host, "_process_tree", return_value=[8801, 8802]), \
-                 mock.patch.object(host, "_pipe_exists_fast", return_value=True), \
+            with mock.patch.object(host, "_spawn_launch_process", return_value=fake_p), \
+                 mock.patch.object(host._LaunchTree, "refresh", return_value=[8801, 8802]), \
+                 mock.patch.object(host, "_pipe_availability", return_value="ready"), \
                  mock.patch.object(host, "_get_foreground_hwnd", return_value=302), \
                  mock.patch.object(host, "_window_state_file", return_value=Path(td) / "win.json"), \
                  mock.patch.object(host, "_window_api", return_value=desktop), \
@@ -851,9 +886,9 @@ class HostLayer1Tests(unittest.TestCase):
                     return {"ok": True, "pid": 8802, "hooks_installed": True, "swapchain_width": 1920}
                 return {"ok": True, "foreground": False}
 
-            with mock.patch.object(subprocess, "Popen", return_value=fake_p), \
-                 mock.patch.object(host, "_process_tree", return_value=[8802]), \
-                 mock.patch.object(host, "_pipe_exists_fast", return_value=True), \
+            with mock.patch.object(host, "_spawn_launch_process", return_value=fake_p), \
+                 mock.patch.object(host._LaunchTree, "refresh", return_value=[8802]), \
+                 mock.patch.object(host, "_pipe_availability", return_value="ready"), \
                  mock.patch.object(host, "_push_pid_windows_to_bottom", return_value=0), \
                  mock.patch.object(host, "pipe_rpc", side_effect=no_z_rpc):
                 with self.assertRaises(host.CaptureError):
@@ -861,9 +896,9 @@ class HostLayer1Tests(unittest.TestCase):
 
             # The desktop was external before launch. The game won focus
             # and the foreground lock then rejected the host's restore.
-            with mock.patch.object(subprocess, "Popen", return_value=fake_p), \
-                 mock.patch.object(host, "_process_tree", return_value=[8802]), \
-                 mock.patch.object(host, "_pipe_exists_fast", return_value=True), \
+            with mock.patch.object(host, "_spawn_launch_process", return_value=fake_p), \
+                 mock.patch.object(host._LaunchTree, "refresh", return_value=[8802]), \
+                 mock.patch.object(host, "_pipe_availability", return_value="ready"), \
                  mock.patch.object(host, "_get_foreground_hwnd", side_effect=lambda: desktop.GetForegroundWindow()), \
                  mock.patch.object(host, "_window_api", return_value=desktop), \
                  mock.patch.object(host, "pipe_rpc", side_effect=cand_rpc):
@@ -884,9 +919,9 @@ class HostLayer1Tests(unittest.TestCase):
                     return {"ok": True, "visible": True, "iconic": False, "foreground": False, "zorder_applied": False, "hwnd": 100}
                 return {"ok": True, "visible": True, "iconic": False, "foreground": False, "hwnd": 100}
 
-            with mock.patch.object(subprocess, "Popen", return_value=fake_p), \
-                 mock.patch.object(host, "_process_tree", return_value=[8802]), \
-                 mock.patch.object(host, "_pipe_exists_fast", return_value=True), \
+            with mock.patch.object(host, "_spawn_launch_process", return_value=fake_p), \
+                 mock.patch.object(host._LaunchTree, "refresh", return_value=[8802]), \
+                 mock.patch.object(host, "_pipe_availability", return_value="ready"), \
                  mock.patch.object(host, "_get_foreground_hwnd", return_value=302), \
                  mock.patch.object(host, "_window_state_file", return_value=Path(td) / "win.json"), \
                  mock.patch.object(host, "_window_api", return_value=desktop), \
@@ -906,9 +941,9 @@ class HostLayer1Tests(unittest.TestCase):
                     return {"ok": True, "visible": False, "iconic": False, "foreground": False, "zorder_applied": True, "hwnd": 100}
                 return {"ok": True, "visible": False, "iconic": False, "foreground": False}
 
-            with mock.patch.object(subprocess, "Popen", return_value=fake_p), \
-                 mock.patch.object(host, "_process_tree", return_value=[8801, 8802]), \
-                 mock.patch.object(host, "_pipe_exists_fast", return_value=True), \
+            with mock.patch.object(host, "_spawn_launch_process", return_value=fake_p), \
+                 mock.patch.object(host._LaunchTree, "refresh", return_value=[8801, 8802]), \
+                 mock.patch.object(host, "_pipe_availability", return_value="ready"), \
                  mock.patch.object(host, "_push_pid_windows_to_bottom", return_value=0), \
                  mock.patch.object(host, "pipe_rpc", side_effect=hidden_async_rpc):
                 with self.assertRaises(host.CaptureError):
@@ -1844,7 +1879,7 @@ class HostLayer1Tests(unittest.TestCase):
                 return child
 
             try:
-                with mock.patch.object(subprocess, "Popen", side_effect=launch_child):
+                with mock.patch.object(host, "_spawn_launch_process", side_effect=launch_child):
                     pipe, cpid = host.launch_ue_game(str(pyw_exe), "", "background", wait_pipe_s=8)
                     data = json.loads(info.read_text(encoding="utf-8"))
                     self.assertTrue(data["alloc_ok"], data)
@@ -2183,13 +2218,16 @@ class HostWindowTests(unittest.TestCase):
             ("_process_tree", {"return_value": self.tree}),
             ("_process_created", {"side_effect": lambda pid: pid * 10}),
             ("_window_state_file", {"return_value": self.state}),
-            ("_pipe_exists_fast", {"return_value": True}),
+            ("_pipe_availability", {"return_value": "ready"}),
             ("pipe_rpc", {"side_effect": self.rpc}),
             ("probe_video_file", {"return_value": {"streams": [{"nb_read_frames": 1}]}}),
         ):
             patcher = mock.patch.object(host, name, **options)
             self.addCleanup(patcher.stop)
             patcher.start()
+        tree_patcher = mock.patch.object(host._LaunchTree, "refresh", return_value=self.tree)
+        self.addCleanup(tree_patcher.stop)
+        tree_patcher.start()
 
     def native_window(self, mode, force=False):
         u = self.u
@@ -2281,7 +2319,7 @@ class HostWindowTests(unittest.TestCase):
         self.request_id = ""
         self.completed = False
         self.native_saved = None
-        with mock.patch.object(subprocess, "Popen", return_value=mock.Mock(pid=7001)):
+        with mock.patch.object(host, "_spawn_launch_process", return_value=mock.Mock(pid=7001, **{"poll.return_value": None})):
             return host.launch_ue_game(sys.executable, "", "background", wait_pipe_s=wait)
 
     def test_native_main_is_only_a_predecessor_during_sibling_restore(self):
@@ -2342,7 +2380,7 @@ class HostWindowTests(unittest.TestCase):
                 self.assertTrue(self.u.swp_calls[-1][2] & host.SWP_ASYNCWINDOWPOS)
 
     def test_unbound_launch_rollback_only_restores_recognized_console(self):
-        with mock.patch.object(host, "_pipe_exists_fast", return_value=False):
+        with mock.patch.object(host, "_pipe_availability", return_value="absent"):
             with self.assertRaisesRegex(host.CaptureError, "active SwapChain") as cm:
                 self.launch(0.08)
         self.assertIn("PID 7001", str(cm.exception))
@@ -2358,7 +2396,12 @@ class HostWindowTests(unittest.TestCase):
         root = r"\\.\pipe\ue4ss_capture_7001"
         child = r"\\.\pipe\ue4ss_capture_7002"
         # One launch poll sees neither pipe. Only the child is ready at cleanup.
-        with mock.patch.object(host, "_pipe_exists_fast", side_effect=[False, False, False, True]) as probe, \
+        now = [0.0]
+        def fake_sleep(dt: float) -> None:
+            now[0] += max(0.0, dt)
+        with mock.patch.object(host.time, "monotonic", side_effect=lambda: now[0]), \
+             mock.patch.object(host.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(host, "_pipe_availability", side_effect=["absent", "absent", "absent", "ready"]) as probe, \
              mock.patch.object(host, "pipe_rpc", return_value={"ok": True, "sticky_bottom": False}) as rpc:
             with self.assertRaisesRegex(host.CaptureError, "active SwapChain") as cm:
                 self.launch(0.08)
@@ -2373,7 +2416,7 @@ class HostWindowTests(unittest.TestCase):
         # A window error can abort launch even before the first pipe probe.
         with mock.patch.object(host, "_push_pid_windows_to_bottom", side_effect=OSError("window enumeration failed")), \
              mock.patch.object(host, "pipe_rpc", side_effect=host.CaptureError("pipe busy")) as rpc, \
-             mock.patch.object(subprocess, "Popen", return_value=mock.Mock(pid=7001)):
+             mock.patch.object(host, "_spawn_launch_process", return_value=mock.Mock(pid=7001, **{"poll.return_value": None})):
             result = self.cli("status", prefix=("--launch-mode", "background", "--exe", sys.executable), rc=1)
         rpc.assert_called_once_with(r"\\.\pipe\ue4ss_capture_7001", {"op": "window_ctl", "mode": "restore"}, timeout_s=2.0)
         self.assertIn("window enumeration failed", result["error"])
@@ -2928,6 +2971,1247 @@ class HostWindowTests(unittest.TestCase):
             any(r.get("op") == "window_ctl" and r.get("mode") == "restore" for r in self.requests),
             self.requests,
         )
+
+
+class LaunchEnvTests(unittest.TestCase):
+    @staticmethod
+    def _assert_unique_logical_keys(env: dict[str, str]) -> None:
+        uppers = [k.upper() for k in env]
+        if len(set(uppers)) != len(uppers):
+            raise AssertionError(f"Duplicate case-insensitive keys in env: {sorted(env)}")
+
+    @staticmethod
+    def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = host.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_launch_env_parse_valid_values(self):
+        assignments, removals = host._parse_launch_env(
+            (
+                "CAPTURE_TEST_EMPTY=",
+                "CAPTURE_TEST_ALPHA=a=b",
+                "CAPTURE_TEST_UNICODE=中文",
+                "CAPTURE TEST KEY=value",
+                "CAPTURE_TEST_SPACES= a b ",
+            ),
+            ["CAPTURE_TEST_REMOVE", "CAPTURE TEST UNSET"],
+        )
+        self.assertEqual(
+            assignments,
+            [
+                ("CAPTURE_TEST_EMPTY", ""),
+                ("CAPTURE_TEST_ALPHA", "a=b"),
+                ("CAPTURE_TEST_UNICODE", "中文"),
+                ("CAPTURE TEST KEY", "value"),
+                ("CAPTURE_TEST_SPACES", " a b "),
+            ],
+        )
+        self.assertEqual(removals, ["CAPTURE_TEST_REMOVE", "CAPTURE TEST UNSET"])
+        self.assertEqual(host._parse_launch_env((), []), ([], []))
+
+    def test_launch_env_rejects_invalid_names_and_values(self):
+        sentinel = "PRIVATE_VALUE_42"
+        bad_sets = [
+            f"CAPTURE_TEST_{sentinel}",
+            f"={sentinel}",
+            f"=C:={sentinel}",
+            f" CAPTURE_TEST_ALPHA={sentinel}",
+            f"CAPTURE_TEST_ALPHA ={sentinel}",
+            f"\tCAPTURE_TEST_ALPHA={sentinel}",
+            f"CAPTURE_TEST_ALPHA\n={sentinel}",
+            f"CAPTURE_TEST\x00_ALPHA={sentinel}",
+            f"CAPTURE_TEST_ALPHA={sentinel}\x00",
+            f"UECAP_BACKGROUND={sentinel}",
+            f"uecap_background={sentinel}",
+            f"UeCap_BackGround={sentinel}",
+        ]
+        for item in bad_sets:
+            with self.subTest(launch_env=item):
+                with self.assertRaises(host.CaptureError) as ctx:
+                    host._parse_launch_env((item,), ())
+                self.assertNotIn(sentinel, str(ctx.exception))
+
+        bad_unsets = [
+            "",
+            "   ",
+            " CAPTURE_TEST_REMOVE",
+            "CAPTURE_TEST_REMOVE ",
+            f"CAPTURE_TEST_REMOVE={sentinel}",
+            f"={sentinel}",
+            "CAPTURE_TEST\x00_REMOVE",
+            "UECAP_BACKGROUND",
+            "uecap_background",
+            "UeCap_BackGround",
+        ]
+        for key in bad_unsets:
+            with self.subTest(launch_unset_env=key):
+                with self.assertRaises(host.CaptureError) as ctx:
+                    host._parse_launch_env((), (key,))
+                self.assertNotIn(sentinel, str(ctx.exception))
+
+    def test_launch_env_rejects_invalid_api_sequences(self):
+        sentinel = "PRIVATE_VALUE_42"
+        bad_values = [
+            f"CAPTURE_TEST_ALPHA={sentinel}",
+            "",
+            b"CAPTURE_TEST_ALPHA=1",
+            b"",
+            bytearray(b"CAPTURE_TEST_ALPHA=1"),
+            None,
+            123,
+            {"CAPTURE_TEST_ALPHA": sentinel},
+            {"CAPTURE_TEST_ALPHA=1"},
+            ["CAPTURE_TEST_ALPHA=1", 2],
+            [b"CAPTURE_TEST_ALPHA=1"],
+            [None],
+        ]
+        with mock.patch.object(host, "_spawn_launch_process") as popen_mock:
+            for bad in bad_values:
+                with self.subTest(field="launch_env", bad=type(bad).__name__, val=repr(bad)):
+                    with self.assertRaises(host.CaptureError) as ctx:
+                        host.launch_ue_game(sys.executable, "", "background", launch_env=bad)  # type: ignore[arg-type]
+                    self.assertNotIn(sentinel, str(ctx.exception))
+                with self.subTest(field="launch_unset_env", bad=type(bad).__name__, val=repr(bad)):
+                    with self.assertRaises(host.CaptureError) as ctx:
+                        host.launch_ue_game(sys.executable, "", "background", launch_unset_env=bad)  # type: ignore[arg-type]
+                    self.assertNotIn(sentinel, str(ctx.exception))
+            popen_mock.assert_not_called()
+
+    def test_launch_env_case_insensitive_merge(self):
+        env = {"Example_Key": "old", "EXAMPLE_KEY": "older", "CAPTURE_TEST_KEEP": "stay"}
+        assignments, removals = host._parse_launch_env(("example_key=new",), ("OTHER_MISSING",))
+        host._apply_launch_env(env, assignments, removals)
+        self._assert_unique_logical_keys(env)
+        self.assertEqual(env, {"CAPTURE_TEST_KEEP": "stay", "example_key": "new"})
+
+    def test_launch_env_unsets_before_assignments(self):
+        env = {"CAPTURE_TEST_ALPHA": "old"}
+        assignments, removals = host._parse_launch_env(("CAPTURE_TEST_ALPHA=1",), ("capture_test_alpha",))
+        host._apply_launch_env(env, assignments, removals)
+        self._assert_unique_logical_keys(env)
+        self.assertEqual(env, {"CAPTURE_TEST_ALPHA": "1"})
+
+    def test_launch_env_repeated_assignments(self):
+        env = {}
+        assignments, removals = host._parse_launch_env(
+            ("CAPTURE_TEST_ALPHA=1", "capture_test_alpha=2"),
+            (),
+        )
+        host._apply_launch_env(env, assignments, removals)
+        self._assert_unique_logical_keys(env)
+        self.assertEqual(env, {"capture_test_alpha": "2"})
+
+    def test_launch_env_unset_is_idempotent(self):
+        env = {"CAPTURE_TEST_KEEP": "stay", "Capture_Test_Remove": "bye"}
+        assignments, removals = host._parse_launch_env(
+            (),
+            ("CAPTURE_TEST_MISSING", "capture_test_remove", "CAPTURE_TEST_REMOVE"),
+        )
+        host._apply_launch_env(env, assignments, removals)
+        self._assert_unique_logical_keys(env)
+        self.assertEqual(env, {"CAPTURE_TEST_KEEP": "stay"})
+
+    def test_launch_env_preserves_parent_environment(self):
+        with mock.patch.dict(
+            os.environ,
+            {"CAPTURE_TEST_KEEP": "orig", "CAPTURE_TEST_REMOVE": "present"},
+            clear=False,
+        ):
+            before = os.environ.copy()
+            with mock.patch.object(host, "_spawn_launch_process", side_effect=RuntimeError("stop")) as popen_mock:
+                with self.assertRaisesRegex(RuntimeError, "stop"):
+                    host.launch_ue_game(
+                        sys.executable,
+                        "",
+                        "foreground",
+                        launch_env=("CAPTURE_TEST_ALPHA=first",),
+                        launch_unset_env=("CAPTURE_TEST_REMOVE",),
+                    )
+                with self.assertRaisesRegex(RuntimeError, "stop"):
+                    host.launch_ue_game(sys.executable, "", "foreground")
+            self.assertEqual(os.environ.copy(), before)
+            second_env = popen_mock.call_args_list[1].kwargs["env"]
+            self.assertFalse(any(k.upper() == "CAPTURE_TEST_ALPHA" for k in second_env))
+            self.assertEqual(
+                [v for k, v in second_env.items() if k.upper() == "CAPTURE_TEST_REMOVE"],
+                ["present"],
+            )
+
+    def test_launch_env_popen_contract_and_isolation(self):
+        for mode in ("background", "foreground"):
+            with self.subTest(mode=mode):
+                base_env = {
+                    **os.environ.copy(),
+                    "Capture_Test_Beta": "old",
+                    "CAPTURE_TEST_REMOVE": "drop",
+                    "CAPTURE_TEST_KEEP": "stay",
+                }
+                with mock.patch.object(os.environ, "copy", side_effect=lambda: dict(base_env)), \
+                     mock.patch.object(host, "_spawn_launch_process", side_effect=RuntimeError("stop")) as popen_mock:
+                    with self.assertRaisesRegex(RuntimeError, "stop"):
+                        host.launch_ue_game(sys.executable, "-Flag=1", mode)
+                    with self.assertRaisesRegex(RuntimeError, "stop"):
+                        host.launch_ue_game(
+                            sys.executable,
+                            "-Flag=1",
+                            mode,
+                            launch_env=("CAPTURE_TEST_BETA=new", "CAPTURE_TEST_EMPTY="),
+                            launch_unset_env=("capture_test_remove",),
+                        )
+                    with self.assertRaisesRegex(RuntimeError, "stop"):
+                        host.launch_ue_game(sys.executable, "-Flag=1", mode)
+
+                base_call, mod_call, next_call = popen_mock.call_args_list
+                self.assertEqual(mod_call.args, base_call.args)
+                self.assertEqual(mod_call.kwargs["cwd"], base_call.kwargs["cwd"])
+                self.assertEqual(mod_call.kwargs["creationflags"], base_call.kwargs["creationflags"])
+                self.assertEqual(mod_call.kwargs["startupinfo"].dwFlags, base_call.kwargs["startupinfo"].dwFlags)
+                self.assertEqual(mod_call.kwargs["startupinfo"].wShowWindow, base_call.kwargs["startupinfo"].wShowWindow)
+
+                mod_env = mod_call.kwargs["env"]
+                self._assert_unique_logical_keys(mod_env)
+                self.assertEqual(mod_env["CAPTURE_TEST_BETA"], "new")
+                self.assertIn("CAPTURE_TEST_EMPTY", mod_env)
+                self.assertEqual(mod_env["CAPTURE_TEST_EMPTY"], "")
+                self.assertFalse(any(k.upper() == "CAPTURE_TEST_REMOVE" for k in mod_env))
+                self.assertEqual(mod_env["CAPTURE_TEST_KEEP"], "stay")
+                self.assertEqual(base_env["Capture_Test_Beta"], "old")
+
+                next_env = next_call.kwargs["env"]
+                self.assertNotIn("CAPTURE_TEST_EMPTY", next_env)
+                self.assertEqual(next_env["Capture_Test_Beta"], "old")
+                self.assertEqual(next_env["CAPTURE_TEST_REMOVE"], "drop")
+
+    def test_launch_env_reaches_real_windows_child(self):
+        with tempfile.TemporaryDirectory() as td:
+            probe_code = (
+                "import json, os, sys; "
+                "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps({"
+                "'value': os.environ.get('CAPTURE_TEST_ALPHA'), "
+                "'empty_present': 'CAPTURE_TEST_EMPTY' in os.environ, "
+                "'empty_value': os.environ.get('CAPTURE_TEST_EMPTY'), "
+                "'removed_present': 'CAPTURE_TEST_REMOVE' in os.environ, "
+                "'bg_present': 'UECAP_BACKGROUND' in os.environ, "
+                "'bg_value': os.environ.get('UECAP_BACKGROUND')"
+                "}))"
+            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "CAPTURE_TEST_ALPHA": "initial",
+                    "CAPTURE_TEST_REMOVE": "old",
+                    "UECAP_BACKGROUND": "1",
+                },
+                clear=False,
+            ):
+                for mode, exp_bg_present, exp_bg_value in (
+                    ("background", True, "1"),
+                    ("foreground", False, None),
+                ):
+                    with self.subTest(mode=mode):
+                        out_file = Path(td) / f"child_env_{mode}.json"
+                        args = subprocess.list2cmdline(["-X", "utf8", "-c", probe_code, str(out_file)])
+                        with mock.patch.object(host, "_spawn_launch_process", side_effect=RuntimeError("capture")) as popen_mock:
+                            with self.assertRaisesRegex(RuntimeError, "capture"):
+                                host.launch_ue_game(
+                                    sys.executable,
+                                    args,
+                                    mode,
+                                    launch_env=("CAPTURE_TEST_ALPHA=a=b 中文", "CAPTURE_TEST_EMPTY="),
+                                    launch_unset_env=("capture_test_remove",),
+                                )
+                        call = popen_mock.call_args
+                        self._assert_unique_logical_keys(call.kwargs["env"])
+                        subprocess.run(
+                            call.args[0],
+                            cwd=call.kwargs["cwd"],
+                            env=call.kwargs["env"],
+                            startupinfo=call.kwargs["startupinfo"],
+                            creationflags=call.kwargs["creationflags"] | subprocess.CREATE_NO_WINDOW,
+                            check=True,
+                            timeout=10,
+                        )
+                        observed = json.loads(out_file.read_text(encoding="utf-8"))
+                        self.assertEqual(
+                            observed,
+                            {
+                                "value": "a=b 中文",
+                                "empty_present": True,
+                                "empty_value": "",
+                                "removed_present": False,
+                                "bg_present": exp_bg_present,
+                                "bg_value": exp_bg_value,
+                            },
+                        )
+                self.assertEqual(os.environ["CAPTURE_TEST_ALPHA"], "initial")
+                self.assertEqual(os.environ["CAPTURE_TEST_REMOVE"], "old")
+
+    def test_launch_env_manages_background_marker_and_api_mode_guards(self):
+        base_clean = {k: v for k, v in os.environ.copy().items() if k.upper() != "UECAP_BACKGROUND"}
+        with mock.patch.object(os.environ, "copy", return_value=dict(base_clean)), \
+             mock.patch.object(host, "_spawn_launch_process", side_effect=RuntimeError("stop")) as popen_mock:
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                host.launch_ue_game(sys.executable, "", "background")
+            env_bg = popen_mock.call_args.kwargs["env"]
+            self._assert_unique_logical_keys(env_bg)
+            self.assertEqual(env_bg["UECAP_BACKGROUND"], "1")
+
+        base_mixed = {**base_clean, "uecap_background": "0"}
+        with mock.patch.object(os.environ, "copy", return_value=dict(base_mixed)), \
+             mock.patch.object(host, "_spawn_launch_process", side_effect=RuntimeError("stop")) as popen_mock:
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                host.launch_ue_game(sys.executable, "", "background")
+            env_bg2 = popen_mock.call_args.kwargs["env"]
+            self._assert_unique_logical_keys(env_bg2)
+            self.assertEqual([(k, v) for k, v in env_bg2.items() if k.upper() == "UECAP_BACKGROUND"], [("UECAP_BACKGROUND", "1")])
+
+        base_fg = {**base_clean, "uecap_background": "1"}
+        with mock.patch.object(os.environ, "copy", return_value=dict(base_fg)), \
+             mock.patch.object(host, "_spawn_launch_process", side_effect=RuntimeError("stop")) as popen_mock:
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                host.launch_ue_game(sys.executable, "", "foreground")
+            env_fg = popen_mock.call_args.kwargs["env"]
+            self.assertFalse(any(k.upper() == "UECAP_BACKGROUND" for k in env_fg))
+
+        with mock.patch.object(host, "_spawn_launch_process") as popen_mock:
+            for mode in ("background", "foreground"):
+                for kwargs in (
+                    {"launch_env": ("UECAP_BACKGROUND=1",)},
+                    {"launch_env": ("uecap_background=0",)},
+                    {"launch_unset_env": ("UECAP_BACKGROUND",)},
+                    {"launch_unset_env": ("uecap_background",)},
+                ):
+                    with self.subTest(mode=mode, kwargs=kwargs):
+                        with self.assertRaisesRegex(host.CaptureError, "UECAP_BACKGROUND is managed by --launch-mode"):
+                            host.launch_ue_game(sys.executable, "", mode, **kwargs)
+            for exe_val, mode in ((sys.executable, "attach"), ("", "background"), ("   ", "foreground")):
+                with self.subTest(exe_val=exe_val, mode=mode):
+                    with self.assertRaisesRegex(host.CaptureError, "require --launch-mode background or foreground and --exe"):
+                        host.launch_ue_game(exe_val, "", mode, launch_env=("CAPTURE_TEST_ALPHA=1",))
+            popen_mock.assert_not_called()
+
+    def test_cli_launch_env_validation_and_early_returns(self):
+        flag_pairs = (
+            ["--launch-env", "CAPTURE_TEST_ALPHA=1"],
+            ["--launch-unset-env", "CAPTURE_TEST_REMOVE"],
+        )
+        with mock.patch.object(host, "launch_ue_game") as launch_mock, \
+             mock.patch.object(host, "pipe_rpc") as rpc_mock, \
+             mock.patch.object(host, "run_doctor") as doctor_mock, \
+             mock.patch.object(host, "resolve_pipe") as resolve_mock, \
+             mock.patch.object(host, "query_process_audio_mute") as qmute_mock, \
+             mock.patch.object(host, "set_process_audio_mute") as smute_mock, \
+             mock.patch.object(host, "restore_process_audio_mute") as rmute_mock, \
+             mock.patch.object(host, "validate_audio_capture_preconditions") as audio_pre_mock:
+            for flags in flag_pairs:
+                for argv in (
+                    [*flags, "status"],
+                    ["--launch-mode", "attach", "--exe", "game.exe", *flags, "status"],
+                    ["--launch-mode", "background", *flags, "status"],
+                    ["--launch-mode", "foreground", *flags, "status"],
+                    ["--launch-mode", "background", "--exe", "   ", *flags, "status"],
+                ):
+                    with self.subTest(argv=argv):
+                        rc, out, err = self._run_cli(argv)
+                        self.assertEqual(rc, 1)
+                        self.assertEqual(out, "")
+                        payload = json.loads(err)
+                        self.assertFalse(payload["ok"])
+                        self.assertIn("--launch-mode background or foreground and --exe", payload["error"])
+
+                for cmd in ("doctor", "mute-process"):
+                    argv = ["--launch-mode", "background", "--exe", "game.exe", *flags, cmd]
+                    with self.subTest(argv=argv):
+                        rc, out, err = self._run_cli(argv)
+                        self.assertEqual(rc, 1)
+                        self.assertEqual(out, "")
+                        payload = json.loads(err)
+                        self.assertFalse(payload["ok"])
+                        self.assertIn(cmd, payload["error"])
+
+            for bad_flags in (
+                ["--launch-env", "MISSING_EQUALS"],
+                ["--launch-env", "UECAP_BACKGROUND=0"],
+                ["--launch-unset-env", "KEY=VAL"],
+            ):
+                with self.subTest(bad_flags=bad_flags):
+                    rc, out, err = self._run_cli([
+                        "--launch-mode", "background", "--exe", "game.exe", "--no-sound",
+                        *bad_flags,
+                        "record", "-o", "out.mp4", "--capture-audio",
+                    ])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out, "")
+                    self.assertFalse(json.loads(err)["ok"])
+
+            launch_mock.assert_not_called()
+            rpc_mock.assert_not_called()
+            doctor_mock.assert_not_called()
+            resolve_mock.assert_not_called()
+            qmute_mock.assert_not_called()
+            smute_mock.assert_not_called()
+            rmute_mock.assert_not_called()
+            audio_pre_mock.assert_not_called()
+
+        private = "PRIVATE_VALUE_42"
+        with mock.patch.object(host, "launch_ue_game") as launch, \
+             mock.patch.object(host, "pipe_rpc") as rpc, \
+             mock.patch.object(host, "validate_audio_capture_preconditions") as audio, \
+             mock.patch.object(host, "set_process_audio_mute") as mute:
+            for tail in (
+                ["status", "--launch-env", f"A={private}"],
+                ["status", f"--launch-env=A={private}", "--launch-env", f"B={private}"],
+                ["status", "--launch-unset-env", f"K={private}"],
+                ["status", f"--launch-unset-e=K={private}"],
+                ["status", "--launch-e", f"A={private}"],
+                [f"--la=K={private}", "status"],
+                ["--launch-env", f"A={private}", "record", "--fps", private],
+                ["--launch-env", f"A={private}", private],
+            ):
+                with self.subTest(tail=tail), mock.patch("sys.stderr", io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as ctx:
+                        host.main(["--launch-mode", "background", "--exe", "game.exe", *tail])
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertIn("values hidden", stderr.getvalue())
+                    self.assertNotIn(private, stderr.getvalue())
+            for fn in (launch, rpc, audio, mute):
+                fn.assert_not_called()
+
+        class _StopAfterLaunch(Exception):
+            pass
+
+        for cmd_tail in (
+            ["status"],
+            ["window-ctl", "--mode", "query"],
+            ["start", "-o", "out.mp4"],
+            ["record", "-o", "out.mp4"],
+        ):
+            with self.subTest(cmd_tail=cmd_tail):
+                with mock.patch.object(host, "launch_ue_game", side_effect=_StopAfterLaunch) as launch_mock:
+                    with self.assertRaises(_StopAfterLaunch):
+                        host.main([
+                            "--launch-mode", "background", "--exe", "game.exe",
+                            "--launch-env", "CAPTURE_TEST_ALPHA=1",
+                            "--launch-unset-env", "CAPTURE_TEST_REMOVE",
+                            "--launch-env", "CAPTURE_TEST_ALPHA=2",
+                            *cmd_tail,
+                        ])
+                self.assertEqual(launch_mock.call_args.kwargs["launch_env"], ["CAPTURE_TEST_ALPHA=1", "CAPTURE_TEST_ALPHA=2"])
+                self.assertEqual(launch_mock.call_args.kwargs["launch_unset_env"], ["CAPTURE_TEST_REMOVE"])
+
+    def test_cli_launch_env_does_not_leak_values_or_alter_output(self):
+        sentinel = "PRIVATE_VALUE_42"
+        expected_status = {"ok": True, "pid": 7001, "hooks_installed": True, "swapchain_width": 1280}
+        seen_rpcs: list[dict] = []
+
+        def fake_rpc(_pipe: str, req: dict, timeout_s: float = 0.0):
+            seen_rpcs.append(dict(req))
+            return dict(expected_status)
+
+        with mock.patch.object(host, "_spawn_launch_process", return_value=mock.Mock(pid=7001, **{"poll.return_value": None})), \
+             mock.patch.object(host._LaunchTree, "refresh", return_value=[7001]), \
+             mock.patch.object(host, "_pipe_availability", return_value="ready"), \
+             mock.patch.object(host, "pipe_rpc", side_effect=fake_rpc):
+            res_tuple = host.launch_ue_game(
+                sys.executable, "", "foreground", wait_pipe_s=2.0,
+                launch_env=(f"CAPTURE_TEST_PRIVATE={sentinel}",),
+            )
+        self.assertIsInstance(res_tuple, tuple)
+        self.assertEqual(len(res_tuple), 2)
+        self.assertEqual(res_tuple[1], 7001)
+        self.assertEqual(seen_rpcs, [{"op": "status"}])
+        self.assertNotIn(sentinel, json.dumps(seen_rpcs))
+
+        seen_rpcs.clear()
+        with mock.patch.object(host, "launch_ue_game", return_value=(r"\\.\pipe\ue4ss_capture_7001", 7001)), \
+             mock.patch.object(host, "pipe_rpc", side_effect=fake_rpc):
+            rc, out, err = self._run_cli([
+                "--launch-mode", "foreground", "--exe", "game.exe",
+                "--launch-env", f"CAPTURE_TEST_PRIVATE={sentinel}",
+                "status",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(json.loads(out), expected_status)
+        self.assertNotIn(sentinel, out)
+        self.assertEqual(seen_rpcs, [{"op": "status"}])
+
+        for argv in (
+            ["--launch-env", f"CAPTURE_TEST_PRIVATE={sentinel}", "status"],
+            ["--launch-mode", "background", "--exe", "game.exe", "--launch-env", f"CAPTURE_TEST_PRIVATE={sentinel}", "doctor"],
+            ["--launch-mode", "background", "--exe", "game.exe", "--launch-env", f"NO_EQ_{sentinel}", "status"],
+            ["--launch-mode", "background", "--exe", "game.exe", "--launch-env", f"={sentinel}", "status"],
+            ["--launch-mode", "background", "--exe", "game.exe", "--launch-env", f"CAPTURE_TEST_PRIVATE={sentinel}\x00", "status"],
+            ["--launch-mode", "background", "--exe", "game.exe", "--launch-env", f"UECAP_BACKGROUND={sentinel}", "status"],
+            ["--launch-mode", "background", "--exe", "game.exe", "--launch-unset-env", f"CAPTURE_TEST_PRIVATE={sentinel}", "status"],
+        ):
+            with self.subTest(argv=argv):
+                rc, out, err = self._run_cli(argv)
+                self.assertEqual(rc, 1)
+                self.assertEqual(out, "")
+                self.assertNotIn(sentinel, err)
+
+    def test_launch_timeout_diagnostics_and_no_double_dot(self):
+        fake_p = mock.Mock(pid=9101, **{"poll.return_value": None})
+        pipe = r"\\.\pipe\ue4ss_capture_9101"
+
+        with mock.patch.object(host, "_spawn_launch_process", return_value=fake_p), \
+             mock.patch.object(host._LaunchTree, "refresh", return_value=[9101]), \
+             mock.patch.object(host, "_pipe_availability", return_value="absent"):
+            with self.assertRaises(host.CaptureError) as cm:
+                host.launch_ue_game(sys.executable, "", "foreground", wait_pipe_s=0.1)
+        msg = str(cm.exception)
+        self.assertIn("no capture pipe appeared in the launch process tree", msg)
+        self.assertNotIn("..", msg)
+
+        def fail_status_and_restore(_pipe, payload, timeout_s=None):
+            if payload.get("op") == "status":
+                raise host.CaptureError("status timed out.")
+            raise host.CaptureError("RPC deadline expired")
+
+        with mock.patch.object(host, "_spawn_launch_process", return_value=fake_p), \
+             mock.patch.object(host._LaunchTree, "refresh", return_value=[9101]), \
+             mock.patch.object(host, "_pipe_availability", return_value="ready"), \
+             mock.patch.object(host, "_push_pid_windows_to_bottom", return_value=0), \
+             mock.patch.object(host, "pipe_rpc", side_effect=fail_status_and_restore):
+            with self.assertRaises(host.CaptureError) as cm:
+                host.launch_ue_game(sys.executable, "", "background", wait_pipe_s=0.1)
+        msg = str(cm.exception)
+        self.assertIn(f"pipe {pipe} appeared but status RPC failed", msg)
+        self.assertIn("status timed out", msg)
+        self.assertIn(". Native window rollback failed: RPC deadline expired", msg)
+        self.assertNotIn("..", msg)
+
+        calls = {"n": 0}
+
+        def status_then_fail(_pipe, payload, timeout_s=None):
+            if payload.get("op") == "status":
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return {"ok": True, "pid": 9101, "hooks_installed": True, "swapchain_width": 0, "swapchain_height": 0}
+                raise host.CaptureError("pipe stalled")
+            return {"ok": True, "sticky_bottom": False}
+
+        with mock.patch.object(host, "_spawn_launch_process", return_value=fake_p), \
+             mock.patch.object(host._LaunchTree, "refresh", return_value=[9101]), \
+             mock.patch.object(host, "_pipe_availability", return_value="ready"), \
+             mock.patch.object(host, "pipe_rpc", side_effect=status_then_fail):
+            with self.assertRaises(host.CaptureError) as cm:
+                host.launch_ue_game(sys.executable, "", "foreground", wait_pipe_s=0.35)
+        msg = str(cm.exception)
+        self.assertIn("responded (pid=9101, hooks_installed=True, swapchain=0x0)", msg)
+        self.assertIn("latest status RPC failed", msg)
+        self.assertIn("pipe stalled", msg)
+        self.assertNotIn("..", msg)
+
+    def test_launch_fails_fast_when_root_exits_without_descendants(self):
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen] = []
+
+        def spawn_exit_42(_cmd, *, cwd=None, env=None, startupinfo=None, creationflags=0):
+            p = real_popen(
+                [sys.executable, "-c", "import sys; sys.exit(42)"],
+                cwd=cwd,
+                env=env,
+                startupinfo=startupinfo,
+                creationflags=creationflags | subprocess.CREATE_NO_WINDOW,
+            )
+            spawned.append(p)
+            return p
+
+        t0 = time.monotonic()
+        with mock.patch.object(host, "_spawn_launch_process", side_effect=spawn_exit_42), \
+             mock.patch.object(host, "_late_launch_pipe") as late_mock:
+            with self.assertRaises(host.CaptureError) as cm:
+                host.launch_ue_game(sys.executable, "", "background", wait_pipe_s=10.0)
+        elapsed = time.monotonic() - t0
+        for p in spawned:
+            p.wait(timeout=5)
+        msg = str(cm.exception)
+        self.assertLess(elapsed, 4.0, f"Expected fail-fast exit, took {elapsed:.2f}s")
+        self.assertIn("exited with code 42", msg)
+        self.assertIn("no capture pipe appeared in the launch process tree", msg)
+        self.assertNotIn("may still be initializing", msg)
+        late_mock.assert_not_called()
+
+    def test_launch_tree_unknown_and_parent_lifetime(self):
+        tree = host._LaunchTree(10)
+        k = tree.k32 = mock.Mock()
+        k.OpenProcess.side_effect = lambda _rights, _inherit, pid: None if pid == 40 else pid
+        k.WaitForSingleObject.side_effect = lambda h, _ms: {10: 0, 20: 258, 50: 0xFFFFFFFF}[h]
+        times = {10: 100, 20: 120, 30: 220, 50: 130, 60: 90}
+
+        def get_times(handle, *, exited=False):
+            if exited:
+                self.assertEqual(handle, 10)
+                return 200
+            return times[handle]
+
+        rows = [(pid, 10, "child") for pid in (20, 30, 40, 50, 60)]
+        with mock.patch.object(tree, "_times", side_effect=get_times), \
+             mock.patch.object(host, "_iter_toolhelp_processes", return_value=rows) as snap:
+            try:
+                self.assertEqual(tree.refresh(), [20])
+                self.assertEqual(set(tree.handles), {10, 20, 50})
+                self.assertFalse(tree.all_exited)
+                rows.clear()
+                self.assertEqual(tree.refresh(), [20])  # known survivor missing from snapshot
+                self.assertEqual(snap.call_count, 2)
+                k.WaitForSingleObject.side_effect = lambda h, _ms: 0xFFFFFFFF
+                self.assertEqual(tree.refresh(), [])
+                self.assertFalse(tree.all_exited)
+            finally:
+                tree.close()
+        self.assertCountEqual([c.args[0] for c in k.CloseHandle.call_args_list], list(times))
+
+    def test_transient_launcher_job_survives_close(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            child = folder / "transient.py"
+            child.write_text(textwrap.dedent(r"""
+                import os, subprocess, sys, time
+                from pathlib import Path
+                folder = Path(__file__).parent
+                stage = int(sys.argv[1])
+                (folder / str(stage)).write_text(str(os.getpid()))
+                if stage < 2:
+                    subprocess.Popen([sys.executable, "-B", __file__, str(stage + 1)],
+                                     creationflags=subprocess.CREATE_NO_WINDOW)
+                else:
+                    for _ in range(500):
+                        if (folder / "release").exists():
+                            (folder / "survived").touch()
+                            break
+                        time.sleep(0.01)
+            """), encoding="utf-8")
+            tree = host._spawn_launch_process(
+                subprocess.list2cmdline([sys.executable, "-B", str(child), "0"]),
+                cwd=td, env=os.environ.copy(), startupinfo=subprocess.STARTUPINFO(),
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            try:
+                # No refresh until the root and its intermediate child have both exited.
+                limit = time.monotonic() + 4
+                while time.monotonic() < limit:
+                    if (folder / "2").exists() and (folder / "2").read_text() and tree.poll() == 0:
+                        mid = int((folder / "1").read_text())
+                        if not host._is_pid_alive(mid):
+                            break
+                    time.sleep(.02)
+                self.assertIsNotNone(tree.job)
+                self.assertFalse(host._is_pid_alive(mid))
+                leaf = int((folder / "2").read_text())
+                self.assertIn(leaf, tree.refresh())
+                self.assertNotIn(mid, tree.handles)
+                self.assertFalse(tree.all_exited)
+            finally:
+                tree.close()
+                (folder / "release").touch()
+                for _ in range(100):
+                    if (folder / "survived").exists():
+                        break
+                    time.sleep(.02)
+            self.assertIsNone(tree.job)
+            self.assertFalse(tree.handles)
+            self.assertTrue((folder / "survived").exists(), "closing the job terminated a live descendant")
+
+    def test_launch_job_assignment_failure_resumes_root(self):
+        original = host._LaunchTree.__init__
+        def restricted(tree, pid):
+            original(tree, pid)
+            tree.k32.AssignProcessToJobObject = lambda *_args: False
+        with mock.patch.object(host._LaunchTree, "__init__", restricted):
+            tree = host._spawn_launch_process(
+                subprocess.list2cmdline([sys.executable, "-B", "-c", "raise SystemExit(23)"]),
+                cwd=os.getcwd(), env=os.environ.copy(), startupinfo=subprocess.STARTUPINFO(),
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        try:
+            self.assertIsNone(tree.job)
+            self.assertEqual(tree.k32.WaitForSingleObject(tree._root_handle, 4000), 0)
+            self.assertEqual(tree.poll(), 23)
+            self.assertEqual(tree.refresh(), [])
+            self.assertTrue(tree.all_exited)
+        finally:
+            tree.close()
+
+    def test_launch_multilevel_real_pipe_and_background_rollback(self):
+        # Wait for a real sample of B before spawning C. Pause the next sample
+        # until B exits, leaving only the pinned parent identity as evidence.
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "launch_tree.py"
+            script.write_text(textwrap.dedent(r"""
+                import ctypes, json, os, subprocess, sys, threading, time
+                from ctypes import wintypes
+                from pathlib import Path
+                folder = Path(__file__).parent
+                role = sys.argv[1]
+                (folder / role).write_text(str(os.getpid()))
+                def spawn(role):
+                    subprocess.Popen([sys.executable, "-B", __file__, role], creationflags=subprocess.CREATE_NO_WINDOW)
+                if role == "root":
+                    spawn("middle")
+                elif role == "middle":
+                    for _ in range(500):
+                        if (folder / "observed").exists():
+                            spawn("leaf")
+                            break
+                        time.sleep(.01)
+                else:
+                    k = ctypes.WinDLL("kernel32", use_last_error=True)
+                    k.CreateNamedPipeW.restype = wintypes.HANDLE
+                    pipe = r"\\.\pipe\ue4ss_capture_" + str(os.getpid())
+                    def serve():
+                        for _ in range(10):
+                            h = wintypes.HANDLE(k.CreateNamedPipeW(pipe, 3, 6, 1, 65536, 65536, 100, None))
+                            k.ConnectNamedPipe(h, None)
+                            data, n = ctypes.create_string_buffer(2048), wintypes.DWORD()
+                            if not k.ReadFile(h, data, len(data), ctypes.byref(n), None):
+                                k.CloseHandle(h)
+                                continue
+                            req = json.loads(data.raw[:n.value])
+                            mode = req.get("mode")
+                            if mode == "restore":
+                                (folder / "restored").touch()
+                            answer = dict(ok=not mode or mode == "restore", pid=os.getpid(),
+                                          hooks_installed=True, swapchain_width=1280)
+                            raw = json.dumps(answer).encode()
+                            k.WriteFile(h, raw, len(raw), ctypes.byref(n), None)
+                            k.FlushFileBuffers(h)
+                            k.DisconnectNamedPipe(h)
+                            k.CloseHandle(h)
+                    threading.Thread(target=serve, daemon=True).start()
+                    for _ in range(1000):
+                        if (folder / "done").exists():
+                            break
+                        time.sleep(.01)
+                    (folder / "finished").touch()
+            """), encoding="utf-8")
+            for mode in ("foreground", "background"):
+                folder = Path(td) / mode
+                folder.mkdir()
+                child = folder / script.name
+                child.write_bytes(script.read_bytes())
+                original = host._LaunchTree.refresh
+                observed = []
+                def refresh(tree):
+                    result = original(tree)
+                    mid = folder / "middle"
+                    if not observed and mid.exists() and mid.read_text() and int(mid.read_text()) in result:
+                        observed.append(tree)
+                        (folder / "observed").touch()
+                        self.assertEqual(tree.k32.WaitForSingleObject(tree.handles[int(mid.read_text())], 4000), 0)
+                    return result
+                try:
+                    args = subprocess.list2cmdline(["-B", str(child), "root"])
+                    with mock.patch.object(host._LaunchTree, "refresh", refresh):
+                        if mode == "foreground":
+                            pipe, pid = host.launch_ue_game(sys.executable, args, mode, wait_pipe_s=5)
+                            self.assertEqual(pid, int((folder / "leaf").read_text()))
+                            self.assertTrue(pipe.endswith("_" + str(pid)))
+                        else:
+                            with self.assertRaisesRegex(host.CaptureError, "unocclude_bottom"):
+                                host.launch_ue_game(sys.executable, args, mode, wait_pipe_s=5)
+                            self.assertTrue((folder / "restored").exists())
+                    self.assertTrue(observed)
+                    self.assertFalse(observed[0].handles)
+                finally:
+                    (folder / "done").touch()
+                    for _ in range(150):
+                        if (folder / "finished").exists():
+                            break
+                        time.sleep(0.02)
+
+    def test_busy_pipe_is_present_and_late_probe_retries(self):
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateNamedPipeW.restype = k.CreateFileW.restype = wintypes.HANDLE
+        pid = os.getpid()
+        prefix = "capture_test_" + uuid.uuid4().hex + "_"
+        pipe = rf"\\.\pipe\{prefix}{pid}"
+        server = k.CreateNamedPipeW(pipe, 3, 6, 1, 65536, 65536, 100, None)
+        self.assertNotEqual(server, host.INVALID_HANDLE_VALUE)
+        self.addCleanup(k.CloseHandle, wintypes.HANDLE(server))
+        client = k.CreateFileW(pipe, 0xC0000000, 0, None, 3, 0, None)
+        self.assertNotEqual(client, host.INVALID_HANDLE_VALUE)
+        self.addCleanup(k.CloseHandle, wintypes.HANDLE(client))
+        self.assertTrue(host._pipe_exists_fast(pipe))
+        self.assertEqual(host._pipe_availability(pipe), "busy")
+        with mock.patch.object(host, "_CAPTURE_PIPE_PREFIX", prefix), \
+             mock.patch.object(host, "_spawn_launch_process", return_value=mock.Mock(pid=pid, **{"poll.return_value": None})), \
+             mock.patch.object(host, "pipe_rpc") as rpc, \
+             mock.patch.object(host._LaunchTree, "refresh", return_value=[pid]):
+            with self.assertRaisesRegex(host.CaptureError, "was busy"):
+                host.launch_ue_game(sys.executable, "", "foreground", wait_pipe_s=.12)
+            rpc.assert_not_called()
+            tree = host._LaunchTree(pid)
+            try:
+                with mock.patch.object(host, "_pipe_availability", side_effect=["busy", "ready"]) as check:
+                    self.assertEqual(host._late_launch_pipe(tree), pipe)
+                    self.assertEqual(check.call_count, 2)
+            finally:
+                tree.close()
+
+    def test_r5_cli_contracts_and_keep_boot_mute(self):
+        # F5-13: reject explicit --pacing realtime + --audio-mode deterministic at preflight.
+        with self.assertRaisesRegex(host.CaptureError, "unsupported_audio_pacing_combination"):
+            host.validate_audio_capture_preconditions(
+                capture_audio=True,
+                audio_mode="deterministic",
+                pacing="realtime",
+                check_live_sessions=False,
+            )
+        # F5-9: host_deadline_reached fails verification unless a legitimate auto-stop completed.
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            out_mp4 = Path(td) / "r5_clip.mp4"
+            out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+            st_trunc = {
+                "ok": True, "recording": False, "state": "completed", "session_id": 7,
+                "stop_reason": "manual_stop", "encoded_frames": 10, "expected_frames": 10,
+                "output_path": str(out_mp4), "host_deadline_reached": True,
+                "ffprobe": {"streams": [{"nb_read_frames": "10"}]},
+            }
+            ok_t, err_t = host._verify_completed_session(st_trunc, 7, str(out_mp4))
+            self.assertFalse(ok_t)
+            self.assertIn("Host wait deadline", err_t)
+            st_trunc["stop_reason"] = "max_frames_reached"
+            ok_c, err_c = host._verify_completed_session(st_trunc, 7, str(out_mp4))
+            self.assertTrue(ok_c, err_c)
+
+            # F5-14: mux branch validates sidecar existence and session_id/backend/ok match.
+            sc_path = Path(td) / "r5_clip.mp4.audio.json"
+            st_mux = {
+                "session_id": 11, "session_audio": True, "pacing_mode": "game_tick",
+                "audio_delivery": "mux", "audio_codec": "aac",
+                "audio": {"ok": True, "backend": "virtual_wasapi", "sidecar_path": str(sc_path)},
+            }
+            with mock.patch.object(host, "_file_has_audio_stream", return_value=True):
+                self.assertFalse(host._verify_session_audio_deliverables(st_mux, str(out_mp4))[0])
+                sc_path.write_text(json.dumps({"ok": True, "session_id": 99, "backend": "virtual_wasapi"}), encoding="utf-8")
+                ok_mm, err_mm = host._verify_session_audio_deliverables(st_mux, str(out_mp4))
+                self.assertFalse(ok_mm)
+                self.assertIn("session_id mismatch", err_mm)
+                sc_path.write_text(json.dumps({"ok": True, "session_id": 11, "backend": "virtual_wasapi"}), encoding="utf-8")
+                self.assertTrue(host._verify_session_audio_deliverables(st_mux, str(out_mp4))[0])
+
+            # F5-10: starting -> draining transition during GT ACK poll proceeds to wait without abort.
+            calls = []
+            def fake_rpc(_pipe, payload, **_kw):
+                calls.append(payload.get("op"))
+                op = payload.get("op")
+                if op == "start":
+                    return {"ok": True, "recording": True, "state": "starting", "session_id": 12, "request_id": payload["request_id"]}
+                if op == "status":
+                    return {"ok": True, "recording": True, "state": "draining", "session_id": 12, "request_id": calls_req[0]}
+                if op == "wait":
+                    return {
+                        "ok": True, "recording": False, "state": "completed", "session_id": 12,
+                        "request_id": calls_req[0], "stop_reason": "max_frames_reached",
+                        "encoded_frames": 1, "expected_frames": 1, "output_path": str(out_mp4),
+                    }
+                return {"ok": True}
+            calls_req = []
+            orig_fake = fake_rpc
+            def track_rpc(pipe, payload, **kw):
+                if payload.get("op") == "start":
+                    calls_req.append(payload["request_id"])
+                return orig_fake(pipe, payload, **kw)
+            with mock.patch.object(host, "resolve_pipe", return_value=(r"\\.\pipe\ue4ss_capture_4455", {"pid": 4455})), \
+                 mock.patch.object(host, "pipe_rpc", side_effect=track_rpc), \
+                 mock.patch.object(host, "probe_video_file", return_value={"streams": [{"nb_read_frames": "1"}]}), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO):
+                rc = host.main(["--pid", "4455", "record", "-o", str(out_mp4), "--max-frames", "1", "--window-mode", "keep"])
+            self.assertEqual(rc, 0)
+            self.assertIn("wait", calls)
+            self.assertNotIn("stop", calls)
+
+        # U3: --keep-boot-mute requires --mute-boot, conflicts with --mute-until-record, and persists snapshot on status.
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertNotEqual(host.main(["--keep-boot-mute", "status"]), 0)
+            self.assertNotEqual(host.main(["--mute-boot", "--keep-boot-mute", "--mute-until-record", "status"]), 0)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            snap_file = host._mute_state_file(4456)
+            self.assertEqual(snap_file.parent, Path(td))
+            def fake_launch(_exe, _args, _mode, **kw):
+                kw["mute_snapshot"][("dev0", "inst0", 4456)] = False
+                return (r"\\.\pipe\ue4ss_capture_4456", 4456)
+            with mock.patch.object(host, "launch_ue_game", side_effect=fake_launch), \
+                 mock.patch.object(host, "pipe_rpc", return_value={"ok": True, "pid": 4456}), \
+                 mock.patch.object(host, "restore_process_audio_mute") as rmute, \
+                 mock.patch("sys.stdout", new_callable=io.StringIO):
+                rc_km = host.main(["--launch-mode", "background", "--exe", sys.executable, "--mute-boot", "--keep-boot-mute", "status"])
+            self.assertEqual(rc_km, 0)
+            rmute.assert_not_called()
+            self.assertTrue(snap_file.is_file())
+
+    def test_r6_start_drain_ack_and_window_sample(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            for phase in ("ack", "window", "push"):
+                for result in ("completed", "failed", "idle", "ok_false", "wrong_id", "wrong_request",
+                               "engine_options_failed", "engine_ack_timeout", "last_error"):
+                    with self.subTest(phase=phase, result=result):
+                        owner = {}
+                        events = []
+                        def rpc(_pipe, req, **kwargs):
+                            op = req["op"]
+                            events.append(op)
+                            if op == "start":
+                                owner.update(session_id=27, request_id=req["request_id"])
+                                return dict(owner, state="starting" if phase == "ack" else "recording", ok=True)
+                            if op == "stop":
+                                self.assertEqual(req["expected_session_id"], 27)
+                                self.assertEqual(req["expected_request_id"], owner["request_id"])
+                                return dict(owner, state="failed", recording=False, ok=False)
+                            if op == "window_ctl":
+                                self.assertEqual(phase, "push")
+                                return dict(ok=True, hwnd=12)
+                            self.assertEqual(op, "status")
+                            if not owner:
+                                return {"pid": 4457, "state": "idle", "ok": True}
+                            count = events[events.index("start"):].count("status")
+                            if phase == "push" and count == 1:
+                                return dict(owner, state="recording", recording=True, ok=True)
+                            if count == (2 if phase == "push" else 1):
+                                reply = dict(owner, state="draining", recording=True, ok=True)
+                                if result.startswith("engine_"):
+                                    reply["stop_reason"] = result
+                                elif result == "last_error":
+                                    reply["last_error"] = "failed handshake"
+                                elif result == "ok_false":
+                                    reply["ok"] = False
+                                return reply
+                            reply = dict(owner, state="completed", ok=True, recording=False, encoded_frames=1)
+                            if result == "wrong_id":
+                                reply["session_id"] += 1
+                            elif result == "wrong_request":
+                                reply["request_id"] = "different"
+                            elif result in ("idle", "failed"):
+                                reply["state"] = result
+                            return reply
+                        def launch(*args, **kwargs):
+                            kwargs["mute_snapshot"][("dev", "a", 4457)] = False
+                            return "mock", 4457
+                        args = ["--launch-mode", "background", "--exe", sys.executable, "--mute-boot",
+                                "start", "-o", str(Path(td) / "one.mp4"), "--max-frames", "1"]
+                        if phase != "ack":
+                            args += ["--window-mode", "unocclude_bottom"]
+                        with mock.patch.object(host, "launch_ue_game", side_effect=launch), \
+                             mock.patch.object(host, "_before_window_rpc", return_value={}), \
+                             mock.patch.object(host, "_push_target_tree_windows_for_unocclude_bottom", return_value={"ok": False}), \
+                             mock.patch.object(host, "_get_foreground_hwnd", return_value=0), \
+                             mock.patch.object(host, "pipe_rpc", side_effect=rpc), \
+                             mock.patch.object(host, "restore_process_audio_mute", side_effect=lambda *a, **k: events.append("restore")):
+                            rc, out, err = self._run_cli(args)
+                        if result == "completed":
+                            self.assertEqual(rc, 0, err)
+                            self.assertEqual(json.loads(out)["state"], "completed")
+                            if phase == "push":
+                                self.assertTrue(json.loads(out)["host_window"]["completed_during_push"])
+                            self.assertNotIn("stop", events)
+                            self.assertTrue(host._mute_state_file(4457).is_file())
+                            host._mute_state_file(4457).unlink()
+                        else:
+                            self.assertEqual(rc, 1, (out, err))
+                            self.assertFalse(host._mute_state_file(4457).exists())
+                            self.assertLess(events.index("stop"), events.index("restore"))
+
+    def test_r6_drain_deadline_and_failed_ack_before_unmute(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            with mock.patch.object(host.time, "monotonic", side_effect=[0, 31]), \
+                 mock.patch.object(host.time, "sleep"), mock.patch.object(host, "pipe_rpc") as rpc:
+                with self.assertRaisesRegex(host.CaptureError, "deadline"):
+                    host._check_start_status("mock", dict(ok=True, session_id=7, request_id="r", state="draining"),
+                                             "r", 7, wait_for_drain=True)
+                rpc.assert_not_called()
+            for command, ack_state in (("start", "draining"), ("record", "draining"), ("start", "starting")):
+                events, owner = [], {}
+                def launch(*args, **kwargs):
+                    kwargs["mute_snapshot"][("dev", "session", 4457)] = False
+                    return "mock", 4457
+                def answer(_pipe, req, **kwargs):
+                    events.append(req["op"])
+                    if req["op"] == "start":
+                        owner.update(session_id=1, request_id=req["request_id"])
+                        return dict(owner, state="starting", ok=True)
+                    if req["op"] == "status" and owner:
+                        self.assertEqual(events[-2], "start")
+                        return dict(owner, state=ack_state, ok=ack_state == "draining", last_error="engine_ack_timeout")
+                    return {"ok": True, "state": "idle"}
+                with mock.patch.object(host, "launch_ue_game", side_effect=launch), \
+                     mock.patch.object(host, "pipe_rpc", side_effect=answer), \
+                     mock.patch.object(host, "restore_process_audio_mute", side_effect=lambda *a, **k: events.append("restore")):
+                    rc, _, err = self._run_cli(["--launch-mode", "background", "--exe", sys.executable, "--mute-until-record",
+                                                command, "-o", str(Path(td) / "one.mp4")])
+                self.assertEqual(rc, 1)
+                self.assertIn("engine_ack_timeout", err)
+                self.assertEqual(events[-2:], ["stop", "restore"])
+
+    def test_r6_video_only_and_sidecar_identity(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(host, "_file_has_audio_stream") as probe:
+            video = str(Path(td) / "clip.mp4")
+            path = Path(video + ".audio.json")
+            for mode in ("wav", "mux", "both"):
+                audio = dict(backend="video_only", tier="video_only", ok=True, output_path="", sidecar_path=str(path),
+                             audio_delivery=mode, tier_reason="video_only_opted_in_on_audio_unavailable")
+                st = dict(session_audio=True, session_id=1, audio_delivery=mode, audio=audio)
+                evidence = dict(audio, session_id=1)
+                path.write_text(json.dumps(evidence), encoding="utf-8")
+                self.assertEqual(host._verify_session_audio_deliverables(st, video), (True, ""))
+                self.assertIs(st["audio_muxed"], False)
+                self.assertFalse(host._verify_session_audio_deliverables(
+                    dict(st, allow_video_only_on_audio_unavailable=False), video)[0])
+                self.assertFalse(host._verify_session_audio_deliverables(dict(st, audio=dict(audio, ok=False)), video)[0])
+                path.unlink()
+                self.assertFalse(host._verify_session_audio_deliverables(st, video)[0])
+            probe.assert_not_called()
+            audio = dict(backend="process_loopback", ok=True, output_path="", sidecar_path=str(path))
+            st = dict(session_audio=True, session_id=1, audio_delivery="mux", audio=audio)
+            evidence = dict(audio, session_id=1, audio_delivery="mux")
+            probe.return_value = True
+            for key, bad in (("session_id", True), ("session_id", 1.0), ("session_id", 2), ("backend", ""),
+                             ("backend", "video_only"), ("backend", None), ("ok", 0), ("ok", False),
+                             ("output_path", "old.wav"), ("output_path", None), ("audio_delivery", "wav")):
+                with self.subTest(key=key, bad=bad):
+                    path.write_text(json.dumps({**evidence, key: bad}), encoding="utf-8")
+                    ok, msg = host._verify_session_audio_deliverables(st, video)
+                    self.assertFalse(ok)
+                    self.assertIn(key, msg)
+            for valid in (evidence, {"ok": True}):
+                path.write_text(json.dumps(valid), encoding="utf-8")
+                self.assertTrue(host._verify_session_audio_deliverables(st, video)[0])
+
+    def test_r6_keep_boot_mute_dispatch_and_rpc_contract(self):
+        keep = ["--mute-boot", "--keep-boot-mute"]
+        with mock.patch.object(host, "run_doctor") as doctor, mock.patch.object(host, "resolve_pipe") as resolve, \
+             mock.patch.object(host, "query_process_audio_mute") as query:
+            for cmd in (["doctor"], ["mute-process"], ["record", "-o", "one.mp4"], ["stop"], ["wait"]):
+                rc, out, err = self._run_cli(["--pid", "4458", *keep, *cmd])
+                self.assertEqual((rc, out), (1, ""))
+                self.assertIn("--keep-boot-mute", err)
+            doctor.assert_not_called()
+            resolve.assert_not_called()
+            query.assert_not_called()
+
+        def launch(*args, **kwargs):
+            kwargs["mute_snapshot"][("dev", "boot", 4458)] = False
+            return "mock", 4458
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}), \
+             mock.patch.object(host, "launch_ue_game", side_effect=launch):
+            for cmd in ("status", "probe"):
+                argv = ["--launch-mode", "background", "--exe", sys.executable, *keep, cmd]
+                for reply in ({"ok": False, "state": "failed"}, {"ok": 1}, {}, host.CaptureError("pipe closed")):
+                    with mock.patch.object(host, "pipe_rpc", side_effect=[reply]), \
+                         mock.patch.object(host, "restore_process_audio_mute") as restore:
+                        rc, out, err = self._run_cli(argv)
+                    if isinstance(reply, Exception):
+                        self.assertEqual(rc, 1)
+                    else:
+                        self.assertEqual(rc, 0, err)
+                        self.assertEqual(json.loads(out), reply)
+                    restore.assert_called_once_with({("dev", "boot", 4458): False}, root_pid=4458)
+                    self.assertFalse(host._mute_state_file(4458).exists())
+
+    def test_r6_idle_failure_preserves_prior_mute(self):
+        pid = 4459
+        old, late = ("dev", "old", pid), ("dev", "late", pid)
+        backend = _FakeWasapiBackend([
+            dict(device_id="dev", session_instance_id=k[1], pid=pid, muted=(k == old)) for k in (old, late)
+        ])
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}), \
+             mock.patch.object(host, "_DEFAULT_WASAPI_BACKEND", backend), \
+             mock.patch.object(host, "_process_tree", return_value=[pid]):
+            path = host._save_mute_snapshot_file(pid, {old: False})
+            original = path.read_bytes()
+            def answer(_pipe, req, **kwargs):
+                if req["op"] == "status":
+                    return dict(pid=pid, state="idle", ok=True)
+                self.assertEqual(req["op"], "start")
+                self.assertTrue(all(s["muted"] for s in backend.sessions))
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            args = ["--pid", str(pid), "--mute-boot", "--keep-boot-mute", "start", "-o", str(Path(td) / "one.mp4")]
+            exc = host.CaptureError("not sent")
+            exc.rpc_sent = False
+            with mock.patch.object(host, "pipe_rpc", side_effect=answer):
+                for result in (dict(ok=False, error="rejected"), exc):
+                    rc, _, err = self._run_cli(args)
+                    self.assertEqual(rc, 1, err)
+                    self.assertEqual([s["muted"] for s in backend.sessions], [True, False])
+                    self.assertEqual(path.read_bytes(), original)
+                result = dict(ok=True, state="recording", session_id=8)
+                rc, _, err = self._run_cli(args)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(host._load_mute_snapshot_file(pid), {old: False, late: False})
+
+    def test_r6_mute_state_cross_process_merge_and_atomic_replace(self):
+        pid = os.getpid()
+        old, late = ("dev", "old", pid), ("dev", "late", pid)
+        child = textwrap.dedent("""
+            import sys
+            sys.path.insert(0, "host")
+            import uecap_agent as host
+            pid = int(sys.argv[1])
+            print("ready", flush=True)
+            host._save_mute_snapshot_file(pid, {("dev", "old", pid): True, ("dev", "late", pid): False})
+        """)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            path = host._save_mute_snapshot_file(pid, {old: False})
+            with host._mute_state_lock(pid):
+                proc = subprocess.Popen([sys.executable, "-B", "-c", child, str(pid)], cwd=REPO_ROOT,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertEqual(proc.stdout.readline().strip(), "ready")
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    proc.wait(timeout=.1)
+            _, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(host._load_mute_snapshot_file(pid), {old: False, late: False})
+            original = path.read_bytes()
+            with mock.patch.object(host.os, "replace", side_effect=OSError("locked")), \
+                 self.assertRaises(host.CaptureError):
+                host._save_mute_snapshot_file(pid, {("dev", "third", pid): True})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(Path(td).iterdir()), [path])
+            with host._mute_state_lock(pid):
+                host._forget_restored_mute_locked(pid, {old: False})
+            self.assertEqual(host._load_mute_snapshot_file(pid), {late: False})
+
+    def test_r6_mute_process_and_terminal_restore(self):
+        pid = 4460
+        prefix = ["--pid", str(pid)]
+        backend = _FakeWasapiBackend([
+            dict(device_id="dev", session_instance_id=str(i), pid=pid, muted=bool(i)) for i in range(2)
+        ])
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}), \
+             mock.patch.object(host, "_DEFAULT_WASAPI_BACKEND", backend), \
+             mock.patch.object(host, "_process_tree", return_value=[pid]), \
+             mock.patch.object(host, "pipe_rpc", side_effect=lambda *a, **kw: dict(
+                 ok=True, pid=pid, state="completed", recording=False, encoded_frames=1)):
+            for restore in (["mute-process", "--mode", "restore"], ["stop", "--restore-mute"], ["wait", "--restore-mute"]):
+                for _ in range(2):
+                    rc, _, err = self._run_cli([*prefix, "mute-process", "--mode", "mute"])
+                    self.assertEqual(rc, 0, err)
+                self.assertTrue(all(s["muted"] for s in backend.sessions))
+                rc, _, err = self._run_cli([*prefix, *restore])
+                self.assertEqual(rc, 0, err)
+                self.assertEqual([s["muted"] for s in backend.sessions], [False, True])
+                self.assertFalse(host._mute_state_file(pid).exists())
+
+
+    def test_r7_guarded_stop_never_restores_foreign_session(self):
+        with mock.patch.object(host, "pipe_rpc", return_value=dict(
+            ok=False, owner_mismatch=True, session_id=8, request_id="new", state="completed"
+        )) as rpc, mock.patch.object(host, "_finish_window_restore") as restore:
+            rc, _, err = self._run_cli(["--pid", str(os.getpid()), "stop", "--expected-session-id", "7",
+                                        "--expected-request-id", "original"])
+            self.assertEqual(rc, 1)
+            self.assertTrue(json.loads(err)["owner_mismatch"])
+            self.assertEqual(rpc.call_args.args[1], dict(op="stop", timeout_ms=30000,
+                                                         expected_session_id=7, expected_request_id="original"))
+            restore.assert_not_called()
+
+    def test_r7_late_mute_baseline_and_newer_claim(self):
+        pid = os.getpid()
+        key = ("dev", "late", pid)
+        backend = _FakeWasapiBackend([dict(device_id=key[0], session_instance_id=key[1], pid=pid, muted=False)])
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}), \
+             mock.patch.object(host, "_DEFAULT_WASAPI_BACKEND", backend), \
+             mock.patch.object(host, "_process_tree", return_value=[pid]):
+            def rpc(_, req, **kwargs):
+                if req["op"] == "status":
+                    return dict(ok=True, state="idle", pid=pid)
+                self.assertEqual(req["op"], "start")
+                self.assertTrue(backend.sessions[0]["muted"])
+                self.assertIs(host._load_mute_snapshot_file(pid)[key], False)
+                old = {}
+                with host._mute_state_lock(pid):
+                    consumed = host._read_mute_snapshot_locked(pid, old)
+                host._change_saved_mute(pid, True)
+                with host._mute_state_lock(pid):
+                    host._forget_restored_mute_locked(pid, consumed, old)
+                self.assertEqual(host._load_mute_snapshot_file(pid), {key: False})
+                return dict(ok=success, session_id=7, request_id=req["request_id"], state="recording")
+            with mock.patch.object(host, "pipe_rpc", side_effect=rpc):
+                for success in (True, False):
+                    rc, _, err = self._run_cli(["--pid", str(pid), "--mute-boot", "--keep-boot-mute",
+                                               "start", "-o", str(Path(td) / "clip.mp4")])
+                    self.assertEqual(rc, 0 if success else 1, err)
+                    self.assertTrue(backend.sessions[0]["muted"])
+                    host._restore_saved_mute(pid)
+                    self.assertFalse(backend.sessions[0]["muted"])
+
+    def test_r7_pause_before_precheck_and_through_split_capture(self):
+        pid = os.getpid()
+        backend = _FakeWasapiBackend([dict(device_id="dev", session_instance_id="late", pid=pid, muted=False)])
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}), \
+             mock.patch.object(host, "_DEFAULT_WASAPI_BACKEND", backend), \
+             mock.patch.object(host, "_process_tree", return_value=[pid]), \
+             mock.patch.object(host, "_query_process_cmdline_checked", return_value=("", "fixture", True)):
+            host._change_saved_mute(pid, True)
+            state = dict(ok=True, pid=pid, state="idle")
+            def rpc(_, req, **kwargs):
+                if req["op"] == "start":
+                    self.assertFalse(backend.sessions[0]["muted"])
+                    # A real second CLI must see the lease while start has yet to ACK.
+                    poll = subprocess.run([sys.executable, "-B", "host/uecap_agent.py", "--pid", str(pid),
+                                           "mute-process", "--mode", "mute"], cwd=REPO_ROOT, timeout=8,
+                                          creationflags=subprocess.CREATE_NO_WINDOW, text=True, capture_output=True)
+                    self.assertEqual(poll.returncode, 0, poll.stderr)
+                    self.assertTrue(json.loads(poll.stdout)["skipped_audio_capture_active"])
+                    state.update(state="recording", session_id=7, request_id=req["request_id"], recording=True)
+                return dict(state)
+            with mock.patch.object(host, "pipe_rpc", side_effect=rpc):
+                rc, _, err = self._run_cli(["--pid", str(pid), "--mute-until-record", "start", "-o",
+                                           str(Path(td) / "a.mp4"), "--capture-audio", "--audio-mode", "realtime"])
+                self.assertEqual(rc, 0, err)
+                self.assertFalse(host._mute_state_file(pid).exists())
+                self.assertIsNone(host._change_saved_mute(pid, True))
+                self.assertFalse(backend.sessions[0]["muted"])
+                state.update(state="completed", recording=False)
+                self.assertTrue(host._change_saved_mute(pid, True))
+                self.assertFalse(host._pause_file(pid).exists())
+                self.assertTrue(backend.sessions[0]["muted"])
+                host._restore_saved_mute(pid)
+                self.assertFalse(backend.sessions[0]["muted"])
+                with host._mute_state_lock(pid):
+                    host._set_pause_locked(pid, "dead", {"owner": pid, "created": -1})
+                self.assertTrue(host._change_saved_mute(pid, True))
+                self.assertFalse(host._pause_file(pid).exists())
+
+    def test_r7_wait_retires_only_its_own_pause(self):
+        pid = os.getpid()
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            with host._mute_state_lock(pid):
+                for sid in (7, 8):
+                    host._set_pause_locked(pid, str(sid), dict(owner=pid, session_id=sid, request_id=str(sid)))
+            terminal = dict(ok=True, session_id=7, request_id="7", state="completed", recording=False, encoded_frames=1)
+            with mock.patch.object(host, "pipe_rpc", return_value=terminal):
+                rc, _, err = self._run_cli(["--pid", str(pid), "wait"])
+                self.assertEqual(rc, 0, err)
+            with host._mute_state_lock(pid):
+                self.assertEqual(set(host._pauses_locked(pid)), {"8"})
+            host._retire_audio_pause(pid, dict(terminal, session_id=8, request_id="8"))
+            self.assertFalse(host._pause_file(pid).exists())
+
+    def test_r7_explicit_mix_verifies_master_and_tracks(self):
+        with tempfile.TemporaryDirectory() as td:
+            master = Path(td) / "master.wav"
+            paths = [Path(td) / f"part{i}.wav" for i in range(2)]
+            for part in paths:
+                part.write_bytes(bytes(128))
+            audio = dict(ok=True, explicit_mix_generated=True, output_path=str(master),
+                         tracks=[dict(wav_path=str(path)) for path in paths + paths])
+            for mode in ("wav", "both"):
+                st = dict(session_audio=True, audio_delivery=mode, audio=audio)
+                with mock.patch.object(host, "_file_has_audio_stream", return_value=True) as probe:
+                    self.assertFalse(host._verify_session_audio_deliverables(st, "clip.mp4")[0])
+                    master.write_bytes(bytes(128))
+                    probe.reset_mock()
+                    self.assertTrue(host._verify_session_audio_deliverables(st, "clip.mp4")[0])
+                    self.assertEqual(probe.call_count, 4)
+                    master.unlink()
 
 
 if __name__ == "__main__":

@@ -157,6 +157,7 @@ void EngineGtController::Attach(IEngineReflectionApi* refl, ICaptureHostSink* si
 
 void EngineGtController::Detach(IEngineReflectionApi* expectedOwner) {
     if (expectedOwner && m_refl != expectedOwner) return;
+    m_frameContext = {};
     m_refl = nullptr;
     m_sink = nullptr;
 }
@@ -227,6 +228,7 @@ void EngineGtController::OnReflectionDetaching(IEngineReflectionApi* expectedOwn
                 ++it;
             }
         }
+        m_hasQueuedWorkAtomic.store(!m_workQueue.empty(), std::memory_order_release);
     }
     ResetPendingHandshakeState();
     m_lastStampKind     = StampKind::None;
@@ -235,6 +237,7 @@ void EngineGtController::OnReflectionDetaching(IEngineReflectionApi* expectedOwn
     m_lastStampWorld    = WeakObjectHandle{};
     m_worldTravelAnchor = false;
     m_lastObservedWorld = WeakObjectHandle{};
+    m_frameContext = {};
     m_refl              = nullptr;
     SyncAtomicFlags();
 }
@@ -287,6 +290,7 @@ void EngineGtController::ResetAllState() {
     {
         std::lock_guard lock(m_queueMu);
         m_workQueue.clear();
+        m_hasQueuedWorkAtomic.store(false, std::memory_order_release);
         oldSigs.swap(m_restoreSignals);
     }
     for (const auto& sig : oldSigs) {
@@ -308,6 +312,7 @@ void EngineGtController::ResetAllState() {
     m_lastStepClockSec   = -1000.0;
     m_worldGen           = 1;
     m_lastObservedWorld  = WeakObjectHandle{};
+    m_frameContext = {};
     if (m_gtOpDepth == 0) {
         m_deferredExitRestorePending = false;
         m_unloadAbortCurrentGtOp     = false;
@@ -360,6 +365,7 @@ void EngineGtController::EnqueueWork(GtWorkItem item) {
     {
         std::lock_guard lock(m_queueMu);
         m_workQueue.push_back(std::move(item));
+        m_hasQueuedWorkAtomic.store(true, std::memory_order_release);
     }
     // Signal GT-exclusive immediate drain atomically without touching `m_lastStepClockSec` off-GT!
     m_forceImmediateDrain.store(true, std::memory_order_release);
@@ -374,6 +380,7 @@ void EngineGtController::ClearPendingWorkForSession(uint64_t sessionId) {
             ++it;
         }
     }
+    m_hasQueuedWorkAtomic.store(!m_workQueue.empty(), std::memory_order_release);
 }
 
 bool EngineGtController::HasLiveWorld(void* obj) {
@@ -393,6 +400,7 @@ void EngineGtController::ResolveEngineAndController(void*& outGe, void*& outWorl
 
     void* gps = m_refl->FindGameplayStaticsCdo();
 
+    void* activeGi = nullptr;
     auto gis = m_refl->FindAllGameInstances();
     for (void* gi : gis) {
         if (!m_refl->IsValidObject(gi)) continue;
@@ -409,6 +417,7 @@ void EngineGtController::ResolveEngineAndController(void*& outGe, void*& outWorl
         }
         if (m_refl->IsValidObject(pc)) {
             outActivePc = pc;
+            activeGi = gi;
             break;
         }
     }
@@ -430,6 +439,16 @@ void EngineGtController::ResolveEngineAndController(void*& outGe, void*& outWorl
         outWorldCtx = outActivePc;
     } else if (!HasLiveWorld(outWorldCtx)) {
         outWorldCtx = nullptr;
+    }
+
+    // A live PersistentLevel PC is also a valid fallback on hosts without a
+    // discoverable GameInstance. Do not cache a missing controller.
+    m_frameContext = {};
+    if (outGe && outActivePc && outWorldCtx == outActivePc) {
+        m_frameContext.engine = m_refl->MakeWeak(outGe);
+        if (activeGi) m_frameContext.instance = m_refl->MakeWeak(activeGi);
+        m_frameContext.worldCtx = m_refl->MakeWeak(outWorldCtx);
+        m_frameContext.activePc = m_frameContext.worldCtx;
     }
 
     // Track active UWorld identity via serial-validated WeakObjectHandle (never dereferencing GC-freed UWorld*!).
@@ -529,6 +548,46 @@ bool EngineGtController::IsLiveVramHeadroomTight(const LiveCaptureStatusSnapshot
     const double pixels     = ParseTargetResPixels(st, setResCmd);
     const double reserveMib = ComputeVramReserveMib(st.vramBudgetMib, pixels);
     return (st.vramUsageMib + reserveMib >= st.vramBudgetMib);
+}
+
+bool EngineGtController::ShouldEnforceFrameGenOff(const ParsedEngineOptions& opts) {
+    return (opts.hasProfile && (!opts.hasDisableFrameGen || opts.disableFrameGen)) ||
+           (opts.hasDisableFrameGen && opts.disableFrameGen);
+}
+
+bool EngineGtController::ValidateStaticOptions(const ParsedEngineOptions& opts, std::string& outErr) {
+    if (opts.deterministicAudio) {
+        const std::string srLow = ToLowerAscii(opts.superRealtime);
+        if ((opts.hasExplicitSuperRealtimeMult && opts.superRealtimeMult > 1.0 + 1e-9) ||
+            srLow == "on" || srLow == "true" || srLow == "force")
+        {
+            outErr = "deterministic_audio_conflicts_with_super_realtime_dilation";
+            return false;
+        }
+    }
+    if (ShouldEnforceFrameGenOff(opts)) {
+        for (const auto& [cname, rawVal] : opts.cvars) {
+            if (IsFrameGenCvar(cname) && std::fabs(rawVal) > 0.001) {
+                outErr = "conflicting_frame_gen_cvar:" + cname;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool EngineGtController::ValidateOptionsJson(const std::string& json, std::string* outErr) {
+    ParsedEngineOptions opts{};
+    if (!ParseOptionsJson(json, opts)) {
+        if (outErr) *outErr = "invalid_engine_options_json";
+        return false;
+    }
+    std::string err;
+    if (!ValidateStaticOptions(opts, err)) {
+        if (outErr) *outErr = std::move(err);
+        return false;
+    }
+    return true;
 }
 
 bool EngineGtController::ParseOptionsJson(const std::string& json, ParsedEngineOptions& o) {
@@ -714,14 +773,10 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
     const LiveCaptureStatusSnapshot st = m_sink->QueryLiveStatus();
 
     double requestedMult = (opts.superRealtimeMult > 0.0) ? opts.superRealtimeMult : 1.0;
+    if (!ValidateStaticOptions(opts, outErr)) {
+        return false;
+    }
     if (opts.deterministicAudio) {
-        const std::string srLow = ToLowerAscii(opts.superRealtime);
-        if ((opts.hasExplicitSuperRealtimeMult && opts.superRealtimeMult > 1.0 + 1e-9) ||
-            srLow == "on" || srLow == "true" || srLow == "force")
-        {
-            outErr = "deterministic_audio_conflicts_with_super_realtime_dilation";
-            return false;
-        }
         // Automatically clamp profile default `super_realtime: "auto"` to 1.0x so deterministic audio stays 1:1!
         requestedMult = 1.0;
     } else if (opts.superRealtime == "auto" && requestedMult <= 1.0 && opts.hasProfile) {
@@ -833,9 +888,7 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
     const bool callerHasExplicitIdleWhenNotFg =
         (opts.cvars.find("t.IdleWhenNotForeground") != opts.cvars.end()) ||
         (opts.optionalCvars.find("t.IdleWhenNotForeground") != opts.optionalCvars.end());
-    const bool enforceFrameGenOff =
-        (opts.hasProfile && (!opts.hasDisableFrameGen || opts.disableFrameGen)) ||
-        (opts.hasDisableFrameGen && opts.disableFrameGen);
+    const bool enforceFrameGenOff = ShouldEnforceFrameGenOff(opts);
 
     bool pushedIdleWhenNotFg = false;
     if (opts.deterministicAudio) {
@@ -862,10 +915,12 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
         }
         pushCvar("r.Streaming.FullyLoadUsedTextures", 0, true, true, true);
         pushCvar("r.Streaming.LimitPoolSizeToVRAM", 1, true, true, true);
-        pushCvar("r.Streamline.DLSSG.Enable", 0, true, false, false);
-        pushCvar("r.NGX.DLSSG.Enable", 0, true, false, false);
-        pushCvar("r.FidelityFX.FI.Enabled", 0, true, false, false);
-        pushCvar("r.XeFG.Enabled", 0, true, false, false);
+        if (enforceFrameGenOff) {
+            pushCvar("r.Streamline.DLSSG.Enable", 0, true, false, false);
+            pushCvar("r.NGX.DLSSG.Enable", 0, true, false, false);
+            pushCvar("r.FidelityFX.FI.Enabled", 0, true, false, false);
+            pushCvar("r.XeFG.Enabled", 0, true, false, false);
+        }
 
         if (opts.profile == "agent_fast") {
             pushCvar("r.SkeletalMeshLODBias", 0, false, false, false);
@@ -925,7 +980,7 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
     if (opts.hasVsync)            pushCvar("r.VSync", opts.vsync, false, false, false);
     if (opts.hasMaxFps)           pushCvar("t.MaxFPS", opts.maxFps, false, false, false);
     if (opts.hasUnfocusedFpsLimit)pushCvar("t.UnfocusedFrameRateLimit", opts.unfocusedFpsLimit, false, false, false);
-    if (opts.hasDisableFrameGen && opts.disableFrameGen) {
+    if (!opts.hasProfile && enforceFrameGenOff) {
         pushCvar("r.Streamline.DLSSG.Enable", 0, true, false, false);
         pushCvar("r.NGX.DLSSG.Enable", 0, true, false, false);
         pushCvar("r.FidelityFX.FI.Enabled", 0, true, false, false);
@@ -933,13 +988,8 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
     }
     if (opts.hasScreenPercentage) pushCvar("r.ScreenPercentage", opts.screenPercentage, false, false, false);
 
-    if (enforceFrameGenOff) {
-        for (const auto& [cname, rawVal] : opts.cvars) {
-            if (IsFrameGenCvar(cname) && std::fabs(rawVal) > 0.001) {
-                outErr = "conflicting_frame_gen_cvar:" + cname;
-                return false;
-            }
-        }
+    if (enforceFrameGenOff && !ValidateStaticOptions(opts, outErr)) {
+        return false;
     }
 
     for (const auto& [cname, rawVal] : opts.cvars) {
@@ -1638,7 +1688,14 @@ bool EngineGtController::RestoreEngineStateSyncOnGameThread() {
     return done;
 }
 
-bool EngineGtController::QueryWorldFrameStamp(double& outStamp, StampKind& outKind, WeakObjectHandle& outWorldHandle) {
+std::optional<int64_t> EngineGtController::ReadEngineFrameCount() {
+    void* ksl = m_refl->FindKismetSystemLibraryCdo();
+    if (!m_refl->IsValidObject(ksl)) return std::nullopt;
+    return m_refl->GetEngineFrameCount(ksl);
+}
+
+bool EngineGtController::QueryWorldFrameStamp(double& outStamp, StampKind& outKind, WeakObjectHandle& outWorldHandle,
+                                              bool useCache, const std::optional<int64_t>* sampledFrame, double nowClockSec) {
     outStamp       = 0.0;
     outKind        = StampKind::None;
     outWorldHandle = WeakObjectHandle{};
@@ -1647,18 +1704,44 @@ bool EngineGtController::QueryWorldFrameStamp(double& outStamp, StampKind& outKi
     void* ge = nullptr;
     void* worldCtx = nullptr;
     void* activePc = nullptr;
-    ResolveEngineAndController(ge, worldCtx, activePc);
-    if (!HasLiveWorld(worldCtx)) return false;
-
-    // Prefer process-global GFrameCounter (UKismetSystemLibrary::GetFrameCount): monotonic across map travel!
-    void* ksl = m_refl->FindKismetSystemLibraryCdo();
-    if (m_refl->IsValidObject(ksl)) {
-        auto fc = m_refl->GetEngineFrameCount(ksl);
-        if (fc.has_value()) {
-            outStamp = static_cast<double>(*fc);
-            outKind  = StampKind::EngineFrame;
-            return true;
+    if (useCache && !m_frameContext.activePc.IsNull()) {
+        ge = m_refl->ResolveWeak(m_frameContext.engine);
+        const bool hasInstance = !m_frameContext.instance.IsNull();
+        void* gi = hasInstance ? m_refl->ResolveWeak(m_frameContext.instance) : nullptr;
+        activePc = m_refl->ResolveWeak(m_frameContext.activePc);
+        void* ctx = m_refl->ResolveWeak(m_frameContext.worldCtx);
+        if (m_refl->IsValidObject(ge) && ctx == activePc && HasLiveWorld(ctx) &&
+            (!hasInstance || (m_refl->IsValidObject(gi) && m_refl->GetLocalPlayer0Controller(gi) == activePc))) {
+            void* w = m_refl->GetWorldOf(ctx);
+            if (w && (!hasInstance || w == m_refl->GetWorldOf(gi)) && w == m_refl->ResolveWeak(m_lastObservedWorld)) {
+                worldCtx = ctx;
+            }
         }
+    }
+    if (useCache && !worldCtx && nowClockSec < m_frameContext.retryAfter &&
+        !m_frameContext.stampOnlyCtx.IsNull()) {
+        void* ctx = m_refl->ResolveWeak(m_frameContext.stampOnlyCtx);
+        if (HasLiveWorld(ctx) && m_refl->GetWorldOf(ctx) == m_refl->ResolveWeak(m_lastObservedWorld))
+            worldCtx = ctx;
+    }
+    if (!worldCtx) {
+        ResolveEngineAndController(ge, worldCtx, activePc);
+        if (!HasLiveWorld(worldCtx)) {
+            m_frameContext.retryAfter = nowClockSec + 0.05;
+            m_frameContext.missingFrame = sampledFrame ? *sampledFrame : ReadEngineFrameCount();
+            return false;
+        }
+        if (!activePc) {
+            m_frameContext.stampOnlyCtx = m_refl->MakeWeak(worldCtx);
+            m_frameContext.retryAfter = nowClockSec + 0.05;
+        }
+    }
+
+    const auto fc = sampledFrame ? *sampledFrame : ReadEngineFrameCount();
+    if (fc) {
+        outStamp = static_cast<double>(*fc);
+        outKind = StampKind::EngineFrame;
+        return true;
     }
 
     void* curW = m_refl->GetWorldOf(worldCtx);
@@ -1744,6 +1827,7 @@ void EngineGtController::ProcessQueuedWork(bool allowVerify) {
             if (m_workQueue.empty()) break;
             work = std::move(m_workQueue.front());
             m_workQueue.pop_front();
+            m_hasQueuedWorkAtomic.store(!m_workQueue.empty(), std::memory_order_release);
         }
 
         if (work.action == GtWorkItem::Action::Restore) {
@@ -1878,12 +1962,42 @@ void EngineGtController::DispatchGtTick(bool isNewFrame) {
 bool EngineGtController::OnGameThreadCallback(bool authoritativeFrameTick, double nowClockSec) {
     if (!m_refl || !m_sink) return false;
     ScopedGtOpDepth opGuard(*this);
+    const bool forceDrain = m_forceImmediateDrain.exchange(false, std::memory_order_acq_rel);
+    const bool urgent = forceDrain || m_hasQueuedWorkAtomic.load(std::memory_order_acquire);
+    const bool fullResolve = urgent || m_hasDeferredRestore || m_hasPendingApply || m_hasPendingVerify;
+    if (authoritativeFrameTick && !fullResolve && !m_hasSavedState && !m_sink->HasActiveCaptureSession())
+    {
+        // Idle authoritative EngineTick/ViewportTick: skip UE4SS reflection scans while keeping `game_ticks` live.
+        m_lastStampKind     = StampKind::None;
+        m_hasLastStamp      = false;
+        m_lastStamp         = 0.0;
+        m_lastStampWorld    = WeakObjectHandle{};
+        m_worldTravelAnchor = false;
+        m_lastStepClockSec  = nowClockSec;
+        m_sink->NotifyGameTick();
+        return true;
+    }
     double stamp = 0.0;
     StampKind kind = StampKind::None;
     WeakObjectHandle worldHandle{};
-    const bool forceDrain = m_forceImmediateDrain.exchange(false, std::memory_order_acq_rel);
 
-    if (QueryWorldFrameStamp(stamp, kind, worldHandle)) {
+    // A duplicate PE needs only the global stamp. Preserve first-sample anchoring,
+    // the frozen-clock safety drain and full world validation on every advance.
+    const bool drainDue = m_lastStepClockSec < 0.0 || nowClockSec - m_lastStepClockSec >= 0.25;
+    const bool missing = m_frameContext.retryAfter > nowClockSec &&
+                         m_frameContext.stampOnlyCtx.IsNull() && m_frameContext.activePc.IsNull();
+    const bool sampleFirst = !authoritativeFrameTick && !urgent && !drainDue &&
+                             (missing || (m_hasLastStamp && m_lastStampKind == StampKind::EngineFrame));
+    std::optional<int64_t> sampled;
+    if (sampleFirst) {
+        sampled = ReadEngineFrameCount();
+        if (missing && sampled == m_frameContext.missingFrame) return false;
+        if (sampled && m_hasLastStamp && m_lastStampKind == StampKind::EngineFrame &&
+            static_cast<double>(*sampled) == m_lastStamp) return false;
+    }
+    // Apply/Verify/Restore independently rediscover their targets when actually dispatched.
+    const bool useCache = authoritativeFrameTick ? !fullResolve : !urgent && !drainDue;
+    if (QueryWorldFrameStamp(stamp, kind, worldHandle, useCache, sampleFirst ? &sampled : nullptr, nowClockSec)) {
         if (EvaluateFrameStampAdvance(stamp, kind, worldHandle, authoritativeFrameTick)) {
             m_lastStepClockSec = nowClockSec;
             DispatchGtTick(true);

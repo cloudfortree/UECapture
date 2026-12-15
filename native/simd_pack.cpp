@@ -705,23 +705,25 @@ size_t PackAndAnalyzeFrame(
         // Resample / bit-depth adapt semi-planar source into `dstFormat` (`NV12` or `P010LE`) if dimensions changed!
         if (dstFormat == OutputPixFmt::NV12 || dstFormat == OutputPixFmt::P010LE) {
             const bool out10 = (dstFormat == OutputPixFmt::P010LE);
+            // Use ITU-R BT.709/BT.2020 bit-depth scaling (10-bit = 8-bit * 4) so limited-range
+            // endpoints map cleanly (64<->16, 512<->128, 940<->235, 960<->240).
             auto readSrcY = [&](uint32_t x, uint32_t y) -> float {
-                if (!srcIs10) return srcPtr[static_cast<size_t>(y) * evenSrcW + x] * (1.0f / 255.0f);
+                if (!srcIs10) return static_cast<float>(srcPtr[static_cast<size_t>(y) * evenSrcW + x]);
                 const uint16_t* p16 = reinterpret_cast<const uint16_t*>(srcPtr);
-                return (p16[static_cast<size_t>(y) * evenSrcW + x] >> 6) * (1.0f / 1023.0f);
+                return static_cast<float>(p16[static_cast<size_t>(y) * evenSrcW + x] >> 6) * 0.25f;
             };
             auto readSrcUV = [&](uint32_t cx, uint32_t cy, float& u, float& v) {
                 const uint32_t uvW = evenSrcW / 2u;
                 if (!srcIs10) {
                     const uint8_t* uvBase = srcPtr + static_cast<size_t>(evenSrcW) * evenSrcH;
                     size_t idx = (static_cast<size_t>(cy) * uvW + cx) * 2u;
-                    u = uvBase[idx + 0] * (1.0f / 255.0f);
-                    v = uvBase[idx + 1] * (1.0f / 255.0f);
+                    u = static_cast<float>(uvBase[idx + 0]);
+                    v = static_cast<float>(uvBase[idx + 1]);
                 } else {
                     const uint16_t* uvBase = reinterpret_cast<const uint16_t*>(srcPtr) + static_cast<size_t>(evenSrcW) * evenSrcH;
                     size_t idx = (static_cast<size_t>(cy) * uvW + cx) * 2u;
-                    u = (uvBase[idx + 0] >> 6) * (1.0f / 1023.0f);
-                    v = (uvBase[idx + 1] >> 6) * (1.0f / 1023.0f);
+                    u = static_cast<float>(uvBase[idx + 0] >> 6) * 0.25f;
+                    v = static_cast<float>(uvBase[idx + 1] >> 6) * 0.25f;
                 }
             };
 
@@ -736,10 +738,10 @@ size_t PackAndAnalyzeFrame(
                     float yv = (1 - wx) * (1 - wy) * readSrcY(x0, y0) + wx * (1 - wy) * readSrcY(x1, y0) +
                                (1 - wx) * wy       * readSrcY(x0, y1) + wx * wy       * readSrcY(x1, y1);
                     if (!out10) {
-                        dstBuf[static_cast<size_t>(dy) * outW + dx] = static_cast<uint8_t>( std::clamp(yv * 255.0f + 0.5f, 0.0f, 255.0f) );
+                        dstBuf[static_cast<size_t>(dy) * outW + dx] = static_cast<uint8_t>(std::clamp(yv + 0.5f, 0.0f, 255.0f));
                     } else {
                         reinterpret_cast<uint16_t*>(dstBuf)[static_cast<size_t>(dy) * outW + dx] =
-                            static_cast<uint16_t>(static_cast<uint32_t>(std::clamp(yv * 1023.0f + 0.5f, 0.0f, 1023.0f)) << 6);
+                            static_cast<uint16_t>(static_cast<uint32_t>(std::clamp(yv * 4.0f + 0.5f, 0.0f, 1023.0f)) << 6);
                     }
                 }
             }
@@ -749,16 +751,16 @@ size_t PackAndAnalyzeFrame(
                 uint32_t sy = std::min(srcUvH - 1u, (cy * srcUvH) / outUvH);
                 for (uint32_t cx = 0; cx < outUvW; ++cx) {
                     uint32_t sx = std::min(srcUvW - 1u, (cx * srcUvW) / outUvW);
-                    float u = 0.5f, v = 0.5f;
+                    float u = 128.0f, v = 128.0f;
                     readSrcUV(sx, sy, u, v);
                     if (!out10) {
                         uint8_t* uvDst = dstBuf + static_cast<size_t>(outW) * outH + (static_cast<size_t>(cy) * outUvW + cx) * 2u;
-                        uvDst[0] = static_cast<uint8_t>(std::clamp(u * 255.0f + 0.5f, 0.0f, 255.0f));
-                        uvDst[1] = static_cast<uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+                        uvDst[0] = static_cast<uint8_t>(std::clamp(u + 0.5f, 0.0f, 255.0f));
+                        uvDst[1] = static_cast<uint8_t>(std::clamp(v + 0.5f, 0.0f, 255.0f));
                     } else {
                         uint16_t* uvDst = reinterpret_cast<uint16_t*>(dstBuf) + static_cast<size_t>(outW) * outH + (static_cast<size_t>(cy) * outUvW + cx) * 2u;
-                        uvDst[0] = static_cast<uint16_t>(static_cast<uint32_t>(std::clamp(u * 1023.0f + 0.5f, 0.0f, 1023.0f)) << 6);
-                        uvDst[1] = static_cast<uint16_t>(static_cast<uint32_t>(std::clamp(v * 1023.0f + 0.5f, 0.0f, 1023.0f)) << 6);
+                        uvDst[0] = static_cast<uint16_t>(static_cast<uint32_t>(std::clamp(u * 4.0f + 0.5f, 0.0f, 1023.0f)) << 6);
+                        uvDst[1] = static_cast<uint16_t>(static_cast<uint32_t>(std::clamp(v * 4.0f + 0.5f, 0.0f, 1023.0f)) << 6);
                     }
                 }
             }
@@ -796,7 +798,7 @@ size_t PackAndAnalyzeFrame(
         if (fastBgraSdrNv12) {
             // Exact ITU-R BT.709 studio-range fixed-point coefficients:
             //   Y  = (( 47*R + 157*G + 16*B + 128) >> 8) + 16
-            //   Cb = ((-26*R -  87*G + 112*B + 128) >> 8) + 128
+            //   Cb = ((-26*R -  86*G + 112*B + 128) >> 8) + 128
             //   Cr = ((112*R - 102*G -  10*B + 128) >> 8) + 128
             for (uint32_t cy = 0; cy < uvH; ++cy) {
                 const uint8_t* s0 = srcPtr + static_cast<size_t>(cy * 2u + 0u) * srcRowPitch;
@@ -819,7 +821,7 @@ size_t PackAndAnalyzeFrame(
                     int rAvg = (r00 + r10 + r01 + r11 + 2) >> 2;
                     int gAvg = (g00 + g10 + g01 + g11 + 2) >> 2;
                     int bAvg = (b00 + b10 + b01 + b11 + 2) >> 2;
-                    uvDst[x0 + 0] = static_cast<uint8_t>(std::clamp(((-26 * rAvg - 87 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240));
+                    uvDst[x0 + 0] = static_cast<uint8_t>(std::clamp(((-26 * rAvg - 86 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240));
                     uvDst[x0 + 1] = static_cast<uint8_t>(std::clamp(((112 * rAvg - 102 * gAvg - 10 * bAvg + 128) >> 8) + 128, 16, 240));
                 }
             }

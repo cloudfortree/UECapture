@@ -1310,6 +1310,32 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(10);
     }
 
+    // A held evidence file allows reads but denies the atomic replacement during abort.
+    auto checkAbortSidecar = [&](const wchar_t* name, const char* mode) {
+        const fs::path video = outDir / name;
+        const fs::path evidence = video.wstring() + L".audio.json";
+        HANDLE held = CreateFileW(evidence.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (held == INVALID_HANDLE_VALUE) return false;
+        std::string start = CmdJson(hMod,
+            "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(video.wstring()) +
+            "\",\"fps\":60,\"pacing\":\"game_tick\",\"game_tick_timeout_ms\":200,"
+            "\"encoder\":\"software\",\"zero_copy\":false,\"capture_audio\":true,\"audio_mode\":\"" +
+            mode + "\",\"audio_delivery\":\"wav\"}");
+        std::string fin = start;
+        if (Contains(start, "\"ok\":true")) {
+            for (unsigned i = 0; i < 4; ++i) { fnTick(); d3d.PresentFrame(1000 + i); Sleep(15); }
+            fin = CmdJson(hMod, R"({"op":"wait","timeout_ms":10000})");
+        }
+        CloseHandle(held);
+        const auto audio = fin.find("\"audio\":{");
+        const bool ok = Contains(fin, "\"state\":\"failed\"") && Contains(fin, "\"deliverable_ready\":false") &&
+                        Contains(fin, "game_tick_stalled_no_ticks") && audio != std::string::npos &&
+                        fin.find("; sidecar_write_failed: MoveFileExW", audio) != std::string::npos;
+        std::printf("[R6-07] %s abort with locked sidecar: %s\n", mode, ok ? "PASS" : fin.c_str());
+        return ok;
+    };
+
     // --- Case 2: 10->60 Slow Render, 180->60 Fast Step-Driven (Same-Process Session 2!), Speaker Suppression, Clock Recovery, audio_stop Guard ---
     {
         std::printf("[Case 2] Testing 10->60 slow render + 180->60 fast render (Session 1 & Session 2) + live speaker recovery...\n");
@@ -2179,11 +2205,14 @@ int wmain(int argc, wchar_t** argv) {
             fs::path vid2n3 = outDir / L"case2n3_remux_ffmpeg_fail.mov";
             fs::path wav2n3 = outDir / L"case2n3_remux_ffmpeg_fail.mov.master.wav";
             fs::path js2n3  = outDir / L"case2n3_remux_ffmpeg_fail.mov.audio.json";
-            std::string st2n3 = CmdJson(hMod,
-                "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(vid2n3.wstring()) +
+            auto startBadMux = [&](const fs::path& path) {
+                return CmdJson(hMod,
+                "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(path.wstring()) +
                 "\",\"fps\":60,\"pacing\":\"game_tick\",\"encoder\":\"software\",\"zero_copy\":false,"
                 "\"capture_audio\":true,\"audio_mode\":\"deterministic\",\"audio_max_tier\":\"tier1\","
                 "\"audio_delivery\":\"mux\",\"audio_codec\":\"opus\"}");
+            };
+            std::string st2n3 = startBadMux(vid2n3);
             if (!Contains(st2n3, "\"ok\":true")) {
                 m2n3.Stop();
                 std::fprintf(stderr, "[Case 2N-3] Start failed: %s\n", st2n3.c_str());
@@ -2191,7 +2220,33 @@ int wmain(int argc, wchar_t** argv) {
             }
             for (uint32_t f = 0; f < 10; ++f) { fnTick(); d3d.PresentFrame(790 + f); }
             std::string fin2n3 = CmdJson(hMod, "{\"op\":\"stop\",\"timeout_ms\":20000}");
+            // Hold the first, successful evidence file during the real failing ffmpeg remux.
+            const auto video = outDir / (L"r7_mux_" + std::to_wstring(GetTickCount64()) + L".mov");
+            const auto evidence = video.wstring() + L".audio.json";
+            const auto started = startBadMux(video);
+            if (!Contains(started, "\"ok\":true")) { m2n3.Stop(); return 29; }
+            for (uint32_t f = 0; f < 10; ++f) { fnTick(); d3d.PresentFrame(800 + f); }
+            std::atomic<bool> finished{false};
+            HANDLE held = INVALID_HANDLE_VALUE;
+            std::thread reader([&] {
+                while (!finished.load()) {
+                    held = CreateFileW(evidence.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (held != INVALID_HANDLE_VALUE) break;
+                    Sleep(1);
+                }
+            });
+            const auto rewrite = CmdJson(hMod, R"({"op":"stop","timeout_ms":20000})");
+            finished.store(true);
+            reader.join();
+            if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
             m2n3.Stop();
+            if (held == INVALID_HANDLE_VALUE || !Contains(rewrite, "native_audio_remux_ffmpeg_failed") ||
+                !Contains(rewrite, "; sidecar_write_failed: MoveFileExW") || !Contains(rewrite, "\"state\":\"failed\"")) {
+                std::fprintf(stderr, "[P2-B] mux rewrite error lost: %s\n", rewrite.c_str());
+                return 29;
+            }
+            std::printf("[P2-B] mux failure + locked sidecar rewrite PASS\n");
             const std::string side2n3 = ReadTextFile(js2n3);
             if (!Contains(fin2n3, "\"state\":\"failed\"") ||
                 !Contains(fin2n3, "native_audio_remux_ffmpeg_failed") ||
@@ -2232,7 +2287,9 @@ int wmain(int argc, wchar_t** argv) {
             for (uint32_t f = 0; f < 4; ++f) { fnTick(); d3d.PresentFrame(805 + f); }
             // Stop sending fnTick() so Worker hits game_tick_stalled_no_ticks (m_abortDrain = true)!
             std::string fin2o1 = CmdJson(hMod, "{\"op\":\"wait\",\"timeout_ms\":10000}");
+            const bool evidenceOk = checkAbortSidecar(L"r6_abort_det.mp4", "deterministic");
             m2o1.Stop();
+            if (!evidenceOk) return 29;
             const std::string side2o1 = ReadTextFile(js2o1);
             bool anyTmp2o1 = false;
             for (const auto& ent : fs::directory_iterator(outDir)) {
@@ -3536,12 +3593,18 @@ int wmain(int argc, wchar_t** argv) {
                 return 43;
             }
             for (uint32_t f = 0; f < 5; ++f) d3d.PresentFrame(825 + f);
+            const auto tierEvidence = vid4g1.wstring() + L".audio.json";
+            HANDLE tierLock = CreateFileW(tierEvidence.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (tierLock == INVALID_HANDLE_VALUE) return 43;
             std::string fin4g1 = CmdJson(hMod, "{\"op\":\"stop\",\"timeout_ms\":20000}");
-            if (!Contains(fin4g1, "\"state\":\"failed\"") || !Contains(fin4g1, "audio_tier_requirement_not_met")) {
+            CloseHandle(tierLock);
+            if (!Contains(fin4g1, "; sidecar_write_failed: MoveFileExW") || !Contains(fin4g1, "\"state\":\"failed\"") || !Contains(fin4g1, "audio_tier_requirement_not_met")) {
                 std::fprintf(stderr, "[Case 4G-1] FAIL: untagged companion track was falsely allowed at Tier 1! fin=%s\n", fin4g1.c_str());
                 return 43;
             }
 
+            std::printf("[P2-B] tier failure + locked sidecar PASS\n");
             // Under audio_max_tier=tier2, the same multi-stream session honestly completes at Tier 2 with both track WAVs on disk!
             fs::path vid4g2 = outDir / L"case4g_untagged_companion_t2.mp4";
             std::string st4g2 = CmdJson(hMod,
@@ -4047,11 +4110,13 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 // Stop ticks so Worker hits game_tick_stalled_no_ticks (abortedNow == true) while audio_delivery == "mux"!
                 std::string fin5b = CmdJson(hMod, "{\"op\":\"wait\",\"timeout_ms\":10000}");
+                const std::string audSt5b = CmdJson(hMod, "{\"op\":\"audio_status\"}");
+                const bool evidenceOk = checkAbortSidecar(L"r6_abort_loopback.mp4", "realtime");
                 fnPlaySnd(nullptr, nullptr, 0);
                 playGuard.fn = nullptr;
+                if (!evidenceOk) return 49;
 
                 const std::string side5b  = ReadTextFile(js5b);
-                const std::string audSt5b = CmdJson(hMod, "{\"op\":\"audio_status\"}");
                 if (!Contains(fin5b, "\"state\":\"failed\"") ||
                     fs::exists(procWav5b) ||
                     !fs::exists(js5b) ||

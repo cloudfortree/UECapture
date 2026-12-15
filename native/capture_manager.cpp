@@ -1,5 +1,6 @@
 #include "qpc_clock.h"
 #include "capture_manager.h"
+#include "mini_json.h"
 #include "ue4ss_bridge.h"
 
 #include <intrin.h>
@@ -76,59 +77,83 @@ std::string JsonEscape(const std::string& s) {
     return out;
 }
 
-size_t FindMemberValue(const std::string& js, const char* key) {
+bool DecodeJsonStringAt(const std::string& js, size_t pos, std::string& outVal,
+                        size_t maxBytes = 4096, bool isKey = false) {
+    if (pos >= js.size() || js[pos] != '"') return false;
+    size_t i = pos + 1;
+    while (i < js.size() && js[i] != '"') {
+        if (js[i] == '\\' && i + 1 < js.size()) ++i;
+        ++i;
+    }
+    if (i >= js.size()) return false;
+    const auto delim = js.find_first_not_of(" \t\r\n", i + 1);
+    if (isKey) {
+        if (delim == std::string::npos || js[delim] != ':') return false;
+    } else if (delim == std::string::npos) {
+        if (js.find_first_not_of(" \t\r\n") != pos) return false;
+    } else if (js[delim] != ',' && js[delim] != '}' && js[delim] != ']') {
+        return false;
+    }
+    MiniJsonParser parser(js.substr(pos, (i - pos) + 1));
+    JsonVal val;
+    if (!parser.Parse(val) || val.type != JsonVal::Type::String) return false;
+    if (val.strVal.size() > maxBytes || val.strVal.find('\0') != std::string::npos) return false;
+    outVal = std::move(val.strVal);
+    return true;
+}
+
+// The op lookup checks every top-level key, including those after op. Keep
+// nested objects/arrays intact for their existing, operation-specific parsers.
+size_t FindMemberValue(const std::string& js, const char* key, bool* invalidKey = nullptr) {
     unsigned depth = 0;
     size_t i = 0;
+    size_t found = std::string::npos;
+    bool expectKey = false;
+    if (invalidKey) *invalidKey = false;
     while (i < js.size()) {
         const char c = js[i++];
-        if (c == '{' || c == '[') ++depth;
+        if (c == '{' || c == '[') {
+            if (++depth == 1) expectKey = c == '{';
+        }
         else if (c == '}' || c == ']') { if (depth) --depth; }
+        else if (c == ',' && depth == 1) expectKey = true;
         else if (c == '"') {
             const auto start = i;
+            bool needsDecode = false;
             while (i < js.size() && js[i] != '"') {
+                if (js[i] == '\\' || static_cast<unsigned char>(js[i]) < 0x20) needsDecode = true;
                 if (js[i] == '\\' && i + 1 < js.size()) ++i;
                 ++i;
             }
             const size_t len = i - start;
-            if (i == js.size()) break;
+            if (i == js.size()) {
+                if (invalidKey && depth == 1 && expectKey) *invalidKey = true;
+                break;
+            }
             ++i;
-            if (depth != 1 || js.compare(start, len, key) != 0) continue;
+            if (depth != 1 || !expectKey) continue;
+            expectKey = false;
             const size_t colon = js.find_first_not_of(" \t\r\n", i);
-            if (colon != std::string::npos && js[colon] == ':')
-                return js.find_first_not_of(" \t\r\n", colon + 1);
+            std::string decodedKey;
+            if (colon == std::string::npos || js[colon] != ':' ||
+                (needsDecode && !DecodeJsonStringAt(js, start - 1, decodedKey, 4096, true))) {
+                if (invalidKey) *invalidKey = true;
+                return std::string::npos;
+            }
+            if (found == std::string::npos && (needsDecode ? decodedKey == key : js.compare(start, len, key) == 0)) {
+                found = js.find_first_not_of(" \t\r\n", colon + 1);
+                if (found == std::string::npos) found = js.size(); // present, missing value
+                if (!invalidKey) return found;
+            }
         }
     }
-    return std::string::npos;
+    return found;
 }
 
 bool ExtractJsonString(const std::string& js, const char* key, std::string& outVal) {
     size_t pos = FindMemberValue(js, key);
     if (pos == std::string::npos) return false;
-    if (pos >= js.size() || js[pos] != '\"') return false;
-    ++pos;
-    std::string res;
-    while (pos < js.size()) {
-        char c = js[pos++];
-        if (c == '\\' && pos < js.size()) {
-            char esc = js[pos++];
-            switch (esc) {
-                case '\"': res.push_back('\"'); break;
-                case '\\': res.push_back('\\'); break;
-                case '/':  res.push_back('/');  break;
-                case 'n':  res.push_back('\n'); break;
-                case 'r':  res.push_back('\r'); break;
-                case 't':  res.push_back('\t'); break;
-                default:   res.push_back(esc);  break;
-            }
-        } else if (c == '\"') {
-            if (res.size() > 4096) return false; // Input length guard (`S6`)
-            outVal = std::move(res);
-            return true;
-        } else {
-            res.push_back(c);
-        }
-    }
-    return false;
+    return DecodeJsonStringAt(js, pos, outVal, 4096); // RFC 8259 \uXXXX + length guard (`S6`)
 }
 
 bool ExtractJsonNumber(const std::string& js, const char* key, double& outVal) {
@@ -359,6 +384,12 @@ bool CaptureManager::InitializeCommon(const wchar_t* modRootDir, bool runLateFal
     std::lock_guard lock(m_lifecycle);
     if (clearModUnloading && !m_shuttingDown.load(std::memory_order_acquire)) {
         AcquireSRWLockExclusive(&m_ctrlLock);
+        // A timed-out GT drain can leave the manager resident across a full Mod reload.
+        // Reopen only the new instance. Existing requests still carry the old generation.
+        if (m_startSealed && m_modUnloading.load(std::memory_order_acquire)) {
+            m_startSealed = false;
+            m_hooksBypass.store(false, std::memory_order_seq_cst);
+        }
         m_modUnloading.store(false, std::memory_order_release);
         ReleaseSRWLockExclusive(&m_ctrlLock);
     }
@@ -384,8 +415,11 @@ bool CaptureManager::InitializeCommon(const wchar_t* modRootDir, bool runLateFal
         return m_hooksInstalled.load(std::memory_order_acquire);
     }
 
+    AcquireSRWLockExclusive(&m_ctrlLock);
+    m_startSealed = false;
     m_modUnloading.store(false, std::memory_order_release);
     m_shuttingDown.store(false, std::memory_order_release);
+    ReleaseSRWLockExclusive(&m_ctrlLock);
     m_bridgeSealingAtomic.store(false, std::memory_order_release);
     m_hasCommittedTickAnchorAtomic.store(false, std::memory_order_release);
     m_lastHandledPresentTickAtomic.store(0, std::memory_order_release);
@@ -487,6 +521,7 @@ bool CaptureManager::InitializeCommon(const wchar_t* modRootDir, bool runLateFal
 
 void CaptureManager::OnModUninstalling(bool insideCallback) {
     AcquireSRWLockExclusive(&m_ctrlLock);
+    ++m_lifecycleGen;
     m_modUnloading.store(true, std::memory_order_seq_cst);
     m_gtBridgeActive.store(false, std::memory_order_release);
     ClearTickSyncActiveLocked();
@@ -633,6 +668,10 @@ void CaptureManager::CamSeqHookHostAdapter::SyncCamSeqScriptHooksOnGameThread() 
     Ue4ssBridge::Instance().SyncCamSeqScriptHooksOnGameThread();
 }
 
+bool CaptureManager::CamSeqHookHostAdapter::HasRegisteredCamSeqHooks() const {
+    return Ue4ssBridge::Instance().AreCamSeqHooksRegistered();
+}
+
 void CaptureManager::CamSeqHookHostAdapter::NotifyCamSeqHooksIdleChanged() {
     m_owner->WakeWorker();
 }
@@ -693,6 +732,10 @@ void CaptureManager::Shutdown() {
 
     // 0. Seal recording FIRST and restore/seal/unregister/drain any active Level-2 UE4SS GameThread callbacks
     //    BEFORE stopping worker or touching `EngineGtController` (prevents direct `uecap_shutdown()` vs GT race!).
+    AcquireSRWLockExclusive(&m_ctrlLock);
+    ++m_lifecycleGen;
+    m_startSealed = true;
+    ReleaseSRWLockExclusive(&m_ctrlLock);
     m_windowGuard.DisarmStickyBottom();
     RequestStopInternal("shutdown");
     const uint32_t gtDrainMs = std::min<uint32_t>(m_shutdownProbeDrainTimeoutMs.load(std::memory_order_acquire), 3000u);
@@ -796,10 +839,25 @@ void CaptureManager::Shutdown() {
 
     AcquireSRWLockExclusive(&m_ctrlLock);
     m_prewarmHint = PrewarmSwapChainHint{};
+    m_lastObservedScIdentity = nullptr;
+    m_lastObservedHwnd = nullptr;
+    m_liveRhi.store(0);
+    m_liveWidth.store(0);
+    m_liveHeight.store(0);
+    m_liveFormat.store(DXGI_FORMAT_UNKNOWN);
+    m_liveColorSpace.store(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    m_liveColorSpaceExplicit.store(false);
+    m_lastPresentQpcUs = 0;
+    m_livePresentFps.store(0.0);
+    m_lastPrimaryPresentTid.store(0);
     ReleaseSRWLockExclusive(&m_ctrlLock);
 
     m_d3d12.Shutdown();
     m_d3d11.Shutdown();
+    {
+        std::lock_guard budgetLock(m_statusBudgetMu);
+        m_statusBudgetUntil = 0;
+    }
     m_encoder.Stop(3000);
 
     m_workerWakeEvtAtomic.store(nullptr, std::memory_order_release);
@@ -818,8 +876,14 @@ void CaptureManager::Shutdown() {
 }
 
 void CaptureManager::OnSwapChainCreated(IDXGISwapChain* sc, IUnknown* pDevice) {
-    m_lastObservedScIdentity = nullptr; // Guard against COM heap ABA address reuse across destroyed SwapChains!
-    m_liveColorSpaceExplicit.store(false, std::memory_order_release);
+    // A new secondary chain must not unpublish a recording's bound primary.
+    const auto st = m_state.load(std::memory_order_acquire);
+    IUnknown* bound = m_sessionScIdentity.load(std::memory_order_acquire);
+    if ((st != SessionState::Recording && st != SessionState::Draining) || !bound ||
+        CanonicalUnk(D3D12Backend::UnwrapSwapChain(sc).Get()) == bound) {
+        m_lastObservedScIdentity = nullptr; // Recycled COM address.
+        m_liveColorSpaceExplicit.store(false, std::memory_order_release);
+    }
     m_d3d12.RegisterSwapChainQueue(sc, pDevice);
 }
 
@@ -842,14 +906,16 @@ HRESULT CaptureManager::OnQueueSignal(
 HRESULT CaptureManager::OnSetColorSpace1(IDXGISwapChain3* sc, DXGI_COLOR_SPACE_TYPE colorSpace, PFN_SetColorSpace1 origSetCs1) {
     HRESULT hr = origSetCs1 ? origSetCs1(sc, colorSpace) : E_FAIL;
     if (SUCCEEDED(hr) && sc) {
-        m_liveColorSpace.store(static_cast<int>(colorSpace), std::memory_order_relaxed);
-        if (CanonicalUnk(sc) == m_lastObservedScIdentity.load(std::memory_order_relaxed)) {
-            m_liveColorSpaceExplicit.store(true, std::memory_order_release);
-        }
         m_d3d12.SetSwapChainColorSpace(sc, colorSpace);
         m_d3d11.SetSwapChainColorSpace(sc, colorSpace);
+        auto nativeSc = D3D12Backend::UnwrapSwapChain(sc);
+        IUnknown* id = CanonicalUnk(nativeSc.Get());
         AcquireSRWLockExclusive(&m_ctrlLock);
-        m_prewarmHint.colorSpace = colorSpace;
+        if (id && id == m_lastObservedScIdentity.load(std::memory_order_acquire)) {
+            m_liveColorSpace.store(static_cast<int>(colorSpace), std::memory_order_relaxed);
+            m_liveColorSpaceExplicit.store(true, std::memory_order_release);
+            m_prewarmHint.colorSpace = colorSpace;
+        }
         ReleaseSRWLockExclusive(&m_ctrlLock);
     }
     return hr;
@@ -1104,7 +1170,7 @@ bool CaptureManager::ApplyEngineAckInternal(
     return current;
 }
 
-bool CaptureManager::AwaitFrameCommitted(uint64_t sessionId, uint64_t frameIdx) {
+bool CaptureManager::AwaitFrameCommitted(uint64_t sessionId, uint64_t frameIdx, bool harvesting) {
     uint64_t waitBudgetMs = 2000ull;
     AcquireSRWLockShared(&m_ctrlLock);
     if (m_sessionDetAudioUsed && m_sessionId.load(std::memory_order_acquire) == sessionId) {
@@ -1120,21 +1186,34 @@ bool CaptureManager::AwaitFrameCommitted(uint64_t sessionId, uint64_t frameIdx) 
            GetTickCount64() < deadline)
     {
         AcquireSRWLockShared(&m_ctrlLock);
-        for (uint64_t cIdx : m_cancelledFrameIndices) {
-            if (cIdx == frameIdx) {
-                ReleaseSRWLockShared(&m_ctrlLock);
-                return false;
-            }
+        if (sessionId != m_sessionId.load(std::memory_order_relaxed)) {
+            ReleaseSRWLockShared(&m_ctrlLock);
+            return false;
         }
-        const FrameVerdictSlot& vs = m_verdictRing[frameIdx % kVerdictRingCap];
-        if (vs.sessionId == sessionId && vs.frameIndex == frameIdx) {
-            const FrameVerdict v = vs.verdict;
-            ReleaseSRWLockShared(&m_ctrlLock);
-            if (v == FrameVerdict::Committed) return true;
-            if (v == FrameVerdict::Cancelled) return false;
-        } else {
-            ReleaseSRWLockShared(&m_ctrlLock);
-            return true;
+        const auto& slot = m_verdictRing[frameIdx % kVerdictRingCap];
+        const bool matched = slot.sessionId == sessionId && slot.frameIndex == frameIdx;
+        const auto verdict = matched ? slot.verdict :
+            (std::binary_search(m_cancelledFrameIndices.begin(), m_cancelledFrameIndices.end(), frameIdx)
+                 ? FrameVerdict::Cancelled : FrameVerdict::Committed);
+        const bool retire = harvesting && !m_cancelledFrameIndices.empty() &&
+                            m_cancelledFrameIndices.front() <= frameIdx;
+        ReleaseSRWLockShared(&m_ctrlLock);
+        if (verdict == FrameVerdict::Committed || verdict == FrameVerdict::Cancelled) {
+            // Both backends drain in source order. A later auto-stop can tighten
+            // the boundary only to this slot or a later one. The final wait is
+            // not a harvest and must never move the frontier.
+            if (retire) {
+                AcquireSRWLockExclusive(&m_ctrlLock);
+                if (sessionId == m_sessionId.load(std::memory_order_relaxed)) {
+                    const auto through = std::min(frameIdx, m_stopBoundaryIdx.load(std::memory_order_acquire));
+                    while (!m_cancelledFrameIndices.empty() && m_cancelledFrameIndices.front() <= through) {
+                        m_cancelledFrameIndices.pop_front();
+                        ++m_retiredCancellationCount;
+                    }
+                }
+                ReleaseSRWLockExclusive(&m_ctrlLock);
+            }
+            return verdict == FrameVerdict::Committed;
         }
         HANDLE waits[3] = { m_verdictEvt, m_cancelEvt, m_shutdownEvt };
         DWORD w = WaitForMultipleObjects(3, waits, FALSE, 10);
@@ -1257,6 +1336,7 @@ HRESULT CaptureManager::OnPresent(
     const uint64_t nowUs = NowQpcUs();
     IUnknown* scId = isPrimarySized ? CanonicalUnk(inspectSc) : nullptr;
 
+    bool publishObservation = false;
     uint64_t presentSeq = 0;
     if (isPrimarySized) {
         if (m_lastPresentQpcUs != 0 && nowUs > m_lastPresentQpcUs) {
@@ -1267,22 +1347,18 @@ HRESULT CaptureManager::OnPresent(
         m_lastPresentQpcUs = nowUs;
         presentSeq = m_totalPresents.fetch_add(1, std::memory_order_relaxed) + 1;
 
-        m_liveWidth.store(scDesc.BufferDesc.Width, std::memory_order_relaxed);
-        m_liveHeight.store(scDesc.BufferDesc.Height, std::memory_order_relaxed);
-        m_liveFormat.store(static_cast<int>(scDesc.BufferDesc.Format), std::memory_order_relaxed);
-
         // Continuously observe per-Present DIRECT queue cadence even while idle (late-attach dual-queue + `Safety #6`),
         // without letting unrelated secondary swapchains overwrite global `queue_proof_mode` during an active session!
         AcquireSRWLockShared(&m_ctrlLock);
         const auto obsSt       = m_state.load(std::memory_order_acquire);
         IUnknown*  activeScId  = m_sessionScIdentity.load(std::memory_order_acquire);
         ReleaseSRWLockShared(&m_ctrlLock);
-        const bool syncGlobalQProof = (obsSt != SessionState::Recording && obsSt != SessionState::Draining) ||
+        publishObservation = (obsSt != SessionState::Recording && obsSt != SessionState::Draining) ||
                                       (activeScId == nullptr || activeScId == scId);
-        if (syncGlobalQProof) {
+        if (publishObservation) {
             m_lastPrimaryPresentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
         }
-        m_d3d12.ObservePresentForQueueProof(inspectSc, syncGlobalQProof);
+        m_d3d12.ObservePresentForQueueProof(inspectSc, publishObservation);
     }
 
     Microsoft::WRL::ComPtr<ID3D12Device> presentDev12;
@@ -1295,78 +1371,60 @@ HRESULT CaptureManager::OnPresent(
         } else if (SUCCEEDED(inspectSc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(d11.GetAddressOf()))) && d11) {
             detectedRhi = 11;
         }
-        const int prevRhi = m_liveRhi.load(std::memory_order_relaxed);
-        if (detectedRhi != 0 && (m_lastObservedScIdentity != scId || prevRhi != detectedRhi)) {
-            m_liveRhi.store(detectedRhi, std::memory_order_release);
-            DXGI_COLOR_SPACE_TYPE curCs = static_cast<DXGI_COLOR_SPACE_TYPE>(m_liveColorSpace.load(std::memory_order_relaxed));
-            bool canPrewarm = false;
-            bool explicitCs = false;
+        if (publishObservation && detectedRhi) {
+            const auto curCs = detectedRhi == 12 ? m_d3d12.GetSwapChainColorSpace(inspectSc)
+                                                : m_d3d11.GetSwapChainColorSpace(inspectSc);
+            const bool explicitCs = detectedRhi == 12 ? m_d3d12.HasExplicitSwapChainColorSpace(inspectSc)
+                                                       : m_d3d11.HasExplicitSwapChainColorSpace(inspectSc);
+            bool canPrewarm = detectedRhi == 11;
             if (detectedRhi == 12) {
-                m_d3d12.ProbeCapabilitiesFromSwapChain(inspectSc);
-                explicitCs = m_d3d12.HasExplicitSwapChainColorSpace(inspectSc);
-                curCs = m_d3d12.GetSwapChainColorSpace(inspectSc);
-                const std::string qMode = m_d3d12.GetQueueProofMode(inspectSc);
-                canPrewarm = (qMode == "creation_hook" || qMode == "resize_buffers1" ||
-                              qMode == "dxgi_present_queue" || qMode == "cadence_sole_active");
-            } else {
-                m_d3d11.ProbeCapabilitiesFromSwapChain(inspectSc);
-                explicitCs = m_d3d11.HasExplicitSwapChainColorSpace(inspectSc);
-                curCs = m_d3d11.GetSwapChainColorSpace(inspectSc);
-                canPrewarm = true;
+                const auto mode = m_d3d12.GetQueueProofModeByIdentity(scId);
+                canPrewarm = mode == "creation_hook" || mode == "resize_buffers1" ||
+                             mode == "dxgi_present_queue" || mode == "cadence_sole_active";
             }
-            m_liveColorSpace.store(static_cast<int>(curCs), std::memory_order_relaxed);
-            m_liveColorSpaceExplicit.store(explicitCs, std::memory_order_release);
-            m_lastObservedScIdentity = scId;
-            bool hwndChanged = false;
-            AcquireSRWLockExclusive(&m_ctrlLock);
-            m_prewarmHint.dev12             = presentDev12;
-            m_prewarmHint.dev11             = d11;
-            m_prewarmHint.width             = scDesc.BufferDesc.Width;
-            m_prewarmHint.height            = scDesc.BufferDesc.Height;
-            m_prewarmHint.format            = scDesc.BufferDesc.Format;
-            m_prewarmHint.colorSpace        = curCs;
-            m_prewarmHint.canPrewarmEncoder = canPrewarm;
-            if (scDesc.OutputWindow && IsWindow(scDesc.OutputWindow)) {
-                hwndChanged = (m_lastObservedHwnd != scDesc.OutputWindow);
-                m_lastObservedHwnd = scDesc.OutputWindow;
-            }
-            ReleaseSRWLockExclusive(&m_ctrlLock);
-            if (hwndChanged && m_windowGuard.IsStickyBottomActive()) {
-                m_stickyWindowCheckPending.store(true, std::memory_order_release);
-                WakeWorker();
-            }
-        } else {
-            DXGI_COLOR_SPACE_TYPE curCs = (detectedRhi == 12)
-                ? m_d3d12.GetSwapChainColorSpace(inspectSc)
-                : ((detectedRhi == 11) ? m_d3d11.GetSwapChainColorSpace(inspectSc)
-                                       : static_cast<DXGI_COLOR_SPACE_TYPE>(m_liveColorSpace.load(std::memory_order_relaxed)));
-            bool canPrewarm = (detectedRhi == 11);
-            if (detectedRhi == 12) {
-                const std::string qMode = m_d3d12.GetQueueProofMode(inspectSc);
-                canPrewarm = (qMode == "creation_hook" || qMode == "resize_buffers1" ||
-                              qMode == "dxgi_present_queue" || qMode == "cadence_sole_active");
-            }
-            const bool explicitCs = (detectedRhi == 12)
-                ? m_d3d12.HasExplicitSwapChainColorSpace(inspectSc)
-                : ((detectedRhi == 11) ? m_d3d11.HasExplicitSwapChainColorSpace(inspectSc)
-                                       : m_liveColorSpaceExplicit.load(std::memory_order_relaxed));
-            m_liveColorSpace.store(static_cast<int>(curCs), std::memory_order_relaxed);
-            m_liveColorSpaceExplicit.store(explicitCs, std::memory_order_release);
-            bool hwndChanged = false;
-            AcquireSRWLockExclusive(&m_ctrlLock);
-            m_prewarmHint.width             = scDesc.BufferDesc.Width;
-            m_prewarmHint.height            = scDesc.BufferDesc.Height;
-            m_prewarmHint.format            = scDesc.BufferDesc.Format;
-            m_prewarmHint.colorSpace        = curCs;
-            m_prewarmHint.canPrewarmEncoder = canPrewarm;
-            if (scDesc.OutputWindow && IsWindow(scDesc.OutputWindow)) {
-                hwndChanged = (m_lastObservedHwnd != scDesc.OutputWindow);
-                m_lastObservedHwnd = scDesc.OutputWindow;
-            }
-            ReleaseSRWLockExclusive(&m_ctrlLock);
-            if (hwndChanged && m_windowGuard.IsStickyBottomActive()) {
-                m_stickyWindowCheckPending.store(true, std::memory_order_release);
-                WakeWorker();
+
+            // The refcounted hint pins the last device even if the swap chain is replaced.
+            // Only probe a new device. Different chains may share the same adapter and device.
+            AcquireSRWLockShared(&m_ctrlLock);
+            const bool newDevice = m_prewarmHint.dev12.Get() != presentDev12.Get() ||
+                                   m_prewarmHint.dev11.Get() != d11.Get();
+            const bool newWindow = scDesc.OutputWindow && m_lastObservedHwnd != scDesc.OutputWindow;
+            const bool changed = newDevice || newWindow || m_lastObservedScIdentity.load() != scId ||
+                m_liveRhi.load() != detectedRhi || m_prewarmHint.width != scDesc.BufferDesc.Width ||
+                m_prewarmHint.height != scDesc.BufferDesc.Height || m_prewarmHint.format != scDesc.BufferDesc.Format ||
+                m_prewarmHint.colorSpace != curCs || m_liveColorSpaceExplicit.load() != explicitCs ||
+                m_prewarmHint.canPrewarmEncoder != canPrewarm;
+            ReleaseSRWLockShared(&m_ctrlLock);
+
+            if (changed) {
+                if (newDevice) {
+                    if (detectedRhi == 12) m_d3d12.ProbeCapabilitiesFromSwapChain(inspectSc);
+                    else m_d3d11.ProbeCapabilitiesFromSwapChain(inspectSc);
+                }
+                const bool hwndChanged = newWindow && IsWindow(scDesc.OutputWindow);
+                AcquireSRWLockExclusive(&m_ctrlLock);
+                if (newDevice) {
+                    m_prewarmHint.dev12 = presentDev12;
+                    m_prewarmHint.dev11 = d11;
+                }
+                m_prewarmHint.width             = scDesc.BufferDesc.Width;
+                m_prewarmHint.height            = scDesc.BufferDesc.Height;
+                m_prewarmHint.format            = scDesc.BufferDesc.Format;
+                m_prewarmHint.colorSpace        = curCs;
+                m_prewarmHint.canPrewarmEncoder = canPrewarm;
+                m_liveWidth.store(m_prewarmHint.width, std::memory_order_relaxed);
+                m_liveHeight.store(m_prewarmHint.height, std::memory_order_relaxed);
+                m_liveFormat.store(static_cast<int>(m_prewarmHint.format), std::memory_order_relaxed);
+                m_liveColorSpace.store(static_cast<int>(curCs), std::memory_order_relaxed);
+                m_liveColorSpaceExplicit.store(explicitCs, std::memory_order_release);
+                m_lastObservedScIdentity.store(scId, std::memory_order_release);
+                m_liveRhi.store(detectedRhi, std::memory_order_release);
+                if (hwndChanged) m_lastObservedHwnd = scDesc.OutputWindow;
+                ReleaseSRWLockExclusive(&m_ctrlLock);
+                if (hwndChanged && m_windowGuard.IsStickyBottomActive()) {
+                    m_stickyWindowCheckPending.store(true, std::memory_order_release);
+                    WakeWorker();
+                }
             }
         }
     }
@@ -1538,7 +1596,12 @@ HRESULT CaptureManager::OnPresent(
                     }
                     m_lastAcceptedQpcUs = nowUs;
                     m_lastSubmitQpcUs.store(nowUs);
-                    m_lastSubmitCostUs.store(cost);
+                    m_lastSubmitCostUs.store(cost, std::memory_order_relaxed);
+                    m_submitCostSumUs.fetch_add(cost, std::memory_order_relaxed);
+                    m_submitCostSamples.fetch_add(1, std::memory_order_relaxed);
+                    if (cost > m_submitCostMaxUs.load(std::memory_order_relaxed)) {
+                        m_submitCostMaxUs.store(cost, std::memory_order_relaxed);
+                    }
                 } else {
                     auto& vs = m_verdictRing[index % kVerdictRingCap];
                     if (vs.sessionId == sid && vs.frameIndex == index) {
@@ -1621,7 +1684,17 @@ HRESULT CaptureManager::OnPresent(
     HRESULT res = E_FAIL;
     {
         ScopedDxgiPresentWitness witness(&m_d3d12, inspectSc, presentDev12.Get(), witnessBbIdx, witnessScGen, armWitness);
+        const bool timeOrigPresent = publishedThisPresent || preSkippedThisPresent;
+        const uint64_t origStartUs = timeOrigPresent ? NowQpcUs() : 0;
         res = callOriginal();
+        if (timeOrigPresent) {
+            const uint64_t origEndUs = NowQpcUs();
+            const uint64_t origDur = (origEndUs > origStartUs) ? (origEndUs - origStartUs) : 0;
+            m_origPresentSumUs.fetch_add(origDur, std::memory_order_relaxed);
+            m_origPresentSamples.fetch_add(1, std::memory_order_relaxed);
+            uint64_t prevMax = m_origPresentMaxUs.load(std::memory_order_relaxed);
+            while (origDur > prevMax && !m_origPresentMaxUs.compare_exchange_weak(prevMax, origDur, std::memory_order_relaxed)) {}
+        }
         witness.hr = res;
     }
     if (res == DXGI_ERROR_DEVICE_REMOVED || res == DXGI_ERROR_DEVICE_RESET) {
@@ -1686,7 +1759,13 @@ HRESULT CaptureManager::OnPresent(
                 vs.verdict = presentRejected ? FrameVerdict::Cancelled : FrameVerdict::Committed;
             }
             if (presentRejected) {
-                m_cancelledFrameIndices.push_back(publishedIndex);
+                // Original Present runs outside m_presentLock, so replies may arrive out of order.
+                if (m_cancelledFrameIndices.empty() || m_cancelledFrameIndices.back() < publishedIndex) {
+                    m_cancelledFrameIndices.push_back(publishedIndex);
+                } else {
+                    auto at = std::lower_bound(m_cancelledFrameIndices.begin(), m_cancelledFrameIndices.end(), publishedIndex);
+                    m_cancelledFrameIndices.insert(at, publishedIndex);
+                }
                 m_lastCapturedTick       = prevCapturedTick;
                 m_hasCapturedTickAnchor  = prevHasTickAnchor;
                 m_presentsWithoutTickAdv = prevTickStall;
@@ -1731,6 +1810,10 @@ HRESULT CaptureManager::OnPresent(
             } else {
                 m_hasCommittedPresent            = true;
                 m_hadTickRollbackSinceLastCommit = false;
+                if (tickMismatchDiag.valid && m_videoTickDeltaMismatches.fetch_add(1, std::memory_order_relaxed) == 0) {
+                    m_firstVideoTickMismatch = tickMismatchDiag;
+                    m_firstVideoTickMismatch.frameIndex = publishedIndex;
+                }
                 if (usedGameTick) {
                     const uint64_t prevHandled = m_lastHandledPresentTickAtomic.load(std::memory_order_relaxed);
                     if (admittedTick > prevHandled) {
@@ -2140,20 +2223,9 @@ bool ParseFractionI64(const std::string& s, int64_t& outNum, int64_t& outDen) {
 
 } // namespace
 
-bool CaptureManager::StartRecordingLocked(
-    const SessionRequest&     req,
-    uint64_t&                 outSessionId,
-    std::string&              outErr,
-    bool&                     outNeedDetAudioBegin,
-    DetAudioSessionConfig&    outDetCfg,
-    PendingSessionActivation& outActivation)
-{
-    outNeedDetAudioBegin = false;
-    outDetCfg            = DetAudioSessionConfig{};
-    outActivation        = PendingSessionActivation{};
-
+bool CaptureManager::ValidateStartLocked(const SessionRequest& req, std::string& outErr) {
     if (m_modUnloading.load(std::memory_order_acquire)) { outErr = "mod_unloading"; return false; }
-    if (m_shuttingDown.load()) { outErr = "capture is shutting down"; return false; }
+    if (m_startSealed || m_shuttingDown.load()) { outErr = "capture is shutting down"; return false; }
     SessionState cur = m_state.load(std::memory_order_acquire);
     if (cur == SessionState::Starting || cur == SessionState::Recording || cur == SessionState::Draining) {
         outErr = "A recording session is still active or draining; wait for completion first.";
@@ -2171,6 +2243,10 @@ bool CaptureManager::StartRecordingLocked(
     }
     const bool wantDetAudio = WantsDeterministicAudio(req);
     if (req.captureAudio) {
+        if (req.pacing == PacingMode::RealTimeDecimate && wantDetAudio) {
+            outErr = "unsupported_audio_pacing_combination: deterministic audio requires CFR pacing (game_tick or every_present); use audio_mode=realtime or auto with pacing=realtime";
+            return false;
+        }
         if (!ValidateAudioDeliveryAndCodec(req.outputPath, req.audioDelivery, req.audioCodec, outErr)) {
             return false;
         }
@@ -2202,10 +2278,6 @@ bool CaptureManager::StartRecordingLocked(
         }
     }
 
-    if (!EncoderPipe::EnsureParentDirs(req.outputPath)) {
-        outErr = "Cannot create video output directory"; return false;
-    }
-
     const bool needEngineHandshakeCheck = HasEffectiveEngineOptionsJson(req.engineCaptureJson);
     const bool needCamSeqHandshake = !req.cameraCtlJson.empty() || !req.sequenceRangesJson.empty();
     if (needCamSeqHandshake) {
@@ -2232,6 +2304,32 @@ bool CaptureManager::StartRecordingLocked(
     {
         outErr = "game_tick_bridge_unavailable: " + m_bridgeDiag;
         return false;
+    }
+
+    if (needEngineHandshakeCheck && !EngineGtController::ValidateOptionsJson(req.engineCaptureJson, &outErr)) {
+        if (outErr.empty()) outErr = "invalid_engine_options_json";
+        return false;
+    }
+    return true;
+}
+
+bool CaptureManager::StartRecordingLocked(
+    const SessionRequest&     req,
+    uint64_t&                 outSessionId,
+    std::string&              outErr,
+    bool&                     outNeedDetAudioBegin,
+    DetAudioSessionConfig&    outDetCfg,
+    PendingSessionActivation& outActivation)
+{
+    outNeedDetAudioBegin = false;
+    outDetCfg            = DetAudioSessionConfig{};
+    outActivation        = PendingSessionActivation{};
+
+    if (!ValidateStartLocked(req, outErr)) return false;
+    const bool wantDetAudio = WantsDeterministicAudio(req);
+    const bool needCamSeqHandshake = !req.cameraCtlJson.empty() || !req.sequenceRangesJson.empty();
+    if (!EncoderPipe::EnsureParentDirs(req.outputPath)) {
+        outErr = "Cannot create video output directory"; return false;
     }
 
     m_encoder.ResetCancellation();
@@ -2267,7 +2365,14 @@ bool CaptureManager::StartRecordingLocked(
     m_lastStartSessionId      = 0;
     m_lockedOutW              = 0;
     m_lockedOutH              = 0;
+    m_lockedPixFmt            = simd::OutputPixFmt::NV12;
     m_encoderOpened           = false;
+    m_effectiveChroma         = "420";
+    m_chromaFallbackReason.clear();
+    m_sessionActiveRingSlots  = 0;
+    m_sessionSplitReconfigAttempts   = 0;
+    m_sessionSplitReconfigSuccesses  = 0;
+    m_sessionSplitReconfigLastStatus = 0;
     m_sessionZeroCopyUsed     = false;
     m_sessionCopyQueueUsed    = false;
     m_sessionSemiPlanarUsed   = false;
@@ -2299,7 +2404,7 @@ bool CaptureManager::StartRecordingLocked(
     m_preSkippedPresents      = 0;
     for (auto& vs : m_verdictRing) vs = FrameVerdictSlot{};
     m_cancelledFrameIndices.clear();
-    m_cancelledFrameIndices.reserve(32);
+    m_retiredCancellationCount = 0;
     m_nextRealTimeTargetUs    = 0;
     m_lastAcceptedQpcUs       = 0;
     m_boundSubmitFps.store(0.0, std::memory_order_relaxed);
@@ -2319,6 +2424,15 @@ bool CaptureManager::StartRecordingLocked(
     m_lastMotionMad.store(0.0, std::memory_order_relaxed);
     m_peakMotionMad.store(0.0, std::memory_order_relaxed);
     m_peakMotionFrame.store(0, std::memory_order_relaxed);
+    m_lastSubmitCostUs.store(0, std::memory_order_relaxed);
+    m_submitCostSumUs.store(0, std::memory_order_relaxed);
+    m_submitCostMaxUs.store(0, std::memory_order_relaxed);
+    m_submitCostSamples.store(0, std::memory_order_relaxed);
+    m_origPresentSumUs.store(0, std::memory_order_relaxed);
+    m_origPresentMaxUs.store(0, std::memory_order_relaxed);
+    m_origPresentSamples.store(0, std::memory_order_relaxed);
+    m_videoTickDeltaMismatches.store(0, std::memory_order_relaxed);
+    m_firstVideoTickMismatch = DetAudioTickMismatchInfo{};
 
     m_tickAtStart                    = m_gameTickSeq.load(std::memory_order_acquire);
     m_lastCapturedTick               = m_tickAtStart;
@@ -2495,6 +2609,11 @@ void CaptureManager::ActivateSessionResourcesLocked(uint64_t sid, const PendingS
     // Device + optional eager Zero-Copy prewarm on the active RHI (`Perf #B`: removes Frame-0 Present initialization stall!)
     m_d3d12.BeginSession(dOpts, (activeRhi == 12 && hintCopy.dev12) ? &hintCopy : nullptr, m_sessionStopEvt);
     m_d3d11.BeginSession(dOpts, (activeRhi == 11 && hintCopy.dev11) ? &hintCopy : nullptr, m_sessionStopEvt);
+    if (activeRhi == 11 || activeRhi == 12) {
+        const bool zc = activeRhi == 12 ? m_d3d12.IsUsingZeroCopy() : m_d3d11.IsUsingZeroCopy();
+        if (zc || !(activeRhi == 12 ? m_d3d12.GetZeroCopyFallbackReason() : m_d3d11.GetZeroCopyFallbackReason()).empty())
+            LatchBackendMetadataLocked(activeRhi, zc);
+    }
 
     m_hdrProbeOnly.store(act.needAutoHdrProbe, std::memory_order_release);
     const uint32_t gtWaitMs = act.needAutoHdrProbe ? std::min<uint32_t>(req.engineAckTimeoutMs, 1000u) : req.engineAckTimeoutMs;
@@ -3060,10 +3179,8 @@ uint64_t CaptureManager::ExpectedFrames() const {
     const auto last = m_stopBoundaryIdx.load(std::memory_order_acquire);
     if (last != UINT64_MAX) count = std::min(count, last + 1);
     uint64_t excluded = m_excludedFrames.load(std::memory_order_acquire);
-#pragma loop(no_vector)
-    for (size_t i = 0; i < m_cancelledFrameIndices.size(); ++i) {
-        if (m_cancelledFrameIndices[i] < count) ++excluded;
-    }
+    const auto end = std::lower_bound(m_cancelledFrameIndices.begin(), m_cancelledFrameIndices.end(), count);
+    excluded += m_retiredCancellationCount + static_cast<uint64_t>(end - m_cancelledFrameIndices.begin());
     ReleaseSRWLockShared(&m_ctrlLock);
     return count - std::min(count, excluded);
 }
@@ -3091,21 +3208,38 @@ void CaptureManager::CheckAutoStopAfterCommit(uint64_t sourceFrameIdx, int64_t p
     const uint64_t committed = m_acceptedFrames.load(std::memory_order_relaxed);
     if (m_req.maxFrames > 0 && committed >= m_req.maxFrames) {
         RequestStopInternal("max_frames_reached", sourceFrameIdx);
-    } else if (m_req.maxDurationSec > 0.0) {
+        return;
+    }
+    if (m_req.maxDurationSec > 0.0) {
         double durSec = (m_req.pacing == PacingMode::RealTimeDecimate)
             ? (static_cast<double>(ptsUs) / 1000000.0)
             : (static_cast<double>(committed) / std::max(1.0, m_req.fps));
         if (durSec >= m_req.maxDurationSec) {
             RequestStopInternal("max_duration_reached", sourceFrameIdx);
+            return;
         }
-    } else if (m_req.stopOnIdleFrames > 0 && m_consecutiveIdle >= m_req.stopOnIdleFrames) {
+    }
+    if (m_req.stopOnIdleFrames > 0 && m_consecutiveIdle >= m_req.stopOnIdleFrames) {
         RequestStopInternal("auto_idle_detected", sourceFrameIdx);
+    }
+}
+
+// The ring and chroma plan are known before the first frame eligible for encoding.
+void CaptureManager::LatchBackendMetadataLocked(int rhi, bool zeroCopy) {
+    m_sessionActiveRingSlots = rhi == 12 ? m_d3d12.GetActiveSlotCount() : m_d3d11.GetActiveSlotCount();
+    if (zeroCopy) {
+        m_effectiveChroma = rhi == 12 ? m_d3d12.GetZeroCopyEffectiveChroma() : m_d3d11.GetZeroCopyEffectiveChroma();
+        m_chromaFallbackReason = rhi == 12 ? m_d3d12.GetZeroCopyChromaFallbackReason() : m_d3d11.GetZeroCopyChromaFallbackReason();
+    } else {
+        m_effectiveChroma = "420";
+        m_chromaFallbackReason = (m_req.chroma == "422" || m_req.chroma == "444")
+            ? "readback_semiplanar_420_only" : "";
     }
 }
 
 void CaptureManager::ProcessZeroCopyFrame(const ZeroCopyReadyFrame& zf, int rhi) {
     if (zf.frameIndex > m_stopBoundaryIdx.load(std::memory_order_acquire) ||
-        !AwaitFrameCommitted(m_sessionId.load(std::memory_order_acquire), zf.frameIndex) ||
+        !AwaitFrameCommitted(m_sessionId.load(std::memory_order_acquire), zf.frameIndex, true) ||
         zf.frameIndex > m_stopBoundaryIdx.load(std::memory_order_acquire))
     {
         if (rhi == 12) m_d3d12.DiscardZeroCopySlot(zf);
@@ -3113,6 +3247,11 @@ void CaptureManager::ProcessZeroCopyFrame(const ZeroCopyReadyFrame& zf, int rhi)
         return;
     }
 
+    if (m_harvestedCount.load(std::memory_order_relaxed) == 0) {
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        LatchBackendMetadataLocked(rhi, true);
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+    }
     const uint64_t hCount = m_harvestedCount.fetch_add(1, std::memory_order_relaxed) + 1;
     if (m_req.triggerOnMotion && hCount <= m_req.skipInitialFrames) {
         ++m_excludedFrames;
@@ -3136,13 +3275,28 @@ void CaptureManager::ProcessZeroCopyFrame(const ZeroCopyReadyFrame& zf, int rhi)
         ReleaseSRWLockExclusive(&m_ctrlLock);
     }
 
-    if (zf.telemetry.valid) {
+    simd::FrameTelemetry tel = zf.telemetry;
+    if (tel.valid) {
+        if (tel.hasSampleGrid) {
+            // Advance motion baseline here (strictly after verdict commit and skip_initial_frames)
+            // so Zero-Copy matches the readback path semantics and ignores cancelled Presents.
+            double diffSum = 0.0;
+            for (int k = 0; k < 64; ++k) {
+                if (m_hasPrevSample) {
+                    diffSum += std::abs(static_cast<int>(tel.sampleGrid[k]) - static_cast<int>(m_prevSampleGrid[k]));
+                }
+                m_prevSampleGrid[k] = tel.sampleGrid[k];
+            }
+            tel.motionMad     = m_hasPrevSample ? (diffSum / 64.0) : 0.0;
+            tel.isFrozenFrame = m_hasPrevSample && (tel.motionMad < 0.15);
+            m_hasPrevSample   = true;
+        }
         m_telemetryValid.store(true, std::memory_order_relaxed);
-        m_lastLumaMean.store(zf.telemetry.lumaMean, std::memory_order_relaxed);
-        m_lastMotionMad.store(zf.telemetry.motionMad, std::memory_order_relaxed);
+        m_lastLumaMean.store(tel.lumaMean, std::memory_order_relaxed);
+        m_lastMotionMad.store(tel.motionMad, std::memory_order_relaxed);
 
         if (!m_motionTriggered) {
-            if (zf.telemetry.motionMad >= m_req.motionThreshold) {
+            if (tel.motionMad >= m_req.motionThreshold) {
                 m_motionTriggered = true;
             } else {
                 ++m_excludedFrames;
@@ -3156,13 +3310,13 @@ void CaptureManager::ProcessZeroCopyFrame(const ZeroCopyReadyFrame& zf, int rhi)
             }
         }
 
-        if (zf.telemetry.isBlackFrame)  m_blackFrames.fetch_add(1, std::memory_order_relaxed);
-        if (zf.telemetry.isFrozenFrame) m_frozenFrames.fetch_add(1, std::memory_order_relaxed);
-        if (zf.telemetry.motionMad > m_peakMotionMad.load(std::memory_order_relaxed)) {
-            m_peakMotionMad.store(zf.telemetry.motionMad, std::memory_order_relaxed);
+        if (tel.isBlackFrame)  m_blackFrames.fetch_add(1, std::memory_order_relaxed);
+        if (tel.isFrozenFrame) m_frozenFrames.fetch_add(1, std::memory_order_relaxed);
+        if (tel.motionMad > m_peakMotionMad.load(std::memory_order_relaxed)) {
+            m_peakMotionMad.store(tel.motionMad, std::memory_order_relaxed);
             m_peakMotionFrame.store(m_acceptedFrames.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
-        if (zf.telemetry.motionMad < 0.25 && m_acceptedFrames.load(std::memory_order_relaxed) > 15) {
+        if (tel.motionMad < 0.25 && m_acceptedFrames.load(std::memory_order_relaxed) > 15) {
             ++m_consecutiveIdle;
         } else {
             m_consecutiveIdle = 0;
@@ -3210,12 +3364,17 @@ void CaptureManager::ProcessZeroCopyFrame(const ZeroCopyReadyFrame& zf, int rhi)
 
 void CaptureManager::ProcessHarvestedFrame(const MappedReadbackFrame& rf) {
     if (rf.frameIndex > m_stopBoundaryIdx.load(std::memory_order_acquire) ||
-        !AwaitFrameCommitted(m_sessionId.load(std::memory_order_acquire), rf.frameIndex) ||
+        !AwaitFrameCommitted(m_sessionId.load(std::memory_order_acquire), rf.frameIndex, true) ||
         rf.frameIndex > m_stopBoundaryIdx.load(std::memory_order_acquire))
     {
         return;
     }
 
+    if (m_harvestedCount.load(std::memory_order_relaxed) == 0) {
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        LatchBackendMetadataLocked(m_sessionRhi.load(std::memory_order_acquire), false);
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+    }
     const uint64_t hCount = m_harvestedCount.fetch_add(1, std::memory_order_relaxed) + 1;
     if (m_req.triggerOnMotion && hCount <= m_req.skipInitialFrames) {
         ++m_excludedFrames;
@@ -3496,6 +3655,7 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
         const bool wasCq12       = m_d3d12.IsUsingCopyQueue();
         const bool wasSp12       = m_d3d12.IsUsingGpuSemiPlanar();
         const std::string fb12   = m_d3d12.GetZeroCopyFallbackReason();
+        const uint32_t slots12   = m_d3d12.GetActiveSlotCount();
         IUnknown* sessSc = nullptr;
         AcquireSRWLockShared(&m_ctrlLock);
         sessSc = m_sessionScIdentity.load(std::memory_order_acquire);
@@ -3507,6 +3667,12 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
         m_sessionCopyQueueUsed    = wasCq12;
         m_sessionSemiPlanarUsed   = wasSp12;
         m_sessionZcFallbackReason = fb12;
+        m_sessionActiveRingSlots  = slots12;
+        if (wasZc12) {
+            m_sessionSplitReconfigAttempts   = m_d3d12.GetSplitReconfigAttempts();
+            m_sessionSplitReconfigSuccesses  = m_d3d12.GetSplitReconfigSuccesses();
+            m_sessionSplitReconfigLastStatus = m_d3d12.GetSplitReconfigLastStatus();
+        }
         if (m_sessionQueueProofMode.empty()) m_sessionQueueProofMode = qProof;
         ReleaseSRWLockExclusive(&m_ctrlLock);
         if (wasZc12) {
@@ -3516,12 +3682,19 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
         tailDelivered = m_d3d11.ConsumeFrames(true, rbCb, zcCb);
         const bool wasZc11     = m_d3d11.IsUsingZeroCopy();
         const std::string fb11 = m_d3d11.GetZeroCopyFallbackReason();
+        const uint32_t slots11 = m_d3d11.GetActiveSlotCount();
         backendClean = m_d3d11.EndSession(true) && backendClean;
         AcquireSRWLockExclusive(&m_ctrlLock);
         m_sessionZeroCopyUsed     = wasZc11;
         m_sessionCopyQueueUsed    = false;
         m_sessionSemiPlanarUsed   = false;
         m_sessionZcFallbackReason = fb11;
+        m_sessionActiveRingSlots  = slots11;
+        if (wasZc11) {
+            m_sessionSplitReconfigAttempts   = m_d3d11.GetSplitReconfigAttempts();
+            m_sessionSplitReconfigSuccesses  = m_d3d11.GetSplitReconfigSuccesses();
+            m_sessionSplitReconfigLastStatus = m_d3d11.GetSplitReconfigLastStatus();
+        }
         m_sessionQueueProofMode   = "d3d11_immediate";
         ReleaseSRWLockExclusive(&m_ctrlLock);
         if (wasZc11) {
@@ -3655,10 +3828,12 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
                 }
                 if (!detSum.sidecarJsonPath.empty()) {
                     std::string scErr;
-                    (void)WriteAudioEvidenceSidecarAtomic(
-                        detSum.sidecarJsonPath,
-                        DeterministicAudioManager::BuildEvidenceJson(detSum),
-                        scErr);
+                    if (!WriteAudioEvidenceSidecarAtomic(detSum.sidecarJsonPath,
+                            DeterministicAudioManager::BuildEvidenceJson(detSum), scErr)) {
+                        if (!detSum.lastError.empty()) detSum.lastError += "; ";
+                        detSum.lastError += "sidecar_write_failed: " + scErr;
+                        audioErrMsg = detSum.lastError;
+                    }
                 }
             }
         }
@@ -3755,7 +3930,14 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
             lbSum.gtRhiSyncWaitMaxUs    = m_gtRhiSyncWaitMaxUs.load(std::memory_order_relaxed);
             lbSum.gtRhiSyncWaitTimeouts = m_gtRhiSyncWaitTimeouts.load(std::memory_order_relaxed);
             std::string scErr;
-            (void)WriteAudioEvidenceSidecarAtomic(lbSum.sidecarJsonPath, DeterministicAudioManager::BuildEvidenceJson(lbSum), scErr);
+            if (!WriteAudioEvidenceSidecarAtomic(lbSum.sidecarJsonPath, DeterministicAudioManager::BuildEvidenceJson(lbSum), scErr)) {
+                audioClean = false;
+                stAud.ok = false;
+                if (!stAud.lastError.empty()) stAud.lastError += "; ";
+                stAud.lastError += "sidecar_write_failed: " + scErr;
+                audioErrMsg = stAud.lastError;
+                m_audioRecorder.OverrideFinalStats(false, stAud.lastError, stAud.outputPath);
+            }
         }
         AcquireSRWLockExclusive(&m_ctrlLock);
         m_latchedAudioStats = std::move(stAud);
@@ -4370,7 +4552,12 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
     }
 
     std::string op = "status";
-    ExtractJsonString(jsonReq, "op", op);
+    bool invalidKey = false;
+    const auto opPos = FindMemberValue(jsonReq, "op", &invalidKey);
+    if (invalidKey) return R"({"ok":false,"error":"invalid_top_level_json_key"})";
+    if (opPos != std::string::npos && !DecodeJsonStringAt(jsonReq, opPos, op)) {
+        return "{\"ok\":false,\"error\":\"invalid_op_json_string\"}";
+    }
 
     if (op == "ping") {
         return std::string("{\"ok\":true,\"pid\":") + std::to_string(GetCurrentProcessId()) +
@@ -4604,17 +4791,42 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
     }
 
     if (op == "start") {
+        AcquireSRWLockShared(&m_ctrlLock);
+        const uint64_t startGen = m_lifecycleGen;
+        const bool unloading = m_modUnloading.load(std::memory_order_acquire);
+        const bool sealed = m_startSealed;
+        ReleaseSRWLockShared(&m_ctrlLock);
+        if (unloading) return R"({"ok":false,"recording":false,"error":"mod_unloading"})";
+        if (sealed) return R"({"ok":false,"recording":false,"error":"capture is shutting down"})";
         SessionRequest sreq{};
         std::string sVal;
         double dVal = 0.0;
         bool bVal = false;
 
-        if (ExtractJsonString(jsonReq, "request_id", sVal) && !sVal.empty()) sreq.requestId = sVal;
-        if (ExtractJsonString(jsonReq, "client_request_id", sVal) && !sVal.empty() && sreq.requestId.empty()) {
-            sreq.requestId = sVal;
+        if (FindMemberValue(jsonReq, "request_id") != std::string::npos) {
+            if (!ExtractJsonString(jsonReq, "request_id", sVal)) {
+                return R"({"ok":false,"recording":false,"error":"invalid_request_id_json_string"})";
+            }
+            if (!sVal.empty()) sreq.requestId = sVal;
         }
-        if (ExtractJsonString(jsonReq, "output_path", sVal))  sreq.outputPath  = Utf8ToW(sVal);
-        if (ExtractJsonString(jsonReq, "ffmpeg_path", sVal))  sreq.ffmpegPath  = Utf8ToW(sVal);
+        if (FindMemberValue(jsonReq, "client_request_id") != std::string::npos) {
+            if (!ExtractJsonString(jsonReq, "client_request_id", sVal)) {
+                return R"({"ok":false,"recording":false,"error":"invalid_client_request_id_json_string"})";
+            }
+            if (!sVal.empty() && sreq.requestId.empty()) sreq.requestId = sVal;
+        }
+        if (FindMemberValue(jsonReq, "output_path") != std::string::npos) {
+            if (!ExtractJsonString(jsonReq, "output_path", sVal)) {
+                return R"({"ok":false,"recording":false,"error":"invalid_output_path_json_string"})";
+            }
+            sreq.outputPath = Utf8ToW(sVal);
+        }
+        if (FindMemberValue(jsonReq, "ffmpeg_path") != std::string::npos) {
+            if (!ExtractJsonString(jsonReq, "ffmpeg_path", sVal)) {
+                return R"({"ok":false,"recording":false,"error":"invalid_ffmpeg_path_json_string"})";
+            }
+            sreq.ffmpegPath = Utf8ToW(sVal);
+        }
         if (ExtractJsonString(jsonReq, "encoder", sVal))      sreq.encoder     = sVal;
         if (ExtractJsonString(jsonReq, "codec", sVal))        sreq.codec       = sVal;
         if (ExtractJsonString(jsonReq, "chroma", sVal))       sreq.chroma      = sVal;
@@ -4844,7 +5056,27 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
             WaitForMultipleObjects(m_shutdownEvt ? 2u : 1u, wDone, FALSE, 150);
         }
 
+        // The driver builds PSOs without holding any manager, resize or frame-ring lock.
+        // The device is pinned by the hint. Publish only into the same live generation.
+        PrewarmSwapChainHint warmupHint{};
+        D3D12ComputePrepass compute12;
+        D3D11Backend::ComputeResources compute11;
+        std::string err;
+        AcquireSRWLockShared(&m_ctrlLock);
+        const bool eligible = startGen == m_lifecycleGen && ValidateStartLocked(sreq, err);
+        if (eligible && m_prewarmHint.width >= 64 && m_prewarmHint.height >= 64)
+            warmupHint = m_prewarmHint;
+        ReleaseSRWLockShared(&m_ctrlLock);
+        const bool prepared12 = warmupHint.dev12 && m_d3d12.WarmupDevice(warmupHint.dev12.Get(), compute12);
+        const bool prepared11 = warmupHint.dev11 && m_d3d11.WarmupDevice(warmupHint.dev11.Get(), compute11);
+
         AcquireSRWLockExclusive(&m_ctrlLock);
+        if (startGen != m_lifecycleGen || m_startSealed || m_modUnloading.load(std::memory_order_acquire)) {
+            const bool lostMod = m_modUnloading.load(std::memory_order_acquire);
+            ReleaseSRWLockExclusive(&m_ctrlLock);
+            return lostMod ? R"({"ok":false,"recording":false,"error":"mod_unloading"})"
+                           : R"({"ok":false,"recording":false,"error":"lifecycle_changed"})";
+        }
         // Request-ID Idempotency (`Correctness #5`: network/pipe retry with same `request_id` returns original active session reply!)
         const SessionState curStForIdem = m_state.load(std::memory_order_acquire);
         const bool curActiveForIdem = (curStForIdem == SessionState::Starting ||
@@ -4860,12 +5092,17 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
             ReleaseSRWLockExclusive(&m_ctrlLock);
             return cached;
         }
+        if (eligible && !curActiveForIdem) {
+            if (prepared12 && m_prewarmHint.dev12.Get() == warmupHint.dev12.Get())
+                m_d3d12.PublishWarmup(warmupHint.dev12.Get(), compute12);
+            if (prepared11 && m_prewarmHint.dev11.Get() == warmupHint.dev11.Get())
+                m_d3d11.PublishWarmup(warmupHint.dev11.Get(), compute11);
+        }
         uint64_t sid = 0;
-        std::string err;
         bool needDetAudioBegin = false;
         DetAudioSessionConfig detCfg{};
         PendingSessionActivation pendingAct{};
-        bool ok = StartRecordingLocked(sreq, sid, err, needDetAudioBegin, detCfg, pendingAct);
+        bool ok = eligible && StartRecordingLocked(sreq, sid, err, needDetAudioBegin, detCfg, pendingAct);
         ReleaseSRWLockExclusive(&m_ctrlLock);
 
         if (ok && needDetAudioBegin) {
@@ -5134,9 +5371,20 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
     DetAudioSessionSummary detAudSum = m_latchedDetAudioSummary;
     std::string latchedFb   = m_sessionZcFallbackReason;
     std::string latchedQPrf = m_sessionQueueProofMode;
+    std::string reqChromaCopy = m_req.chroma.empty() ? "420" : m_req.chroma;
+    std::string effChromaCopy = m_effectiveChroma.empty() ? "420" : m_effectiveChroma;
+    std::string chromaFbCopy  = m_chromaFallbackReason;
+    uint32_t    latchedSlots  = m_sessionActiveRingSlots;
+    uint32_t    latchedSplitAtt = m_sessionSplitReconfigAttempts;
+    uint32_t    latchedSplitOk  = m_sessionSplitReconfigSuccesses;
+    int         latchedSplitSt  = m_sessionSplitReconfigLastStatus;
+    DetAudioTickMismatchInfo firstVidTickMm = m_firstVideoTickMismatch;
     int         sessRhi     = m_sessionRhi;
     IUnknown*   sessSc      = m_sessionScIdentity.load(std::memory_order_acquire);
     IUnknown*   obsSc       = m_lastObservedScIdentity.load(std::memory_order_acquire);
+    const bool  sealedForStart = m_startSealed ||
+                                 m_modUnloading.load(std::memory_order_acquire) ||
+                                 m_shuttingDown.load(std::memory_order_acquire);
     uint64_t    pendingUnretriedDrops = 0;
     if (isActiveOrDraining && !m_unretriedCancelledFrameIndices.empty()) {
         const uint64_t curSub = m_submittedToRing.load(std::memory_order_acquire);
@@ -5204,7 +5452,7 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
                                                liveQProof == "dxgi_present_queue" ||
                                                liveQProof == "cadence_sole_active"));
     const bool serviceOk = m_initialized.load(std::memory_order_relaxed) && m_hooksInstalled.load(std::memory_order_relaxed) && SUCCEEDED(devRemovedHr);
-    const bool captureReady = serviceOk && !isActiveOrDraining && liveW >= 64 && liveH >= 64 && liveQueueReady;
+    const bool captureReady = serviceOk && !sealedForStart && !isActiveOrDraining && liveW >= 64 && liveH >= 64 && liveQueueReady;
     const uint64_t expFrames = ExpectedFrames();
     DXGI_FORMAT liveFmt = static_cast<DXGI_FORMAT>(m_liveFormat.load(std::memory_order_relaxed));
 
@@ -5309,6 +5557,41 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         << ",\"gt_rhi_sync_wait_total_us\":" << m_gtRhiSyncWaitTotalUs.load(std::memory_order_relaxed)
         << ",\"gt_rhi_sync_wait_max_us\":" << m_gtRhiSyncWaitMaxUs.load(std::memory_order_relaxed)
         << ",\"gt_rhi_sync_wait_timeouts\":" << m_gtRhiSyncWaitTimeouts.load(std::memory_order_relaxed)
+        << ",\"tick_delta_mismatches\":" << m_videoTickDeltaMismatches.load(std::memory_order_relaxed);
+    if (m_videoTickDeltaMismatches.load(std::memory_order_relaxed) > 0 && firstVidTickMm.valid) {
+        oss << ",\"first_tick_mismatch\":{"
+            << "\"frame_index\":" << firstVidTickMm.frameIndex
+            << ",\"present_seq\":" << firstVidTickMm.presentSeq
+            << ",\"prev_tick\":" << firstVidTickMm.prevTick
+            << ",\"tick\":" << firstVidTickMm.tick
+            << ",\"tick_delta\":" << firstVidTickMm.tickDelta
+            << ",\"qpc_us\":" << firstVidTickMm.qpcUs
+            << ",\"stage\":\"" << JsonEscape(firstVidTickMm.stage) << "\"}";
+    }
+    const uint64_t subCostSamples = m_submitCostSamples.load(std::memory_order_relaxed);
+    const uint64_t subCostAvg = subCostSamples ? (m_submitCostSumUs.load(std::memory_order_relaxed) / subCostSamples) : 0;
+    const uint32_t splitAtt = (isActiveOrDraining && zcActive)
+        ? (effRhi == 12 ? m_d3d12.GetSplitReconfigAttempts() : m_d3d11.GetSplitReconfigAttempts())
+        : latchedSplitAtt;
+    const uint32_t splitOk = (isActiveOrDraining && zcActive)
+        ? (effRhi == 12 ? m_d3d12.GetSplitReconfigSuccesses() : m_d3d11.GetSplitReconfigSuccesses())
+        : latchedSplitOk;
+    const int splitLastSt = (isActiveOrDraining && zcActive)
+        ? (effRhi == 12 ? m_d3d12.GetSplitReconfigLastStatus() : m_d3d11.GetSplitReconfigLastStatus())
+        : latchedSplitSt;
+    oss << ",\"present_hook_cost_avg_us\":" << subCostAvg
+        << ",\"present_hook_cost_max_us\":" << m_submitCostMaxUs.load(std::memory_order_relaxed)
+        << ",\"present_hook_cost_samples\":" << subCostSamples
+        << ",\"orig_present_total_us\":" << m_origPresentSumUs.load(std::memory_order_relaxed)
+        << ",\"orig_present_max_us\":" << m_origPresentMaxUs.load(std::memory_order_relaxed)
+        << ",\"orig_present_samples\":" << m_origPresentSamples.load(std::memory_order_relaxed)
+        << ",\"active_ring_slots\":" << latchedSlots
+        << ",\"requested_chroma\":\"" << JsonEscape(reqChromaCopy) << "\""
+        << ",\"effective_chroma\":\"" << JsonEscape(effChromaCopy) << "\""
+        << ",\"chroma_fallback_reason\":\"" << JsonEscape(chromaFbCopy) << "\""
+        << ",\"split_reconfig_attempts\":" << splitAtt
+        << ",\"split_reconfig_successes\":" << splitOk
+        << ",\"split_reconfig_last_status\":" << splitLastSt
         << ",\"last_submit_qpc_us\":" << m_lastSubmitQpcUs.load()
         << ",\"split_encode_mode\":" << (zcActive ? std::to_string(split) : "null")
         << ",\"bound_submit_fps\":" << m_boundSubmitFps.load()
@@ -5352,20 +5635,22 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
                 << ",\"output_path\":\"" << JsonEscape(WToUtf8(audSt.outputPath)) << "\"}";
         }
     }
-    if (rhi == 12 && m_d3d12.HasCapabilities()) {
-        RuntimeGpuCapabilities caps = m_d3d12.GetCapabilities();
-        uint64_t liveBudget = 0, liveUsage = 0;
-        if (QueryLiveVramBudget(caps.adapterLuid, liveBudget, liveUsage)) {
-            caps.vramBudgetBytes = liveBudget;
-            caps.vramUsageBytes  = liveUsage;
-        }
-        oss << ",\"gpu_capabilities\":" << CapabilitiesToJson(caps);
-    } else if (rhi == 11 && m_d3d11.HasCapabilities()) {
-        RuntimeGpuCapabilities caps = m_d3d11.GetCapabilities();
-        uint64_t liveBudget = 0, liveUsage = 0;
-        if (QueryLiveVramBudget(caps.adapterLuid, liveBudget, liveUsage)) {
-            caps.vramBudgetBytes = liveBudget;
-            caps.vramUsageBytes  = liveUsage;
+    const bool caps12 = rhi == 12 && m_d3d12.HasCapabilities();
+    if (caps12 || (rhi == 11 && m_d3d11.HasCapabilities())) {
+        auto caps = caps12 ? m_d3d12.GetCapabilities() : m_d3d11.GetCapabilities();
+        const uint64_t now = GetTickCount64();
+        {
+            std::lock_guard lock(m_statusBudgetMu);
+            if (now >= m_statusBudgetUntil || caps.adapterLuid.LowPart != m_statusBudgetLuid.LowPart ||
+                caps.adapterLuid.HighPart != m_statusBudgetLuid.HighPart) {
+                m_statusBudgetLuid = caps.adapterLuid;
+                QueryLiveVramBudget(caps.adapterLuid, m_statusBudgetBytes, m_statusUsageBytes);
+                m_statusBudgetUntil = now + 500;
+            }
+            if (m_statusBudgetBytes) {
+                caps.vramBudgetBytes = m_statusBudgetBytes;
+                caps.vramUsageBytes = m_statusUsageBytes;
+            }
         }
         oss << ",\"gpu_capabilities\":" << CapabilitiesToJson(caps);
     }

@@ -21,6 +21,7 @@ struct MockEngineState {
     bool     hudDestroyed              = false;
     bool     seqDestroyed              = false;
     bool     world1Destroyed           = false;
+    bool     kslDestroyed              = false;
 
     // GameplayStatics / KismetSystemLibrary simulation
     bool     hasGetWorldDeltaSeconds   = true;
@@ -177,6 +178,21 @@ struct MockEngineState {
     int      fstringDtorCalls          = 0;
     int      execConsoleArgChecksOk    = 0;
     int      intPointStaticFindHits    = 0;
+    int      staticFindSlowCalls       = 0;
+    int      findFirstOfCalls          = 0;
+    int      findAllOfCalls            = 0;
+    int      fullNameCalls             = 0;
+    int      processEventCalls         = 0;
+    int      getFrameCountCalls        = 0;
+    int      getFuncCalls              = 0;
+    int      playLookups               = 0;
+    int      loopingLookups            = 0;
+    int      vectorLookups             = 0;
+    int      rangeLookups              = 0;
+    bool     replaceHookFunctions      = false;
+    bool     manyActors                = false;
+    int      actorLookups              = 0;
+    int      extraActorNameCalls       = 0;
     char     lastResCmdExecuted[64]{};
 
     // Reflection exception & hook-firewall simulation controls (D-08 / D-09)

@@ -48,6 +48,12 @@ public:
     virtual void* StaticFindObject(const wchar_t* fullPath) = 0;
     virtual void* FindFirstByClass(const wchar_t* shortClassName) = 0;
     virtual std::vector<void*> FindAllByClass(const wchar_t* shortClassName) = 0;
+    virtual std::vector<void*> FindNamedCandidates(const wchar_t* cls, std::vector<std::wstring>& names) {
+        auto objects = FindAllByClass(cls);
+        names.clear();
+        for (void* obj : objects) names.push_back(GetObjectFullName(obj));
+        return objects;
+    }
     virtual void* FindPlayerController0(void* world) = 0;
     virtual void* ResolveGameplayStaticsCdo() = 0;
     virtual double ReadWorldDeltaSecondsSec(void* world, double fallbackSec) = 0;
@@ -85,6 +91,7 @@ public:
     virtual bool EnsureCamSeqHooksRegistered() = 0;
     // Synchronizes ScriptHooks (RegisterHook/UnregisterHook) strictly inside a verified GT callback before RPC ack/start.
     virtual void SyncCamSeqScriptHooksOnGameThread() {}
+    virtual bool HasRegisteredCamSeqHooks() const { return false; }
     // Signals off-callback Worker thread to unregister PE hooks once CameraSequencerController is idle.
     virtual void NotifyCamSeqHooksIdleChanged() = 0;
     // Invoked synchronously on GT during `restore_all` so EngineGT unwinds strictly between Session and Persistent CamSeq (cross-module LIFO).
@@ -353,13 +360,13 @@ private:
 
     struct CachedFns {
         uint64_t worldGen = 0;
+        bool cameraReady = false;
+        bool rangesReady = false;
         void*    fnCreateLevelSequencePlayer      = nullptr;
         void*    fnSeqPlay                        = nullptr;
         void*    fnSeqPlayLooping                 = nullptr;
         void*    fnSeqPlayTo                      = nullptr;
         void*    fnSeqSetDisableCameraCuts        = nullptr;
-        void*    fnSeqStop                        = nullptr;
-        void*    fnSeqStopAtCurrentTime           = nullptr;
         void*    fnSetViewTargetWithBlend         = nullptr;
         void*    fnGetViewTarget                  = nullptr;
         void*    fnBeginDeferredActorSpawn        = nullptr;
@@ -370,8 +377,6 @@ private:
         void*    fnK2DestroyActor                 = nullptr;
         void*    fnGetCameraComponent             = nullptr;
         void*    fnSetFieldOfView                 = nullptr;
-        void*    fnSetAspectRatio                 = nullptr;
-        void*    fnSetConstrainAspectRatio        = nullptr;
         void*    fnDoesSocketExist                = nullptr;
         void*    fnGetSocketLocation              = nullptr;
         void*    fnSeqSetFrameRange               = nullptr;
@@ -467,6 +472,9 @@ private:
         WeakObjectHandle lockedCam{};
         WeakObjectHandle followTarget{};
         WeakObjectHandle followSkelComp{};
+        uint64_t lastSearchFrame = UINT64_MAX;
+        double nextSearchSec = 0.0;
+        double searchDelaySec = 0.25;
         bool             timelineTriggered       = false;
         bool             holdElapsedZeroThisTick = false;
         double           timelineElapsedSec      = 0.0;
@@ -517,7 +525,10 @@ private:
     static bool ParseSeqRangesSpec(const std::string& json, std::vector<SeqRangeRule>& outRules, std::string& outErr);
 
     // GameThread reflection & cache maintenance
-    void RefreshCachesOnGt(uint64_t worldGen);
+    void RefreshCachesOnGt(uint64_t worldGen, bool camera, bool ranges);
+    void LoadCameraCacheOnGt();
+    void LoadRangeCacheOnGt();
+    void LoadSharedCacheOnGt();
     void RefreshActiveMaskAndHooksOnGt();
     bool ExecuteCommandOnGt(const GtCommand& cmd, std::string& outJson);
 
@@ -589,7 +600,9 @@ private:
     bool InvokeSetFrameRange(void* seqPlayer, int32_t startFrame, int32_t durationFrames, float subFrames, int32_t& outArgCount, bool* outHasSubFrames = nullptr);
     bool InvokeSetPlaybackPosition(void* seqPlayer, int32_t targetFrame, float subFrame);
 
-    std::string BuildStatusJsonLocked() const;
+    void AppendReadback(AppliedRangeReadback rb);
+    std::string BuildReadbacksJson() const;
+    std::string BuildStatusJsonLocked(bool includeReadbacks = true) const;
     void UpdatePublishedStatusSnapshot();
 
     ICamSeqReflectionApi* m_refl     = nullptr;
@@ -614,15 +627,22 @@ private:
     mutable std::mutex    m_statusMu;
     std::string           m_publishedStatusJson = R"({"ok":true,"armed":false,"anti_cut_active":false})";
 
+    std::string           m_publishedReadbacksJson;
+
     // Strictly GameThread-only state
     StructLayoutCache                 m_layouts{};
     CachedFns                         m_cached{};
     WeakObjectHandle                  m_lastObservedWorld{};
+    WeakObjectHandle                  m_tickPc{};
+    double                            m_nextPcProbeSec = 0.0;
     uint64_t                          m_localWorldGen = 0;
     std::vector<UndoEntry>            m_undoStack;
     std::vector<UndoEntry>            m_deferredUndo;
     std::vector<CreatedSeqEntry>      m_createdSeqMap;
-    std::vector<AppliedRangeReadback> m_lastRangeReadbacks;
+    std::deque<AppliedRangeReadback>  m_lastRangeReadbacks;
+    bool                              m_readbacksDirty = true;
+    uint64_t                          m_followFrame = 0;
+    double                            m_followClockSec = 0.0;
 
     CameraLayerState                  m_persistentCam{};
     CameraLayerState                  m_sessionCam{};

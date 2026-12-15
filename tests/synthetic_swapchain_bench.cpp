@@ -1492,6 +1492,98 @@ bool RunLateAttachMultiQueueD3D12Test(
            (probe.frames == 30) && (!expectZeroCopy || zcVal);
 }
 
+enum class D11Probe { None, Burst, Paced16, NoMotion, Idle };
+
+bool CheckD3D11Motion(IDXGISwapChain* sc, ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                      bool zc, const std::string& path, const std::string& escapedPath,
+                      D11Probe probe, bool fp16) {
+    const bool trigger = probe == D11Probe::Burst || probe == D11Probe::Paced16;
+    const bool idle = probe == D11Probe::Idle;
+    std::string reply;
+    const std::string start = "{\"op\":\"start\",\"output_path\":\"" + escapedPath +
+        "\",\"pacing\":\"every_present\",\"fps\":60,\"low_vram\":true,\"chroma\":\"444\","
+        "\"strict_no_drop\":true," +
+        (trigger ? "\"trigger_on_motion\":true,\"skip_initial_frames\":4," :
+         idle ? "\"stop_on_idle_frames\":3," : "") +
+        (zc ? "\"codec\":\"av1\",\"zero_copy\":true}" : "\"codec\":\"hevc\",\"zero_copy\":false}");
+    bool ok = false;
+    if (!PipeRpcCall(start, reply) || !JsonGetBool(reply, "ok", ok) || !ok) {
+        std::printf("Motion start failed: %s\n", reply.c_str());
+        return false;
+    }
+    auto present = [&](float level, unsigned count) {
+        for (unsigned i = 0; i < count; ++i) {
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> bb;
+            Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+            if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&bb))) ||
+                FAILED(dev->CreateRenderTargetView(bb.Get(), nullptr, &rtv))) return false;
+            const float gray[4] = {level, level, level, 1.f};
+            ctx->ClearRenderTargetView(rtv.Get(), gray);
+            if (FAILED(sc->Present(0, 0))) return false;
+            if (probe != D11Probe::Burst) Sleep(16);
+        }
+        return true;
+    };
+    if (!trigger) {
+        // Exercise asynchronous telemetry before any blocking drain. Idle counts start at frame 17.
+        bool valid = false, active = false;
+        const bool sampled = present(.25f, 10) && PipeRpcCall(R"({"op":"status"})", reply) &&
+            JsonGetStr(reply, "state") == "recording" && JsonGetBool(reply, "telemetry_valid", valid) && valid &&
+            JsonGetBool(reply, "zero_copy_active", active) && active;
+        const bool submitted = sampled && (!idle || present(.25f, 10));
+        if (idle && submitted) PipeRpcCall(R"({"op":"wait","timeout_ms":5000})", reply);
+        const bool stopped = PipeRpcCall(R"({"op":"stop","timeout_ms":12000})", reply);
+        double frames = 0;
+        const int expected = idle ? 19 : 10;
+        ok = submitted && stopped && JsonGetStr(reply, "state") == "completed" &&
+             JsonGetStr(reply, "stop_reason") == (idle ? "auto_idle_detected" : "manual_stop") &&
+             JsonGetDouble(reply, "encoded_frames", frames) && frames == expected &&
+             QueryFfprobeSummary(path).frames == expected;
+        std::printf("[D3D11-01] %s paced16 %s telemetry_valid=%s frames=%.0f reason=%s %s\n",
+                    fp16 ? "FP16" : "SDR", idle ? "idle" : "nomot", valid ? "true" : "false",
+                    frames, JsonGetStr(reply, "stop_reason").c_str(), ok ? "PASS" : reply.c_str());
+        return ok;
+    }
+    auto checkStage = [&](bool waiting) {
+        const auto deadline = GetTickCount64() + 4000;
+        do {
+            double harvested = 0, slots = 0, luma = 0, mad = -1, encoded = -1;
+            bool active = false, valid = false;
+            if (!PipeRpcCall(R"({"op":"status"})", reply)) return false;
+            if (JsonGetStr(reply, "state") != "recording") break;
+            if (JsonGetDouble(reply, "harvested_frames", harvested) && harvested >= (waiting ? 5 : 1) &&
+                JsonGetBool(reply, "telemetry_valid", valid) && valid == waiting &&
+                JsonGetDouble(reply, "encoded_frames", encoded) && encoded == 0 &&
+                JsonGetBool(reply, "zero_copy_active", active) && active == zc &&
+                JsonGetDouble(reply, "active_ring_slots", slots) && slots == (zc ? 3 : 4) &&
+                JsonGetStr(reply, "requested_chroma") == "444" && JsonGetStr(reply, "effective_chroma") == "420" &&
+                JsonGetStr(reply, "chroma_fallback_reason") == (zc ? "av1_zerocopy_420_only" : "readback_semiplanar_420_only") &&
+                JsonGetDouble(reply, "motion_mad", mad) && mad == 0 &&
+                JsonGetDouble(reply, "luma_mean", luma) && (!waiting || !fp16 || luma == 244)) {
+                std::printf("[R6-05/06] %s %s slots=%.0f 444->420 reason=%s harvested=%.0f luma=%.0f mad=%.0f\n",
+                            zc ? "ZC" : "readback", waiting ? "waiting" : "skip", slots,
+                            JsonGetStr(reply, "chroma_fallback_reason").c_str(), harvested, luma, mad);
+                return true;
+            }
+            Sleep(10);
+        } while (GetTickCount64() < deadline);
+        std::printf("Motion stage failed: %s\n", reply.c_str());
+        return false;
+    };
+    // FP16 scRGB at 200 nits paper white: single ACES gives 244 -> 246,
+    // double ACES gives 229 -> 229 and never crosses the default 1.2 MAD gate.
+    const bool stages = present(0.f, 4) && checkStage(false) &&
+                        present(fp16 ? 4.5f : .25f, 4) && checkStage(true) && present(fp16 ? 5.25f : .75f, 3);
+    if (!PipeRpcCall(R"({"op":"stop","timeout_ms":12000})", reply) || !stages) return false;
+    double frames = 0, luma = 0, peak = 0;
+    ok = JsonGetStr(reply, "state") == "completed" && JsonGetDouble(reply, "encoded_frames", frames) && frames == 3 &&
+         JsonGetDouble(reply, "luma_mean", luma) && JsonGetDouble(reply, "peak_motion_mad", peak) &&
+         (fp16 ? (luma == 246 && peak == 2) : peak >= 1.2) && QueryFfprobeSummary(path).frames == 3;
+    std::printf("[R6-02/06] %s luma=%.0f peak_mad=%.2f frames=%.0f %s\n",
+                fp16 ? "FP16 CS_Telemetry11" : zc ? "SDR CS_Telemetry11" : "readback", luma, peak, frames, ok ? "PASS" : reply.c_str());
+    return ok;
+}
+
 bool RunD3D11Test(
     const char*        title,
     uint32_t           w,
@@ -1499,7 +1591,9 @@ bool RunD3D11Test(
     uint32_t           totalFrames,
     bool               expectZeroCopy,
     bool               resizeMidway,
-    const std::string& outMp4)
+    const std::string& outMp4,
+    D11Probe           motionProbe = D11Probe::None,
+    bool               fp16 = false)
 {
     std::printf("\n[BENCH] === %s (%ux%u exact_presents=%u resize=%d) ===\n",
         title, w, h, totalFrames, resizeMidway ? 1 : 0);
@@ -1509,7 +1603,7 @@ bool RunD3D11Test(
     sd.BufferCount       = 2;
     sd.BufferDesc.Width  = w;
     sd.BufferDesc.Height = h;
-    sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.BufferDesc.Format = fp16 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     sd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow      = hwnd;
     sd.SampleDesc.Count  = 1;
@@ -1536,6 +1630,15 @@ bool RunD3D11Test(
         else escPath.push_back(c);
     }
 
+    if (motionProbe != D11Probe::None) {
+        const bool result = CheckD3D11Motion(sc, dev, ctx, expectZeroCopy, outMp4, escPath, motionProbe, fp16);
+        ctx->Release();
+        dev->Release();
+        sc->Release();
+        DestroyWindow(hwnd);
+        return result;
+    }
+
     std::string startResp;
     std::string startJson = "{\"op\":\"start\",\"output_path\":\"" + escPath +
                             "\",\"fps\":60,\"codec\":\"hevc\",\"pacing\":\"every_present\",\"qp\":20,\"low_vram\":true," +
@@ -1543,6 +1646,10 @@ bool RunD3D11Test(
     if (!PipeRpcCall(startJson, startResp)) return false;
     std::printf("  start (pipe) -> %s\n", startResp.c_str());
 
+    std::string warm;
+    double warmSlots = 0;
+    const bool prewarmed = PipeRpcCall(R"({"op":"status"})", warm) &&
+                           JsonGetDouble(warm, "active_ring_slots", warmSlots);
     for (uint32_t f = 0; f < totalFrames; ++f) {
         if (resizeMidway && f == totalFrames / 2) {
             HRESULT rhr = sc->ResizeBuffers(2, w + 64, h + 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
@@ -1582,6 +1689,13 @@ bool RunD3D11Test(
     JsonGetDouble(stopStr, "luma_mean", luma);
     JsonGetDouble(stopStr, "peak_motion_mad", mad);
 
+    double finalSlots = 0;
+    if (!prewarmed || !JsonGetDouble(stopStr, "active_ring_slots", finalSlots) ||
+        warmSlots != finalSlots || finalSlots != (zcVal ? 3 : 4)) {
+        std::printf("  ASSERT FAILED: D3D11 slots prewarm=%.0f final=%.0f\n", warmSlots, finalSlots);
+        return false;
+    }
+    std::printf("[R6-05/06] D3D11 slots prewarm=%.0f final=%.0f\n", warmSlots, finalSlots);
     if (!okVal ||
         static_cast<uint32_t>(subFrames + 0.5) != totalFrames ||
         static_cast<uint32_t>(encFrames + 0.5) != totalFrames ||
@@ -2096,7 +2210,37 @@ bool RunPresentDoNotWaitCancelTest(PFN_uecap_tick fnTick, uint32_t w, uint32_t h
                 doubleRejectSameTickRetryOk ? 1 : 0, JsonGetStr(drStop, "state").c_str(), drEnc, drDrop);
         }
         DeleteFileA(dblRejMp4.c_str());
-        unretriedTickDropCaught = unretriedTickDropCaught && postMaxBoundaryClean && doubleRejectSameTickRetryOk;
+        // Wrap the 128-slot verdict ring while retiring rejections on successive FIFO harvests.
+        constexpr int retryTicks = 132;
+        std::string wrapStart, wrapStop;
+        bool wrapOk = false;
+        if (PipeRpcCall("{\"op\":\"start\",\"output_path\":\"" + escDbl +
+                "\",\"fps\":60,\"codec\":\"hevc\",\"zero_copy\":false,\"strict_no_drop\":true,\"pacing\":\"game_tick\"}", wrapStart) &&
+            wrapStart.find("\"ok\":true") != std::string::npos) {
+            auto waitForGpu = [&]() {
+                return fence->GetCompletedValue() >= fv ||
+                    (SUCCEEDED(fence->SetEventOnCompletion(fv, fEvt)) && WaitForSingleObject(fEvt, 2000) == WAIT_OBJECT_0);
+            };
+            fnTick();
+            bool presented = SUCCEEDED(renderMarkerPresent(0, false, 0)) && waitForGpu();
+            for (int f = 1; f <= retryTicks && presented; ++f) {
+                fnTick();
+                presented = FAILED(renderMarkerPresent(255, false, DXGI_PRESENT_ALLOW_TEARING)) && waitForGpu() &&
+                            SUCCEEDED(renderMarkerPresent(f, false, 0)) && waitForGpu();
+            }
+            PipeRpcCall("{\"op\":\"stop\",\"timeout_ms\":15000}", wrapStop);
+            double submitted = -1, expected = -1, encoded = -1, dropped = -1;
+            JsonGetDouble(wrapStop, "submitted_frames", submitted);
+            JsonGetDouble(wrapStop, "expected_frames", expected);
+            JsonGetDouble(wrapStop, "encoded_frames", encoded);
+            JsonGetDouble(wrapStop, "dropped_frames", dropped);
+            wrapOk = presented && JsonGetStr(wrapStop, "state") == "completed" && submitted == 1 + 2 * retryTicks &&
+                     expected == 1 + retryTicks && encoded == expected && dropped == 0;
+            std::printf("  UC-5 verdict ring wrap + same-tick retries: ok=%d sub=%.0f exp=%.0f enc=%.0f drop=%.0f\n",
+                        wrapOk ? 1 : 0, submitted, expected, encoded, dropped);
+        }
+        DeleteFileA(dblRejMp4.c_str());
+        unretriedTickDropCaught = unretriedTickDropCaught && postMaxBoundaryClean && doubleRejectSameTickRetryOk && wrapOk;
     }
 
     CloseHandle(fEvt);
@@ -2350,8 +2494,14 @@ bool RunGameTickHonestPacingTest(HMODULE hDll, PFN_uecap_tick fnTick, const std:
             JsonGetBool(optStop, "ok", stopOk);
             JsonGetBool(optStop, "pacing_degraded", deg);
             JsonGetDouble(optStop, "encoded_frames", enc);
+            double mismatches = -1, firstDelta = -1;
+            JsonGetDouble(optStop, "tick_delta_mismatches", mismatches);
+            JsonGetDouble(optStop, "tick_delta", firstDelta);
+            std::printf("[R6-04] fallback encoded=%.0f tick_delta_mismatches=%.0f first_delta=%.0f\n",
+                        enc, mismatches, firstDelta);
             const auto probe = QueryFfprobeSummary(optMp4);
-            okOptIn = stopOk && deg &&
+            okOptIn = stopOk && deg && mismatches == enc && firstDelta == 0 &&
+                      optStop.find("\"first_tick_mismatch\":{\"frame_index\":0,") != std::string::npos &&
                       JsonGetStr(optStop, "state") == "completed" &&
                       static_cast<int>(enc + 0.5) >= 6 &&
                       probe.frames == static_cast<int>(enc + 0.5);
@@ -2366,6 +2516,31 @@ bool RunGameTickHonestPacingTest(HMODULE hDll, PFN_uecap_tick fnTick, const std:
     dev.Reset();
     DestroyWindow(hwnd);
     return okAckLocked && okZeroPresentAutoFail && okLowPresentAutoFail && okMidLossAutoFail && okOptIn;
+}
+
+bool CheckTopLevelStrings(PFN_uecap_cmd cmd) {
+    auto check = [&](const std::string& request, const char* expected) {
+        char response[8192]{};
+        cmd(request.c_str(), response, sizeof(response));
+        if (std::strstr(response, expected)) return true;
+        std::printf("[R6-03] expected %s, got %s\n", expected, response);
+        return false;
+    };
+    const char* keyError = "invalid_top_level_json_key";
+    const char* opError = "invalid_op_json_string";
+    const bool ok =
+        check(R"({"\u006fp" : "p\u0069ng","nested":{"op":"start"},"\uD83D\uDE00":0})", "\"pipe\":") &&
+        check(R"({"op":"ping"x})", opError) && check("{\"op\":\"ping\"", opError) &&
+        check("{\"op\":\"pin\tg\"}", opError) && check(R"({"op":"\u0000"})", opError) &&
+        check(R"({"op":"ping","\q":0})", keyError) && check(R"({"\ud800":0,"op":"ping"})", keyError) &&
+        check(R"({"op":"ping","\u0000":0})", keyError) && check(R"({"op"x:"ping"})", keyError) &&
+        check("{\"op\":\"ping\",\"a\nb\":1}", keyError) &&
+        check(R"({"op":"start","request_id":"a\uD83D\uDE00\tb","output_path":"x"junk})", "invalid_output_path") &&
+        check(R"({"op":"start","ffmpeg_path":"x"x})", "invalid_ffmpeg_path") &&
+        check(R"({"op":"start","request_id":")" + std::string(4096, 'a') + "\"}", "output_path is required") &&
+        check(R"({"op":"start","request_id":")" + std::string(4097, 'a') + "\"}", "invalid_request_id");
+    std::printf("[R6-03] JSON escaped keys, controls, delimiters, surrogate pairs, 4096-byte limit: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 } // namespace
@@ -2391,6 +2566,10 @@ int wmain(int argc, wchar_t** argv) {
         std::filesystem::path root = argv[2];
         return RunNvencCompletionBench((root / L"test15_sync_uhq.mp4").wstring(), false) &&
                RunNvencCompletionBench((root / L"test16_async_lookahead.mp4").wstring(), true) ? 0 : 2;
+    }
+    if (argc == 3 && !wcscmp(argv[1], L"--r6-control")) {
+        return RunVerifier(L"python -B -X utf8 " + Quoted(ProjectRoot() / L"tests/verify_capture_control.py") +
+                           L" " + Quoted(std::filesystem::absolute(argv[2])) + L" --sticky-only") ? 0 : 2;
     }
     std::wstring dllPath = L"Mods\\UECapture\\dlls\\main.dll";
     std::wstring outDir  = L"build\\test_outputs";
@@ -2426,6 +2605,35 @@ int wmain(int argc, wchar_t** argv) {
     PFN_uecap_shut fnShut= nullptr;
     PFN_uecap_cmd  fnCmd = nullptr;
     PFN_uecap_tick fnTick= nullptr;
+
+    if (argc == 4 && !wcscmp(argv[3], L"--r6-native")) {
+        hDll = LoadLibraryW(dllPath.c_str());
+        if (!hDll) return 1;
+        fnInit = reinterpret_cast<PFN_uecap_init>(GetProcAddress(hDll, "uecap_initialize"));
+        fnShut = reinterpret_cast<PFN_uecap_shut>(GetProcAddress(hDll, "uecap_shutdown"));
+        fnCmd  = reinterpret_cast<PFN_uecap_cmd>(GetProcAddress(hDll, "uecap_command_json"));
+        fnTick = reinterpret_cast<PFN_uecap_tick>(GetProcAddress(hDll, "uecap_notify_game_tick"));
+        if (!fnInit || !fnShut || !fnCmd || !fnTick || !fnInit(outDir.c_str())) return 1;
+        const bool json = CheckTopLevelStrings(fnCmd);
+        const bool warm = RunD3D11Test("D3D11 prewarm", 320, 192, 8, false, false, makePath("r6_warm.mp4"));
+        const bool rb = RunD3D11Test("D3D11 readback motion", 320, 192, 11, false, false, makePath("r6_rb.mp4"), D11Probe::Burst);
+        bool asyncOk = true;
+        for (bool fp16 : {true, false}) {
+            for (auto probe : {D11Probe::Burst, D11Probe::Paced16, D11Probe::NoMotion, D11Probe::Idle}) {
+                const std::string tag = std::string(fp16 ? "FP16_" : "SDR_") +
+                    (probe == D11Probe::Burst ? "burst" : probe == D11Probe::Paced16 ? "paced16" :
+                     probe == D11Probe::NoMotion ? "nomot_paced16" : "idle_paced16");
+                asyncOk &= RunD3D11Test(tag.c_str(), 640, 360, probe == D11Probe::Idle ? 20 :
+                    probe == D11Probe::NoMotion ? 10 : 11, true, false,
+                    makePath(("r7_" + tag + ".mp4").c_str()), probe, fp16);
+            }
+        }
+        const bool tick = RunGameTickHonestPacingTest(hDll, fnTick, makePath("r6_tick"));
+        fnShut();
+        FreeLibrary(hDll);
+        std::printf("[R6] json=%d prewarm=%d readback=%d async=%d fallback=%d\n", json, warm, rb, asyncOk, tick);
+        return json && warm && rb && asyncOk && tick ? 0 : 2;
+    }
 
     bool ok0 = RunLateAttachMultiQueueD3D12Test(
         dllPath, fnInit, fnShut, fnCmd, fnTick, hDll, w1, h1, false, makePath("test0_d3d12_late_attach_multiqueue.mp4"));
@@ -2533,6 +2741,22 @@ int wmain(int argc, wchar_t** argv) {
         "Test 6: D3D11 In-VRAM Zero-Copy + GPU 8x8 Telemetry + Mid-Stream ResizeBuffers",
         w1, h1, 40, hwD11ZeroCopy, true, makePath("test6_d3d11_zerocopy.mp4"));
 
+    // F5-1: Archiving a completed Zero-Copy MP4 before a subsequent D3D11 readback session must not fail EndSession().
+    bool ok6b = ok6;
+    if (ok6 && hwD11ZeroCopy) {
+        const std::string t6Path = makePath("test6_d3d11_zerocopy.mp4");
+        const std::string t6Arch = makePath("test6_d3d11_zerocopy_archived.mp4");
+        std::error_code ec;
+        std::filesystem::remove(t6Arch, ec);
+        std::filesystem::rename(t6Path, t6Arch, ec);
+        const bool moved = !ec && !std::filesystem::exists(t6Path, ec);
+        ok6b = moved && RunD3D11Test(
+            "Test 6b: D3D11 Readback After Archived Zero-Copy",
+            w1, h1, 20, false, false, makePath("test6b_d3d11_readback_after_archived_zc.mp4"));
+        std::error_code ec2;
+        std::filesystem::rename(t6Arch, t6Path, ec2);
+    }
+
     D3D12BenchExpect e7{};
     e7.expectZeroCopy  = hwZeroCopySupported;
     e7.expectTelemetry = hwZeroCopySupported;
@@ -2542,6 +2766,15 @@ int wmain(int argc, wchar_t** argv) {
         w1, h1, DXGI_FORMAT_B8G8R8A8_UNORM, 22, false, e7, "realtime",
         ",\"codec\":\"hevc\",\"zero_copy\":true",
         makePath("test7_d3d12_realtime_vfr_hitch.mp4"));
+    // F5-2: Also cover AV1 Zero-Copy realtime VFR so the final sample duration (>1 us) is verified on AV1 IVF->MP4.
+    bool ok7b = ok7;
+    if (probeResp.find("\"hw_av1\":true") != std::string::npos) {
+        ok7b = RunD3D12PipelinedTest(
+            fnTick, "Test 7b: Realtime VFR AV1 Zero-Copy Tail Duration",
+            w1, h1, DXGI_FORMAT_B8G8R8A8_UNORM, 22, false, e7, "realtime",
+            ",\"codec\":\"av1\",\"zero_copy\":true",
+            makePath("test7b_d3d12_realtime_av1_vfr.mp4"));
+    }
 
     D3D12BenchExpect readback = e4;
     readback.simulateHitchMs = 330;
@@ -2754,8 +2987,8 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     const bool hostOk = ok8 && VerifyHostControls(outDir, dllPath);
-    std::printf("\n[BENCH SUMMARY] ok0=%d ok1=%d ok2a=%d ok2b=%d ok3=%d ok4=%d ok5=%d ok6=%d ok7=%d "
+    std::printf("\n[BENCH SUMMARY] ok0=%d ok1=%d ok2a=%d ok2b=%d ok3=%d ok4=%d ok5=%d ok6=%d ok6b=%d ok7=%d ok7b=%d "
                 "ok8=%d ok9=%d ok10=%d ok11=%d ok12=%d ok13=%d ok14=%d ok17=%d ok18=%d ok18b=%d cancellation=%d nvenc_modes=%d host=%d\n",
-                ok0, ok1, ok2a, ok2b, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11, ok12, ok13, ok14, ok17, ok18, ok18b, cancelOk, modesOk, hostOk);
-    return (ok0 && ok1 && ok2a && ok2b && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 && ok14 && ok17 && ok18 && ok18b && cancelOk && modesOk && hostOk) ? 0 : 2;
+                ok0, ok1, ok2a, ok2b, ok3, ok4, ok5, ok6, ok6b, ok7, ok7b, ok8, ok9, ok10, ok11, ok12, ok13, ok14, ok17, ok18, ok18b, cancelOk, modesOk, hostOk);
+    return (ok0 && ok1 && ok2a && ok2b && ok3 && ok4 && ok5 && ok6 && ok6b && ok7 && ok7b && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 && ok14 && ok17 && ok18 && ok18b && cancelOk && modesOk && hostOk) ? 0 : 2;
 }

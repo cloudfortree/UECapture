@@ -173,9 +173,11 @@ private:
     };
 
     bool InitializeCommon(const wchar_t* modRootDir, bool runLateFallbackImmediately, bool markAudioUnprovenLate, bool clearModUnloading);
+    bool ValidateStartLocked(const SessionRequest& req, std::string& outErr);
     bool StartRecordingLocked(const SessionRequest& req, uint64_t& outSessionId, std::string& outErr,
                               bool& outNeedDetAudioBegin, DetAudioSessionConfig& outDetCfg, PendingSessionActivation& outActivation);
     void ActivateSessionResourcesLocked(uint64_t sid, const PendingSessionActivation& act);
+    void LatchBackendMetadataLocked(int rhi, bool zeroCopy);
     void RollbackFailedDetAudioStart(uint64_t sid, const std::string& err);
     bool RemuxVideoWithAudioNative(const std::wstring& videoPath, const std::wstring& wavPath,
                                    const std::string& audioCodec, uint64_t expectedFrames,
@@ -200,7 +202,7 @@ private:
     bool EffectiveBackpressure() const;
     bool EffectiveFailOnDrop() const;
     void CheckAutoStopAfterCommit(uint64_t sourceFrameIdx, int64_t ptsUs);
-    bool AwaitFrameCommitted(uint64_t sessionId, uint64_t frameIdx);
+    bool AwaitFrameCommitted(uint64_t sessionId, uint64_t frameIdx, bool harvesting = false);
     void EnqueueGtWorkItem(GtWorkItem::Action action, uint64_t sessionId, const std::string& optionsJson = "");
     void ResetTickSyncForSessionStartLocked();
     void ClearTickSyncActiveLocked();
@@ -209,6 +211,10 @@ private:
     public:
         explicit HostSinkAdapter(CaptureManager* owner) : m_owner(owner) {}
         void NotifyGameTick() override { m_owner->NotifyGameTick(); }
+        bool HasActiveCaptureSession() const override {
+            const SessionState st = m_owner->m_state.load(std::memory_order_acquire);
+            return st == SessionState::Starting || st == SessionState::Recording || st == SessionState::Draining;
+        }
         LiveCaptureStatusSnapshot QueryLiveStatus() override { return m_owner->QueryLiveStatusSnapshot(); }
         bool SubmitEngineAck(uint64_t sid, bool applied, const std::string& err, const std::string& detCs) override;
         uint64_t AllocateCrossModuleApplySeq() override {
@@ -226,6 +232,7 @@ private:
         explicit CamSeqHookHostAdapter(CaptureManager* owner) : m_owner(owner) {}
         bool EnsureCamSeqHooksRegistered() override;
         void SyncCamSeqScriptHooksOnGameThread() override;
+        bool HasRegisteredCamSeqHooks() const override;
         void NotifyCamSeqHooksIdleChanged() override;
         void OnCamSeqRestoreAllExecuted() override;
         uint64_t AllocateCrossModuleApplySeq() override {
@@ -259,6 +266,9 @@ private:
     static constexpr uint32_t kEncQueueSlots = 8;
 
     std::mutex            m_lifecycle;
+    // Protected by m_ctrlLock. A reload may clear m_modUnloading while a prior start is warming up.
+    uint64_t              m_lifecycleGen = 0;
+    bool                  m_startSealed = false;
     std::atomic<bool>     m_initialized{ false };
     std::atomic<bool>     m_shuttingDown{ false };
     std::atomic<bool>     m_modUnloading{ false };
@@ -304,7 +314,9 @@ private:
     std::atomic<uint64_t> m_excludedFrames{0};
     uint32_t              m_preSkippedPresents = 0;
     FrameVerdictSlot      m_verdictRing[kVerdictRingCap]{};
-    std::vector<uint64_t> m_cancelledFrameIndices;
+    // Sorted outstanding rejections. Only the FIFO harvest worker retires a prefix.
+    std::deque<uint64_t>  m_cancelledFrameIndices;
+    uint64_t              m_retiredCancellationCount = 0;
     std::atomic<uint64_t> m_lastSubmitQpcUs{0};
     std::atomic<uint64_t> m_firstDeliveredQpcUs{0};
     std::atomic<uint64_t> m_gtDeadline{0};
@@ -351,6 +363,13 @@ private:
     std::atomic<IUnknown*> m_lastObservedScIdentity{nullptr};
     HWND                  m_lastObservedHwnd       = nullptr;
     PrewarmSwapChainHint  m_prewarmHint{};
+
+    // Status telemetry only. Allocation gates always query the adapter directly.
+    std::mutex            m_statusBudgetMu;
+    LUID                  m_statusBudgetLuid{};
+    uint64_t              m_statusBudgetUntil = 0;
+    uint64_t              m_statusBudgetBytes = 0;
+    uint64_t              m_statusUsageBytes = 0;
     std::atomic<IUnknown*> m_sessionScIdentity{nullptr};
     std::atomic<uint64_t> m_totalPresents{ 0 };
     std::atomic<uint64_t> m_occludedPresents{ 0 };
@@ -367,6 +386,8 @@ private:
     std::atomic<uint64_t> m_gtRhiSyncWaitTotalUs{ 0 };
     std::atomic<uint64_t> m_gtRhiSyncWaitMaxUs{ 0 };
     std::atomic<uint64_t> m_gtRhiSyncWaitTimeouts{ 0 };
+    std::atomic<uint64_t> m_videoTickDeltaMismatches{ 0 };
+    DetAudioTickMismatchInfo m_firstVideoTickMismatch{};
     uint64_t              m_lastCapturedTick              = UINT64_MAX;
     uint64_t              m_tickAtStart                   = 0;
     bool                  m_hasCapturedTickAnchor         = false;
@@ -420,6 +441,12 @@ private:
     DetAudioSessionSummary m_latchedDetAudioSummary{};
     std::string           m_sessionZcFallbackReason;
     std::string           m_sessionQueueProofMode;
+    std::string           m_effectiveChroma = "420";
+    std::string           m_chromaFallbackReason;
+    uint32_t              m_sessionActiveRingSlots = 0;
+    uint32_t              m_sessionSplitReconfigAttempts = 0;
+    uint32_t              m_sessionSplitReconfigSuccesses = 0;
+    int                   m_sessionSplitReconfigLastStatus = 0;
     std::string           m_activeEncoder;
     std::string           m_pacingNote;
     std::string           m_lastError;
@@ -440,6 +467,12 @@ private:
     bool                  m_motionTriggered = false;
     std::atomic<bool>     m_telemetryValid{ false };
     std::atomic<uint64_t> m_lastSubmitCostUs{ 0 };
+    std::atomic<uint64_t> m_submitCostSumUs{ 0 };
+    std::atomic<uint64_t> m_submitCostMaxUs{ 0 };
+    std::atomic<uint64_t> m_submitCostSamples{ 0 };
+    std::atomic<uint64_t> m_origPresentSumUs{ 0 };
+    std::atomic<uint64_t> m_origPresentMaxUs{ 0 };
+    std::atomic<uint64_t> m_origPresentSamples{ 0 };
     std::atomic<double>   m_lastLumaMean{ 0.0 };
     std::atomic<double>   m_lastMotionMad{ 0.0 };
     std::atomic<double>   m_peakMotionMad{ 0.0 };

@@ -677,6 +677,9 @@ try:
             elif c == "raise_sibling":
                 u.SetWindowPos(sib_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
                 print("ack:raise_sibling", flush=True)
+            elif c == "pin_sibling":
+                u.SetWindowPos(sib_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                print("ack:pin_sibling", flush=True)
             elif c == "quit":
                 stop_flag[0] = True
                 break
@@ -729,12 +732,12 @@ finally:
         assert wait_until(lambda: is_below(main_hwnd, ref_hwnd) and not (u.GetWindowLongW(main_hwnd, -20) & 8)), \
             "In-process sticky-bottom failed to suppress late HWND_TOPMOST self-raise"
 
-        # 3. A raised peer must remain invisible even ABOVE the reference.
-        # Repeatedly alternating two HWND_BOTTOM writes used to flash the console.
+        # Background launch lowers a raised peer while both windows stay cloaked.
         send_cmd("raise_sibling")
         for _ in range(24):
             assert cloaked(main_hwnd) and cloaked(sib_hwnd)
             time.sleep(0.01)
+        assert wait_until(lambda: is_below(sib_hwnd, ref_hwnd))
 
         # 4. Explicit keep disarm + re-arm + restore disarm
         res_keep = host.pipe_rpc(pipe, {"op": "window_ctl", "mode": "keep", "sticky": False}, timeout_s=5.0)
@@ -755,6 +758,7 @@ finally:
         assert_clean(sib_hwnd)
         # Let restore's cross-thread SWP_ASYNCWINDOWPOS finish delivering on child's GUI thread first.
         time.sleep(0.1)
+        assert is_below(main_hwnd, ref_hwnd), "keep/re-arm lost the background origin of the saved placement"
 
         # 5. After restore disarm, identical self-raise (HWND_TOPMOST) MUST NOT be suppressed anymore
         send_cmd("raise_topmost")
@@ -764,6 +768,22 @@ finally:
         assert (u.GetWindowLongW(main_hwnd, -20) & 8) and not is_below(main_hwnd, ref_hwnd), \
             "Sticky-bottom continued suppressing window after restore disarm!"
 
+        # A fresh forced attachment restores the main window's TOPMOST band.
+        # A cloaked peer retains its own TOPMOST band throughout the attachment.
+        send_cmd("pin_sibling")
+        attached = host.pipe_rpc(pipe, {
+            "op": "window_ctl", "mode": "unocclude_bottom", "force_if_foreground": True,
+            "sticky": True, "include_siblings": True,
+        }, timeout_s=5.0)
+        assert attached["ok"] and cloaked(sib_hwnd), attached
+        assert wait_until(lambda: is_below(main_hwnd, ref_hwnd))
+        time.sleep(.35)
+        assert u.GetWindowLongW(sib_hwnd, -20) & 8, "ordinary attachment demoted a masked sibling"
+        restored = host.pipe_rpc(pipe, {"op": "window_ctl", "mode": "restore"}, timeout_s=5.0)
+        assert restored["ok"] and wait_until(lambda: u.GetWindowLongW(main_hwnd, -20) & 8), restored
+        assert u.GetWindowLongW(sib_hwnd, -20) & 8
+        assert_clean(main_hwnd)
+        assert_clean(sib_hwnd)
         send_cmd("quit")
         assert proc.wait(timeout=8) == 0, proc.stderr.read()
         return {
@@ -772,6 +792,9 @@ finally:
             "late_sibling_suppressed": True,
             "taskbar_boot_attach_restore": True,
             "keep_disarm_ok": True,
+            "background_keep_rearm_stays_below": True,
+            "attached_sibling_topmost_preserved": True,
+            "attached_main_topmost_restored": True,
             "restore_disarm_non_interference_ok": True,
         }
     finally:
@@ -786,6 +809,9 @@ if __name__ == "__main__":
     target.mkdir(exist_ok=True, parents=True)
     main_dll = Path(__file__).resolve().parents[1] / "Mods/UECapture/dlls/main.dll"
     dll_size = main_dll.stat().st_size if main_dll.is_file() else 0
+    if sys.argv[2:] == ["--sticky-only"]:
+        print(json.dumps({"dll_size": dll_size, "sticky_bottom": check_sticky_bottom_real_dll(target)}))
+        raise SystemExit(0)
     descendants = process_tree()
     long_probe = check_host_long_probe_and_stop_budget(target)
     sticky_probe = check_sticky_bottom_real_dll(target)

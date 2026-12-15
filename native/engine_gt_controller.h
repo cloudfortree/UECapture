@@ -196,6 +196,7 @@ class ICaptureHostSink {
 public:
     virtual ~ICaptureHostSink() = default;
     virtual void NotifyGameTick() = 0;
+    virtual bool HasActiveCaptureSession() const { return true; }
     virtual LiveCaptureStatusSnapshot QueryLiveStatus() = 0;
     virtual bool SubmitEngineAck(uint64_t sessionId, bool applied, const std::string& error, const std::string& detectedColorSpace) = 0;
     virtual uint64_t AllocateCrossModuleApplySeq() { return 0; }
@@ -229,6 +230,7 @@ public:
     // Thread-safe queue entrypoint called from CaptureManager (Pipe thread / Worker thread).
     void EnqueueWork(GtWorkItem item);
     void ClearPendingWorkForSession(uint64_t sessionId);
+    static bool ValidateOptionsJson(const std::string& json, std::string* outErr = nullptr);
 
     // Must ONLY be called on GameThread!
     // `authoritativeFrameTick == true` for EngineTickPre / GameViewportClientTickPre;
@@ -375,7 +377,9 @@ private:
                                   double targetFrac, std::optional<double> explicitDesiredMib, bool allowGrowExisting);
     bool IsLiveVramHeadroomTight(const LiveCaptureStatusSnapshot& st, const std::string& setResCmd);
 
-    bool ParseOptionsJson(const std::string& json, ParsedEngineOptions& outOpts);
+    static bool ParseOptionsJson(const std::string& json, ParsedEngineOptions& outOpts);
+    static bool ShouldEnforceFrameGenOff(const ParsedEngineOptions& opts);
+    static bool ValidateStaticOptions(const ParsedEngineOptions& opts, std::string& outErr);
     bool ApplyDisplayMode(void* ksl, void* worldCtx, void* pc, EngineOverrideState& state, bool restoring);
     bool PrepareDeterministicOnGameThread(const ParsedEngineOptions& opts, ActiveVerification& outVerify,
                                           bool& outTransientWorldUnavailable, std::string& outErr);
@@ -383,7 +387,9 @@ private:
     bool FlushDeferredRestore();
     void ResetPendingHandshakeState();
 
-    bool QueryWorldFrameStamp(double& outStamp, StampKind& outKind, WeakObjectHandle& outWorldHandle);
+    std::optional<int64_t> ReadEngineFrameCount();
+    bool QueryWorldFrameStamp(double& outStamp, StampKind& outKind, WeakObjectHandle& outWorldHandle,
+                              bool useCache, const std::optional<int64_t>* sampledFrame, double nowClockSec);
     bool EvaluateFrameStampAdvance(double stamp, StampKind kind, WeakObjectHandle worldHandle, bool authoritativeFrameTick);
     void DispatchGtTick(bool isNewFrame);
     void ProcessQueuedWork(bool allowVerify);
@@ -405,6 +411,7 @@ private:
     std::deque<GtWorkItem>                          m_workQueue;
     std::vector<std::shared_ptr<RestoreIdleSignal>> m_restoreSignals;
     std::atomic<bool>                  m_forceImmediateDrain{ false };
+    std::atomic<bool>                  m_hasQueuedWorkAtomic{ false };
     std::atomic<bool>                  m_hasSavedOrDeferredAtomic{ false };
     std::atomic<uint64_t>              m_worldGenAtomic{ 1 };
     std::atomic<bool>                  m_oneFrameLagZeroVerifiedAtomic{ false };
@@ -435,6 +442,13 @@ private:
     double                m_lastStepClockSec   = -1000.0;
     uint64_t              m_worldGen           = 1;
     WeakObjectHandle      m_lastObservedWorld{};
+    struct FrameContext {
+        WeakObjectHandle engine, instance, worldCtx, activePc;
+        // A valid GI can supply WorldTime during travel before a PC exists.
+        WeakObjectHandle stampOnlyCtx;
+        double retryAfter = 0.0;
+        std::optional<int64_t> missingFrame;
+    } m_frameContext;
     uint32_t              m_gtOpDepth                  = 0;
     bool                  m_deferredExitRestorePending = false;
     bool                  m_unloadAbortCurrentGtOp     = false;

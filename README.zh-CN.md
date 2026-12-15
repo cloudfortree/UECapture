@@ -46,6 +46,7 @@
 - [解决了哪些痛点问题](#解决了哪些痛点问题)
 - [尚未解决的问题与能力边界](#尚未解决的问题与能力边界)
 - [典型调用方式与命令示例](#典型调用方式与命令示例)
+  - [标准示例脚本与完整参数详解](docs/CLI_REFERENCE.zh-CN.md)
   - [后台无抢焦启动与录屏规范（自动化与 Agent 推荐）](#1-后台无抢焦启动与录屏规范自动化与-agent-推荐)
   - [分辨率与零售控制台参数](#分辨率与零售控制台参数)
 - [直接通过命名管道 JSON RPC 调用](#直接通过命名管道-json-rpc-调用)
@@ -117,14 +118,14 @@ python -X utf8 .\host\uecap_agent.py status
 </div>
 
 ### 1. 确定性慢渲染与快渲染（需已激活的 UE4SS `Level 2`）
-- **慢渲染（离线级升格母带）**：通过 `GEngine->bUseFixedFrameRate` / `FixedFrameRate` 锁定固定仿真步长，输出目标帧率支持 `1–240 FPS`（源码上限钳制）。在 `--pacing game_tick` 模式下，插件按固定步长输出 CFR 成片，并启用有界 `GT ↔ RHI` 追赶门控（引擎支持时附加 `r.GTSyncType=1`），同时在终态遥测中如实记录 `tick_delta_mismatches`、等待超时与 `dropped_frames`。即使笔记本或中端显卡在重负载原生 4K Lumen / 路径追踪下实时只有 `5–15 FPS`，只要**显卡物理显存容纳得下目标场景与渲染缓冲**并配置好等待预算，也能产出流畅的 `60 FPS` / `120 FPS` 母带（提示：`record` 对普通定长会话默认按目标片长约 15 倍等待，超长超慢镜头请改用 `start` + 轮询 `wait`）。
+- **慢渲染（离线级升格母带）**：`--pacing game_tick --fps <N>` 用于启用“每 GameTick 接纳一帧”与 CFR `N FPS` 时间轴（`1–240 FPS`，源码上限钳制）及有界 `GT ↔ RHI` 追赶门控。若需主动锁定虚幻引擎仿真步长（`GEngine->bUseFixedFrameRate` / `FixedFrameRate`），须同时在 `--engine-opts-json` 中传入 `"fixed_fps": <N>`（或使用对应 `profile`）。`r.GTSyncType=1` 与 `r.OneFrameThreadLag=0` 仅在启用确定性音频时自动注入（纯视频 `game_tick` 会话不会自动写入）。终态遥测会在纯视频与有声会话中统一记录 `tick_delta_mismatches`、`first_tick_mismatch`、`gt_rhi_sync_wait_*` 与 `dropped_frames`。注意：若材质、粒子或时域超分效果直接按墙钟推进而非固定仿真步长，其在 CFR 成片中的相对速率会随 `墙钟时长 / 视频时长` 缩放。即使笔记本或中端显卡在重负载原生 4K Lumen / 路径追踪下实时只有 `5–15 FPS`，只要**显卡物理显存容纳得下目标场景与渲染缓冲**并配置好等待预算，也能产出流畅的 `60 FPS` / `120 FPS` 母带（提示：`record` 对普通定长会话默认按目标片长约 15 倍等待，超时截断时会保留部分成片并返回 `host_deadline_reached` 失败；超长超慢镜头请改用 `start` + 轮询 `wait`）。
 - **快渲染（超实时批处理采集）**：在轻负载场景、动作素材库或批量回归预览中，搭配 `--pacing game_tick` 设置 `super_realtime: "on"`、`super_realtime_mult`（最高 `6.0×`，常用 `3.0×`）、`vsync: 0`、`max_fps: 0`（后台按需加 `unfocused_fps_limit: 0`）。当硬件实际能持续提交 `180–240 FPS`（且场景中未发现 `MovieSceneSlomoTrack` 对象，否则有效倍率会自动回退为 `1.0×`）时，录制 10 秒 60 FPS 视频估算仅需约 `2.5–3.3` 秒现实时间。快渲染显式拒绝**确定性音频**组合（推荐纯视频，以免墙钟音频与加速画面失配）。
 
 ### 2. 音频后端与诚实分级校验（Tier 1 / 2 / 3）
 - **`virtual_wasapi` 确定性虚拟时钟（`Tier 1` 与 `Tier 2`）**：进程内拦截 `IAudioClient` / `IAudioRenderClient`，按每帧画面的有理数累计预算步进音频采样（例如 `48 kHz / 60 FPS` 整数步进 `800` 样本/帧）。
   - **`Tier 1`（`tier1_verified_deterministic`）**：需要 `--pacing game_tick` + 已激活 `Level 2` + 已观测到的可虚拟化 WASAPI 渲染流（如虚幻原生 `AudioMixerXAudio2`）+ 通过 `r.OneFrameThreadLag=0` 回读与逐帧绑定校验——产出原速不变调、0 累计漂移的音频，可直接用于 `.mp4` / `.mkv` 混流（`--audio-delivery mux` 或 `both`），并可通过 `--no-suppress-speakers` 保留本机监听。
   - **`Tier 2`（未验证确定性候选）**：由 `virtual_wasapi` 或 `c_abi_provider` 在未满足全部严格 `Tier 1` 条件时产出（例如多流中间件中途重建流）。显式 `--audio-mode deterministic` 默认只接受 `Tier 1`，落到 `Tier 2` 会导致会话失败；接受 `Tier 2` 需传入 `--audio-max-tier tier2`，若要混流还需加 `--allow-unverified-audio-mux`。`--allow-video-only-on-audio-unavailable` 仅处理“未观察到活跃渲染流”的分支；若已观察到流但全部不可虚拟化，确定性启动仍会拒绝。多轨混成单音轨需显式传入 `--audio-mix-policy explicit_mix`。
-- **`process_loopback` 墙钟参考（`Tier 3`）**：显式传入 `--audio-mode realtime`，或 `--audio-mode auto` 搭配 `--pacing realtime` 时自动选择 Windows 进程树回环（需 **Windows 11 / Server 2022 `Build 20348+`**）；若要混流（`mux`/`both`）需显式传入 `--allow-unverified-audio-mux`。
+- **`process_loopback` 墙钟参考（`Tier 3`）**：显式传入 `--audio-mode realtime`，或 `--audio-mode auto` 搭配 `--pacing realtime` 时自动选择 Windows 进程树回环（需 **Windows 11 / Server 2022 `Build 20348+`**）；若要混流（`mux`/`both`）需显式传入 `--allow-unverified-audio-mux`。显式 `--pacing realtime --audio-mode deterministic` 会在预检阶段直接拒绝，因为 VFR 时间戳与按固定帧率计算的确定性样本预算存在时基冲突。
 - **按 `--audio-delivery` 区分的交付产物**：
   - `wav`（默认）：保留独立 `<output>.master.wav`（确定性）或 `<output>.proc_audio.wav`（进程回环）+ `<output>.audio.json`。
   - `mux`：使用显式指定的 `--audio-codec` 混流进视频容器，成功后删除临时 `.wav`（保留 `<output>.audio.json`）。
@@ -136,7 +137,7 @@ python -X utf8 .\host\uecap_agent.py status
 - AVX2 像素打包隔离在独立编译单元，受运行时 CPUID/XGETBV 门控（非 AVX2 代码段 0 条 VEX/EVEX 泄漏）。
 
 ### 4. D3D12/D3D11 硬件编码与色彩空间判定
-- **显存内 NVENC 零拷贝（NVIDIA）**：要求 **NVENC API `13.0+`** 及对应设备/编解码/共享资源能力与实时 DXGI 显存预算；原始画面留在显存内（仍可能执行 GPU 内复制与格式转换），支持 `AV1`、`HEVC 10-bit`、`H.264`（`4:2:0` / `4:4:4`）。
+- **显存内 NVENC 零拷贝（NVIDIA）**：要求 **NVENC API `13.0+`** 及对应设备/编解码/共享资源能力与实时 DXGI 显存预算；原始画面留在显存内（仍可能执行 GPU 内复制与格式转换），支持 `AV1`、`HEVC 10-bit`、`H.264`（`4:2:0`，以及显卡与编解码器支持时的 `4:2:2` / `4:4:4`；`AV1` 零拷贝与半平面 `NV12`/`P010` 回读管线均输出 `4:2:0`，可通过 `status` 中的 `requested_chroma`、`effective_chroma`、`chroma_fallback_reason` 核对）。
 - **按厂商排序的回读回退链**：零拷贝不可用或关闭时，回读管线按当前显卡厂商排序探测 FFmpeg 硬件编码器（NVIDIA 仍优先尝试 FFmpeg NVENC，其余厂商对应 AMD AMF / Intel QSV / Media Foundation），软件兜底为 `libx264`。
 - **双活跃 `DIRECT` 队列见证（DLSS-G Streamline / FSR3）**：优先基于创建、`ResizeBuffers1` 或实时 `Present` 见证绑定呈现队列；若无法安全证明归属，则诚实返回 `ambiguous_multi_active_direct_queues`。
 - **HDR10 与 10-bit SDR 判定优先级**：严格按 `手动 --source-color-space → 已观测 SetColorSpace1 → 引擎 HDR 探测（可用时）→ 像素格式默认值` 判定。`--preserve-hdr10` 仅在源被判为 HDR10 且 10-bit 编码器成功启动时保留 ST.2084 PQ（`BT.2020`）（回读 10-bit 初始化失败可回落至 NV12 SDR）。
@@ -226,10 +227,13 @@ UECapture 坚持**诚实遥测、不掩盖边界**原则。使用前请了解当
 
 ## 典型调用方式与命令示例
 
+> [!TIP]
+> **标准示例脚本与完整参数详解**：编写自动化脚本或由 AI Agent 调用时，推荐直接使用或复用 [examples/standard_capture.py](examples/standard_capture.py)（仅依赖标准库，内置 `CREATE_NO_WINDOW`、JSON 文件传参、Job Object `keepalive` 保活、WASAPI 晚建会话静音与退出前还原、退出前不调 `restore` 防闪窗、`WM_CLOSE` 与兼容 Windows 11 隐形 `CoreWindow` 的后台审计），完整参数与避坑表见 [docs/CLI_REFERENCE.zh-CN.md](docs/CLI_REFERENCE.zh-CN.md)（[English](docs/CLI_REFERENCE.md)）。
+
 > [!NOTE]
 > **终端传参与参数顺序提示**：
 > - 下方含内嵌 JSON 的命令行示例需在 **PowerShell 7.3+（`pwsh`）** 默认 `Windows` 或 `Standard` 原生参数传递模式下执行。**Windows PowerShell 5.1（`powershell.exe`）在调用 `python.exe` 时会剥掉单引号内 JSON 的双引号导致解析报错**——若使用 5.1，请改用 `pwsh`、对内部双引号做 `\"` 转义，或直接通过 Python 调用 `pipe_rpc`。
-> - 目标选择参数（`--pid <PID>`、`--pipe \\.\pipe\ue4ss_capture_<PID>`、`--launch-mode`、`--exe`）须写在子命令（`doctor`、`status`、`record`、`camera-ctl` 等）**之前**。
+> - 全局目标与启动参数（`--pid <PID>`、`--pipe \\.\pipe\ue4ss_capture_<PID>`、`--launch-mode`、`--exe`、`--launch-args`、`--launch-env`、`--launch-unset-env`）须写在子命令之前。
 
 ### 1. 后台无抢焦启动与录屏规范（自动化与 Agent 推荐）
 
@@ -245,10 +249,12 @@ python -X utf8 .\host\uecap_agent.py `
   status
 ```
 - **直接启动 Shipping 主程序。** 启动器可能丢弃 `SW_HIDE` 或在插件加载前自行弹窗。使用已运行的客户端时，可传 `--steam-app-id <AppId>` 或使用自动检测。将 UE 启动参数作为一整段字符串传入，含空格的值保留双引号，例如 `-basedir="<含空格的目录>\Binaries\Win64"`。宿主会展开可解析的 8.3 绝对基础目录，避免本地化内容缺失。
+- **单次启动环境。** 使用 `--launch-mode background` 或 `foreground` 并指定 `--exe` 时，可重复传入 `--launch-env "KEY=VALUE"` 设置环境变量，或用 `--launch-unset-env KEY` 删除继承的变量。变量名匹配不区分大小写，先统一删除，再按设置顺序赋值，同名键以最后一次赋值为准。`KEY=` 表示设置为空字符串。`UECAP_BACKGROUND` 由宿主管理，显式指定或自动探测的 Steam AppID 设置优先。改动仅作用于本次启动的进程及继承该环境的子进程。启动器重建环境或 Steam 重新拉起游戏时可能丢失。已有进程无法通过 `attach` 修改环境，`doctor` 与 `mute-process` 不接受这两个参数。
+- **第三方图形 Hook 与 Overlay。** 不保证兼容第三方图形挂钩或叠加层。若游戏持续渲染而 `total_presents` 停止增长，可尝试关闭第三方图形挂钩后重新启动。例如，根据 RTSS 7.3.5.28314 的静态分析，可在上方启动命令的 `status` 前加入 `--launch-env RTSSHooksCompatibility=0`。**该排障方法由静态分析定位，待实机验证。** RTSS 自身的 `ForceHooking=1` 等设置可能覆盖该请求，关闭挂钩也可能同时停用叠加层与限帧功能。
 - **复核实际后缓冲。** `-Windowed -ResX=... -ResY=... -NoVSync` 设置初始请求。游戏进入菜单后仍可能应用无边框和 HDR 设置，届时请复核 `swapchain_width`、`swapchain_height` 和 `swapchain_colorspace`。
-- **进程静音策略（单条命令 vs 多步会话）**：
+- **进程静音策略（单条命令 vs 多步会话）**：静音为严格**按需传入**（`--launch-mode background` 不会写死强制静音）。
   - *单条命令“启动并录制”*：纯视频可加 `--mute-boot`（启动与录制期静音，结束后自动还原）；需要录声音时将 `--mute-boot` 改为 `--mute-until-record` 并配合 `record ... --capture-audio`（启动期静音、开录前自动取消会话静音；确定性 `virtual_wasapi` 录制期默认仍会静默物理扬声器，除非显式传 `--no-suppress-speakers`）。
-  - *多步会话（先 `status` 拉起、再准备场景、再多次 `record`/`start`）*：注意在独立 `status` 子命令上使用 `--mute-boot` 会在 `status` 退出时立刻还原静音。若需跨命令持续保持安静：纯视频多步会话可在启动时加 `--no-sound`，或在启动后执行 `uecap_agent.py --pid <PID> mute-process --mode mute`（持续生效至 `mute-process --mode restore`）；需要录声音的多步会话禁止传 `--no-sound` / `-nosound`，启动后先用 `mute-process --mode mute` 静音准备场景，开录时传 `--mute-until-record` 或显式 `mute-process --mode unmute`，段间再 `mute-process --mode mute`，结束时 `mute-process --mode restore`。
+  - *多步会话（先 `status` 拉起、再准备场景、再多次 `record`/`start`）*：在独立 `status` 子命令上仅传 `--mute-boot` 会在 `status` 退出时立刻还原静音；若同时加 `--keep-boot-mute`，`status` 成功后会持久化静音快照直至调用 `mute-process --mode restore`。由于 `mute-process --mode mute` 只静音**当下已创建**的 WASAPI 会话，若游戏在进主菜单或切图后才创建音频流，需要再次调用或轮询 `mute-process --mode mute`；且使用 WASAPI 静音时务必在关闭进程前调用 `mute-process --mode restore`，避免 Windows 音量合成器持久化把该游戏记住为静音并影响后续手动游玩。纯视频且可接受跳过 UE 音频初始化的场景，可直接在启动时传 `--no-sound`（零声音泄露、不改动合成器）；需要录声音的多步会话禁止传 `--no-sound` / `-nosound`。
 
 #### 第二步：按录制目标选择模式（后台模式不传 `--restore-window`）
 
@@ -260,7 +266,9 @@ python -X utf8 .\host\uecap_agent.py `
     --window-mode unocclude_bottom
   ```
 - **模式 B — 后台确定性慢渲染与可选 `Tier 1` 锁步音频（`game_tick`，需已激活 `Level 2`）**：
-  在 `--engine-opts-json` 中加入 `"unfocused_fps_limit":0`（关闭后台失焦限帧 / `t.IdleWhenNotForeground=0`），若游戏开启了 DLSS 帧生成或 FSR3 可按需追加 `"disable_frame_gen":true`：
+  `"unfocused_fps_limit":0` 仅设置 `t.UnfocusedFrameRateLimit`。如需同时关闭失焦空闲行为，可在支持的版本上另加 `"optional_cvars":{"t.IdleWhenNotForeground":0}`。需要关闭帧生成时可加 `"disable_frame_gen":true`。
+
+  做性能对照时，若需保持画质和帧生成不变，请勿套用会改写 `r.ScreenPercentage` 的 profile。profile 默认关闭帧生成，显式设置 `"disable_frame_gen":false` 可跳过这项默认覆盖。
   ```powershell
   python -X utf8 .\host\uecap_agent.py --pid <PID> record `
     -o ".\captures\bg_slowrender_4k60.mp4" `
@@ -273,7 +281,7 @@ python -X utf8 .\host\uecap_agent.py `
   *（纯视频录制直接去掉 `--capture-audio` 与 `--audio-*` 即可；本机仅运行单个 UE 游戏时 `--pid <PID>` 可省略。若需配合外部脚本触发或录制超长重负载慢镜头超过 `record` 约 15 倍墙钟等待上限，请改用 `start` + `wait`/`stop`。也可把第一步与第二步合并为单条命令，将 `--launch-mode background --exe ... --mute-until-record` 写在 `record` 之前。）*
 
 #### 后台自动化避坑红线
-1. **按需还原窗口。** 连续后台录制时省略 `--restore-window`。可执行 `window-ctl --mode restore` 显式还原，或使用 `record --restore-window`。使用 `start --restore-window` 后，请用 CLI 的 `stop` 或 `wait` 为同一会话收尾。
+1. **按需还原窗口（关闭后台进程前请勿调用 `restore`）。** 连续后台录制时省略 `--restore-window`。准备关闭自启后台进程（例如发 `WM_CLOSE`）时，**不要**在退出前调用 `window-ctl --mode restore`——保持 DWM 隐藏直至进程退出，避免游戏主窗与调试控制台在桌面或任务栏短暂闪现。仅当确实要把仍在运行的窗口交还给用户交互时，再执行 `window-ctl --mode restore`（或 `--restore-window`）。使用 `start --restore-window` 后，请用 CLI 的 `stop` 或 `wait` 为同一会话收尾。
    - `uninstall_mod` 卸载 UE4SS 桥接层，为避免热重载时闪窗，可能保留进程级后台守卫。执行 `window-ctl --mode restore` 可显式撤防并恢复窗口和任务栏按钮。`uecap_shutdown()` 直接关闭采集管理器及其窗口守卫。
    - 主窗仅由原生 `WindowGuard` 异步还原。它通过 `SWP_ASYNCWINDOWPOS` 调整 Z 序，通过 `ShowWindowAsync` 还原显示状态。CLI 只还原宿主压底或最小化过的副窗。宿主在原生 RPC 前采样副窗的原前驱，主窗 HWND 可作为定位参照，宿主不会对其执行还原。RPC 返回时原生请求可能仍在排队，主窗与副窗的跨进程 Z 序调整不具备原子性。
    - 自动还原要求 `request_id` 和 `session_id` 同时匹配，录制中止后也遵循这一规则。若副窗隐藏或还原失败，`host_window_restore` 会报告失败，CLI 会保留该副窗及依赖它的窗口记录。副窗恢复可用后，请重试 `window-ctl --mode restore`。
@@ -283,7 +291,8 @@ python -X utf8 .\host\uecap_agent.py `
    - `host_window` 会列出已压底、已最小化和失败的句柄及最终焦点状态。录制仍在进行时，除合法跳过外，压底失败或焦点仍在目标树内会使 CLI 返回 `ok: false` 和非零退出码，并请求停止本次会话。请避免循环轮询或使用单句柄定时器。
 3. **在当前活动桌面运行。** 后台启动时 DLL 防护同进程窗口的创建和激活，覆盖后续显窗及尺寸切换。其他进程或插件加载前出现的窗口仍取决于启动器。`window-ctl --mode restore` 解除防护并还原已保存的窗口状态，`window-ctl --mode keep` 解除防护并保留当前位置。独立的非活动 Windows 桌面可能触发 `DXGI_STATUS_OCCLUDED`。避免使用 `-UseFixedTimeStep`，它可能以固定的 1/30 秒步长覆盖 `FixedFrameRate`。
 4. **默认省略 `--clear-camera-fade`**：部分 UE Shipping 构建的 `PlayerCameraManager` 淡入淡出字段缺少 `UPROPERTY` 反射元数据，传 `true` / `assert_not_fading` 会直接拒绝启动；仅当过场或传送黑屏淡出实际影响画面时再按需传入 `--clear-camera-fade force_clear`。
-5. **在进入菜单和录制期间核验。** 用 `window-ctl --mode query` 确认 `sticky_bottom` 与 `cloaked` 为真，同时 `visible: true`、`iconic: false`。检查 `total_presents` 持续增加、累计 `occluded_presents` 保持不变，且目标窗口均未取得前台。录音时确认 `silent_due_to_session_mute` 为假。
+5. **在进入菜单和录制期间核验。** 用 `window-ctl --mode query` 确认 `sticky_bottom` 与 `cloaked` 为真，同时 `visible: true`、`iconic: false`。检查 `total_presents` 持续增加、累计 `occluded_presents` 保持不变，且目标窗口均未取得前台。录音时确认 `silent_due_to_session_mute` 为假。注意 `luma_mean`、`motion_mad` 与 `present_hook_cost_us` 为最近一次采样值；核对会话级统计请看 `present_hook_cost_avg_us` / `present_hook_cost_max_us` / `present_hook_cost_samples` 及 `orig_present_total_us` / `orig_present_max_us`。
+6. **启动前先核对冲突与主机余量，失败后立即止损（Fail-Fast）。** 修改共享配置或模组前，先确认没有同目标游戏进程正在运行；同时排查后台高 CPU / 内存占用任务（如仓库后台打包、编译、归档等），这类负载会拖慢早期加载器初始化，在剩余提交内存不足时甚至导致空崩溃转储。若 `--launch-mode` 启动命令返回非零退出码，请立即中止并先检查 `stderr` JSON、目标进程存活状态与加载器日志，不要继续串行调用 `window-ctl` 或 `status`（默认单次 RPC 最多阻塞 `15 s`）。若报错提示管道始终未报告活动 SwapChain（尤其是伴随原生窗口回滚 `RPC deadline expired`），通常说明目标进程卡在早期加载器或引擎初始化阶段而非录制器本身；另无需为绕过空格强行将 `-basedir` 改为 8.3 短路径，宿主已会自动展开可解析的 8.3 绝对 `-basedir` 路径。
 
 ### 2. 环境体检与硬件编码器探测
 ```powershell
@@ -359,8 +368,10 @@ python -X utf8 .\host\uecap_agent.py camera-ctl --json '{"mode":"tripod","fov":6
 python -X utf8 .\host\uecap_agent.py sequence-ctl --json '[{"filter":"BossIntro","start_frame":30,"end_frame":180,"on_new_play":true}]'
 
 # 会话级覆盖：仅在本次录制期间生效，结束后随会话自动还原
+# （如需主动锁定 GEngine->FixedFrameRate，请在 --engine-opts-json 中同时传入 "fixed_fps"）
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\directed_take.mp4" --pacing game_tick --fps 60 --duration 10 `
+  --engine-opts-json '{"fixed_fps":60,"unfocused_fps_limit":0}' `
   --camera-ctl-json '{"mode":"tripod","fov":65}' `
   --sequence-ranges-json '[{"filter":"BossIntro","start_frame":30,"end_frame":180,"on_new_play":true}]'
 

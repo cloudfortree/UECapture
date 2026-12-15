@@ -21,6 +21,9 @@ public:
 
     D3D12ComputePrepass() = default;
     ~D3D12ComputePrepass();
+    D3D12ComputePrepass(const D3D12ComputePrepass&) = delete;
+    D3D12ComputePrepass& operator=(const D3D12ComputePrepass&) = delete;
+    void Swap(D3D12ComputePrepass& other) noexcept;
 
     bool Initialize(ID3D12Device* device, std::string& outErr);
     void Shutdown();

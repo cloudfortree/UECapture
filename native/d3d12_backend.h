@@ -102,6 +102,8 @@ public:
     static Microsoft::WRL::ComPtr<IDXGISwapChain> UnwrapSwapChain(IDXGISwapChain* sc);
     static Microsoft::WRL::ComPtr<ID3D12Device>   UnwrapSwapChainD3D12Device(IDXGISwapChain* sc);
 
+    bool WarmupDevice(ID3D12Device* dev, D3D12ComputePrepass& staged);
+    void PublishWarmup(ID3D12Device* dev, D3D12ComputePrepass& staged);
     bool BeginSession(const D3D12SessionOptions& opts, const PrewarmSwapChainHint* prewarmHint, HANDLE sessionStopEvt);
     bool EndSession(bool trimIdleVramPool = true);
 
@@ -115,6 +117,12 @@ public:
     std::string GetZeroCopyFallbackReason() const;
     void        AbortMuxer() { m_nvZeroCopy.ForceTerminateMuxChild(); }
     int         GetActiveSplitMode() const { return m_nvZeroCopy.GetActiveSplitMode(); }
+    uint32_t    GetSplitReconfigAttempts() const { return m_nvZeroCopy.GetSplitReconfigAttempts(); }
+    uint32_t    GetSplitReconfigSuccesses() const { return m_nvZeroCopy.GetSplitReconfigSuccesses(); }
+    int         GetSplitReconfigLastStatus() const { return m_nvZeroCopy.GetSplitReconfigLastStatus(); }
+    std::string GetZeroCopyEffectiveChroma() const { return m_nvZeroCopy.GetEffectiveChroma(); }
+    std::string GetZeroCopyChromaFallbackReason() const { return m_nvZeroCopy.GetChromaFallbackReason(); }
+    uint32_t    GetActiveSlotCount() const { return m_activeSlotCount; }
     uint64_t    GetZeroCopyEncodedPackets() const { return m_nvZeroCopy.GetEncodedPackets(); }
     uint64_t    GetZeroCopyMuxedPackets() const { return m_nvZeroCopy.GetMuxedPackets(); }
     uint64_t    GetZeroCopyCompressedBytes() const { return m_nvZeroCopy.GetCompressedBytes(); }
@@ -255,7 +263,8 @@ private:
     bool RecreateSlotCommandObjectsLocked(RingSlot& slot);
     void QuarantineSlotLocked(RingSlot& slot);
 
-    bool EnsureInitializedLocked(ID3D12Device* dev, IDXGISwapChain* sc, char* errBuf, size_t errCap);
+    bool EnsureInitializedLocked(ID3D12Device* dev, IDXGISwapChain* sc, char* errBuf, size_t errCap,
+                                 D3D12ComputePrepass* staged = nullptr);
     bool BindTimelineQueueLocked(ID3D12CommandQueue* candidateQueue);
     bool EnsureZeroCopyEncoderStartedLocked(uint32_t srcW, uint32_t srcH, DXGI_FORMAT srcFmt, DXGI_COLOR_SPACE_TYPE colorSpace, std::string& outErr);
     bool EnsureSharedTextureLocked(RingSlot& slot, uint32_t w, uint32_t h, DXGI_FORMAT fmt, std::string& outErr);
