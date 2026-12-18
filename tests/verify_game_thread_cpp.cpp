@@ -1,4 +1,5 @@
 #include "engine_gt_controller.h"
+#include "capture_window_session.h"
 #include "camera_sequencer_ctl.h"
 #include "mini_json.h"
 #include "minhook_lite.h"
@@ -53,6 +54,17 @@ std::filesystem::path GetExeDir() {
 }
 
 std::filesystem::path GetRepoRoot() {
+    auto cur = GetExeDir();
+    for (int depth = 0; depth < 6 && !cur.empty(); ++depth) {
+        if (std::filesystem::is_regular_file(cur / L"CMakeLists.txt") ||
+            std::filesystem::is_regular_file(cur / L"Mods" / L"UECapture" / L"dlls" / L"main.dll"))
+        {
+            return cur;
+        }
+        auto parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = std::move(parent);
+    }
     return GetExeDir().parent_path().parent_path();
 }
 
@@ -2118,8 +2130,11 @@ public:
     std::vector<void*> FindAllMovieSceneSlomoTracks() override { return {}; }
     void* FindKismetSystemLibraryCdo() override { return &sentinelKsl; }
     void* FindGameplayStaticsCdo() override { return &sentinelGps; }
-    void* FindGameUserSettingsCdo() override { return liveRes.empty() ? nullptr : &sentinelGus; }
+    void* FindGameUserSettingsCdo() override { return (liveRes.empty() || forceNullGusCdo) ? nullptr : &sentinelGus; }
     int sentinelGus = 6;
+    bool forceNullGusCdo = false;
+    bool failGusReadback = false;
+    std::function<void()> onRestoreGusDisplay;
 
     bool ReadEngineFixedFrameRate(void*, bool& u, double& f) override { u = bUseFixed; f = fixedFps; return true; }
     bool WriteEngineFixedFrameRate(void*, bool u, double f) override { bUseFixed = u; fixedFps = f; return true; }
@@ -2166,11 +2181,45 @@ public:
         if (omitSetResSuffix) out.resize(out.find_last_of("0123456789") + 1);
         return true;
     }
+    bool enableGusSnap = false;
+    int32_t gusResX = 3840, gusResY = 2160, gusMode = 1;
+    int32_t gusConfX = 3840, gusConfY = 2160, gusConfMode = 1;
+    int32_t gusPrefMode = 1;
+    int gusRestoreCalls = 0;
+
     bool ApplyResolutionViaGus(void* gus, const std::string& cmd) override {
         if (gus != &sentinelGus) return false;
         gusRequests.push_back(cmd);
         if (rejectGus) return false;
         if (!ignoreGus) liveRes = cmd;
+        return true;
+    }
+    bool SnapshotGusDisplaySettings(void* gus, GusDisplaySnapshot& outSnap) override {
+        if (!enableGusSnap || failGusReadback || gus != &sentinelGus) return false;
+        outSnap = GusDisplaySnapshot{};
+        outSnap.valid = true;
+        outSnap.resX  = gusResX;
+        outSnap.resY  = gusResY;
+        outSnap.mode  = gusMode;
+        outSnap.fields[0] = { L"LastUserConfirmedResolutionSizeX", gusConfX, true };
+        outSnap.fields[1] = { L"LastUserConfirmedResolutionSizeY", gusConfY, true };
+        outSnap.fields[2] = { L"LastConfirmedFullscreenMode", gusConfMode, true };
+        return true;
+    }
+    bool RestoreGusDisplaySettings(void* gus, const GusDisplaySnapshot& snap) override {
+        if (onRestoreGusDisplay) {
+            auto cb = std::move(onRestoreGusDisplay);
+            onRestoreGusDisplay = nullptr;
+            cb();
+        }
+        if (!enableGusSnap || gus != &sentinelGus || !snap.valid) return false;
+        ++gusRestoreCalls;
+        gusResX = snap.resX;
+        gusResY = snap.resY;
+        gusConfX = snap.fields[0].value;
+        gusConfY = snap.fields[1].value;
+        gusConfMode = snap.fields[2].value;
+        // Mirrors production viewportResizedOnly=true: does NOT overwrite gusMode or gusPrefMode.
         return true;
     }
     void* GetPlayerHud(void*) override { return nullptr; }
@@ -2192,6 +2241,22 @@ public:
 
     void NotifyGameTick() override {}
     LiveCaptureStatusSnapshot QueryLiveStatus() override { return snap; }
+    bool pendingWinResize = false;
+    uint32_t pendingWinW = 0;
+    uint32_t pendingWinH = 0;
+    std::function<bool(uint64_t, std::string&)> onApplyPendingWinResize;
+    bool HasPendingWindowResize(uint64_t) const override { return pendingWinResize; }
+    bool GetPendingWindowResizeSize(uint64_t, uint32_t& outW, uint32_t& outH) const override {
+        if (!pendingWinResize || pendingWinW == 0u || pendingWinH == 0u) return false;
+        outW = pendingWinW;
+        outH = pendingWinH;
+        return true;
+    }
+    bool ApplyPendingWindowResizeOnGameThread(uint64_t sid, std::string& outErr) override {
+        if (!pendingWinResize) return true;
+        pendingWinResize = false;
+        return onApplyPendingWinResize ? onApplyPendingWinResize(sid, outErr) : true;
+    }
     bool SubmitEngineAck(uint64_t sid, bool applied, const std::string& err, const std::string& detCs) override {
         if (sid != snap.sessionId || snap.state != "starting") return false;
         ++ackCount;
@@ -2354,6 +2419,426 @@ bool TestRetailProfileHandshake() {
               refl.gusRequests.size() == 2 && refl.gusRequests.back() == before && refl.liveRes == before,
               "11G suffixless resize lost the original live dimensions or mode");
     }
+    // Case 11H: Deferred window resize snapshot ordering + OnViewportResized GUS drift suppression
+    // + post-restore SyncGusDisplay sweep + user third-resolution disarm + unrelated session retirement.
+    std::printf("[TEST] Case 11H: OnViewportResized GUS persistence guard, deferred resize order & user-edit disarm\n");
+    refl.enableGusSnap = true;
+    refl.dropSetRes = false;
+    refl.hideSetRes = false;
+    refl.omitSetResSuffix = false;
+    refl.rejectGus = false;
+    refl.ignoreGus = false;
+    refl.menuRes = "r.SetRes 3840x2160wf";
+    refl.liveRes = "r.SetRes 3840x2160wf";
+    refl.gusResX = refl.gusConfX = 3840;
+    refl.gusResY = refl.gusConfY = 2160;
+    refl.gusMode = refl.gusConfMode = refl.gusPrefMode = 1;
+    refl.gusRestoreCalls = 0;
+    sink.snap.swapchainWidth = 3840;
+    sink.snap.swapchainHeight = 2160;
+    sink.pendingWinResize = true;
+    sink.onApplyPendingWinResize = [&](uint64_t, std::string&) {
+        // Simulate UE5 synchronous WM_SIZE -> UGameEngine::OnViewportResized poisoning GUS & r.SetRes!
+        refl.gusResX = refl.gusConfX = 5120;
+        refl.gusResY = refl.gusConfY = 2880;
+        refl.liveRes = "r.SetRes 5120x2880w";
+        return true;
+    };
+    start(R"({"res_cmd":"5120x2880w"})");
+    CHECK(!sink.pendingWinResize && refl.liveRes == "r.SetRes 5120x2880w", "11H deferred window resize did not apply");
+    CHECK(refl.gusResX == 3840 && refl.gusResY == 2160 && refl.gusConfX == 3840 && refl.gusConfY == 2160,
+          "11H synchronous OnViewportResized drift was not immediately restored");
+    // Simulate a second deferred OnViewportResized tick right before SwapChain verifies at 5120x2880.
+    refl.gusResX = refl.gusConfX = 5120;
+    refl.gusResY = refl.gusConfY = 2880;
+    sink.snap.swapchainWidth = 5120;
+    sink.snap.swapchainHeight = 2880;
+    tick();
+    CHECK(sink.snap.state == "recording" && sink.lastAckApplied &&
+          refl.gusResX == 3840 && refl.gusResY == 2160 && refl.gusConfX == 3840 && refl.gusConfY == 2160,
+          "11H verify-time OnViewportResized drift was not restored");
+    // Restore to wf (where UE5 OnViewportResized does NOT fire back) and verify baseline origResCmd was preserved.
+    refl.gusResX = refl.gusConfX = 5120;
+    refl.gusResY = refl.gusConfY = 2880;
+    CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && !ctrl.HasSavedOrDeferredState() &&
+          refl.liveRes == "r.SetRes 3840x2160wf" && ctrl.HasPostRestoreGusGuard() &&
+          refl.gusResX == 3840 && refl.gusResY == 2160 && refl.gusConfX == 3840 && refl.gusConfY == 2160,
+          "11H restore lost pre-resize origResCmd or left GUS poisoned at 5120x2880");
+    // Delayed post-EndSession OnViewportResized drift at 5120x2880 must be swept by SyncGusDisplay.
+    refl.gusResX = refl.gusConfX = 5120;
+    refl.gusResY = refl.gusConfY = 2880;
+    auto syncSig = std::make_shared<RestoreIdleSignal>();
+    GtWorkItem syncItem{};
+    syncItem.action = GtWorkItem::Action::SyncGusDisplay;
+    syncItem.sessionId = sink.snap.sessionId;
+    syncItem.doneSignal = syncSig;
+    ctrl.EnqueueWork(std::move(syncItem));
+    tick();
+    CHECK(WaitForSingleObject(static_cast<HANDLE>(syncSig->hEvt), 0) == WAIT_OBJECT_0 &&
+          refl.gusResX == 3840 && refl.gusConfX == 3840 && ctrl.HasPostRestoreGusGuard(),
+          "11H SyncGusDisplay failed to sweep delayed 5120x2880 drift");
+    // A deliberate user change to a third resolution (2560x1440) must immediately disarm without overwriting!
+    refl.gusResX = refl.gusConfX = 2560;
+    refl.gusResY = refl.gusConfY = 1440;
+    tick();
+    CHECK(!ctrl.HasPostRestoreGusGuard() && refl.gusResX == 2560 && refl.gusResY == 1440,
+          "11H post-restore guard overwrote deliberate user third-resolution change");
+
+    // 11H-b: Starting an unrelated vsync-only session while PostRestoreGusGuard is active must flush & retire it.
+    refl.menuRes = "r.SetRes 3840x2160wf";
+    refl.liveRes = "r.SetRes 3840x2160wf";
+    refl.gusResX = refl.gusConfX = 3840;
+    refl.gusResY = refl.gusConfY = 2160;
+    refl.gusMode = refl.gusConfMode = refl.gusPrefMode = 1;
+    sink.snap.swapchainWidth = 3840;
+    sink.snap.swapchainHeight = 2160;
+    sink.pendingWinResize = false;
+    sink.pendingWinW = sink.pendingWinH = 0;
+    start(R"({"res_cmd":"5120x2880w"})");
+    sink.snap.swapchainWidth = 5120;
+    sink.snap.swapchainHeight = 2880;
+    tick();
+    CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && ctrl.HasPostRestoreGusGuard(),
+          "11H-b failed to arm post-restore guard");
+    refl.gusPrefMode = 0; // User changed preferred fullscreen mode to windowed before unrelated session
+    start(R"({"vsync":0})");
+    tick();
+    CHECK(!ctrl.HasPostRestoreGusGuard() && refl.gusPrefMode == 0,
+          "11H-b unrelated vsync-only session did not retire guard or mutated PreferredFullscreenMode");
+    CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && refl.gusPrefMode == 0,
+          "11H-b restoring unrelated session mutated PreferredFullscreenMode");
+
+    // 11H-c: Pure deferred window resize (no origResCmd) captures tempWinW/H so third-resolution edits still disarm guard.
+    refl.gusResX = refl.gusConfX = 3840;
+    refl.gusResY = refl.gusConfY = 2160;
+    sink.snap.swapchainWidth = 3840;
+    sink.snap.swapchainHeight = 2160;
+    sink.pendingWinResize = true;
+    sink.pendingWinW = 5120;
+    sink.pendingWinH = 2880;
+    sink.onApplyPendingWinResize = [&](uint64_t, std::string&) {
+        refl.gusResX = refl.gusConfX = 5120;
+        refl.gusResY = refl.gusConfY = 2880;
+        return true;
+    };
+    start(R"({})");
+    tick();
+    CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && ctrl.HasPostRestoreGusGuard(),
+          "11H-c pure deferred window resize did not arm post-restore guard");
+    // Drift at tempWinW/H (5120x2880) is swept back to 3840x2160.
+    refl.gusResX = refl.gusConfX = 5120;
+    refl.gusResY = refl.gusConfY = 2880;
+    tick();
+    CHECK(refl.gusResX == 3840 && refl.gusResY == 2160 && ctrl.HasPostRestoreGusGuard(),
+          "11H-c did not sweep delayed drift matching tempWinW/H");
+    // Third resolution (2560x1440) disarms guard cleanly because tempWinW/H populated the size filter!
+    refl.gusResX = refl.gusConfX = 2560;
+    refl.gusResY = refl.gusConfY = 1440;
+    tick();
+    CHECK(!ctrl.HasPostRestoreGusGuard() && refl.gusResX == 2560 && refl.gusResY == 1440,
+          "11H-c guard without origResCmd lacked size filter and overwrote third resolution");
+
+    // 11H-d (Astra P1-03): User selects a third resolution (2560x1440) *before* the FIRST restore
+    // (during Recording / Draining). Restore must NOT revert live r.SetRes or overwrite GUS back to 3840x2160!
+    refl.menuRes = "r.SetRes 3840x2160wf";
+    refl.liveRes = "r.SetRes 3840x2160wf";
+    refl.gusResX = refl.gusConfX = 3840;
+    refl.gusResY = refl.gusConfY = 2160;
+    sink.snap.swapchainWidth = 3840;
+    sink.snap.swapchainHeight = 2160;
+    sink.pendingWinResize = false;
+    sink.pendingWinW = sink.pendingWinH = 0;
+    start(R"({"res_cmd":"5120x2880w"})");
+    sink.snap.swapchainWidth = 5120;
+    sink.snap.swapchainHeight = 2880;
+    tick();
+    // Simulate user changing settings in-menu to 2560x1440 before stop/restore runs.
+    refl.liveRes = "r.SetRes 2560x1440wf";
+    refl.gusResX = refl.gusConfX = 2560;
+    refl.gusResY = refl.gusConfY = 1440;
+    CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && !ctrl.HasPostRestoreGusGuard() &&
+          refl.liveRes == "r.SetRes 2560x1440wf" &&
+          refl.gusResX == 2560 && refl.gusResY == 1440 &&
+          refl.gusConfX == 2560 && refl.gusConfY == 1440,
+          "11H-d pre-restore user third-resolution choice was overwritten on first restore");
+
+    // 11H-e (Astra F-P1-01): Combined real HWND + CaptureWindowSession + EngineGtController third-resolution takeover.
+    // Even after a real HWND resize to 5120x2880 (or 1600x900) and a WM_SIZE->OnViewportResized callback,
+    // EndSession(&ovr) must NOT snap the HWND back to origWinRect (1280x720) when user switched to 1024x576w!
+    {
+        struct VpCbCtx { DirectMockReflection* r; bool enabled; } vpCtx{ &refl, false };
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+            if (m == WM_SIZE) {
+                auto* c = reinterpret_cast<VpCbCtx*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                if (c && c->enabled && LOWORD(l) > 0 && HIWORD(l) > 0) {
+                    c->r->gusResX = c->r->gusConfX = static_cast<int32_t>(LOWORD(l));
+                    c->r->gusResY = c->r->gusConfY = static_cast<int32_t>(HIWORD(l));
+                }
+            }
+            return DefWindowProcW(h, m, w, l);
+        };
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"UECap_11He_TakeoverWnd";
+        RegisterClassW(&wc);
+        RECT wr{ 0, 0, 1280, 720 };
+        AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+        HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"11He", WS_OVERLAPPEDWINDOW,
+                                    40, 40, wr.right - wr.left, wr.bottom - wr.top,
+                                    nullptr, nullptr, wc.hInstance, nullptr);
+        CHECK(hwnd != nullptr, "11H-e CreateWindowExW failed");
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&vpCtx));
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+
+        CaptureWindowSession winSess;
+        std::string wErr;
+        CHECK(winSess.BeginSession(hwnd, 1600, 900, "current", true, 1280, 720, wErr, false),
+              ("11H-e BeginSession failed: " + wErr).c_str());
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+
+        refl.menuRes = "r.SetRes 1280x720w";
+        refl.liveRes = "r.SetRes 1280x720w";
+        refl.gusResX = refl.gusConfX = 1280;
+        refl.gusResY = refl.gusConfY = 720;
+        refl.gusMode = refl.gusConfMode = refl.gusPrefMode = 2;
+        sink.snap.swapchainWidth = 1280;
+        sink.snap.swapchainHeight = 720;
+        start(R"({"res_cmd":"1600x900w"})");
+        sink.snap.swapchainWidth = 1600;
+        sink.snap.swapchainHeight = 900;
+        tick();
+
+        // User chooses third resolution 1024x576 windowed mid-session.
+        refl.liveRes = "r.SetRes 1024x576w";
+        refl.gusResX = refl.gusConfX = 1024;
+        refl.gusResY = refl.gusConfY = 576;
+        refl.gusMode = 2;
+        vpCtx.enabled = true;
+        winSess.DisarmSizeLock();
+        CHECK(ctrl.RestoreEngineStateSyncOnGameThread(), "11H-e GT restore failed");
+        const auto to = ctrl.ConsumeUserDisplayTakeover(sink.snap.sessionId);
+        CHECK(to.active && to.resX == 1024 && to.resY == 576, "11H-e missing UserDisplayTakeover");
+        WindowRestoreOverride ovr{ to.active, to.resX, to.resY, to.mode };
+        // F-P1-01 R2: First EndSession(&ovr) deferred from non-owner thread -> restorePending=true,
+        // then retry EndSession() WITHOUT &ovr on owner thread MUST still preserve 1024x576!
+        winSess.SetDeferCrossThreadEndSession(true);
+        bool firstDeferredOk = true;
+        std::thread([&]() {
+            firstDeferredOk = winSess.EndSession(&ovr);
+        }).join();
+        CHECK(!firstDeferredOk && winSess.GetSnapshot().restorePending && winSess.GetSnapshot().usedUserTakeover,
+              "11H-e deferred cross-thread EndSession(&ovr) did not persist takeover override");
+        winSess.SetDeferCrossThreadEndSession(false);
+        CHECK(winSess.EndSession(nullptr), "11H-e retry EndSession() without &ovr failed");
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        RECT cr{};
+        GetClientRect(hwnd, &cr);
+        CHECK((cr.right - cr.left) == 1024 && (cr.bottom - cr.top) == 576 &&
+              refl.gusResX == 1024 && refl.gusResY == 576 &&
+              !winSess.GetSnapshot().restorePending,
+              "11H-e retry EndSession() snapped HWND or GUS back to orig 1280x720 instead of preserving 1024x576");
+        // Verify subsequent same-PID session starts cleanly after persisted takeover cleared.
+        CHECK(winSess.BeginSession(hwnd, 1280, 720, "current", true, 1024, 576, wErr, false),
+              ("11H-e same-PID re-record BeginSession failed: " + wErr).c_str());
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        CHECK(winSess.EndSession(nullptr), "11H-e same-PID re-record EndSession failed");
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        GetClientRect(hwnd, &cr);
+        CHECK((cr.right - cr.left) == 1024 && (cr.bottom - cr.top) == 576,
+              "11H-e same-PID re-record did not restore back to 1024x576");
+        DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    }
+
+    // 11H-f (Astra F-P2-09): Failed GUS restore (null CDO, write-ok + readback-fail, AND SyncGusDisplay failure)
+    // MUST retain pending state and refuse premature clean completion!
+    {
+        refl.enableGusSnap = true;
+        refl.forceNullGusCdo = false;
+        refl.failGusReadback = false;
+        refl.menuRes = "r.SetRes 3840x2160wf";
+        refl.liveRes = "r.SetRes 3840x2160wf";
+        refl.gusResX = refl.gusConfX = 3840;
+        refl.gusResY = refl.gusConfY = 2160;
+        refl.gusMode = refl.gusConfMode = refl.gusPrefMode = 1;
+        sink.snap.swapchainWidth = 3840;
+        sink.snap.swapchainHeight = 2160;
+        start(R"({"res_cmd":"5120x2880w"})");
+        sink.snap.swapchainWidth = 5120;
+        sink.snap.swapchainHeight = 2880;
+        tick();
+        refl.gusResX = refl.gusConfX = 5120;
+        refl.gusResY = refl.gusConfY = 2880;
+        // Subcase 1: True null CDO during restore -> must retain pending state.
+        refl.forceNullGusCdo = true;
+        (void)ctrl.RestoreEngineStateSyncOnGameThread();
+        CHECK(ctrl.HasSavedOrDeferredState(), "11H-f dropped pending GUS snapshot when CDO was null");
+        refl.forceNullGusCdo = false;
+        // Subcase 2: Write succeeds (returns true), but readback SnapshotGusDisplaySettings fails -> must STILL retain pending state!
+        refl.failGusReadback = true;
+        (void)ctrl.RestoreEngineStateSyncOnGameThread();
+        CHECK(ctrl.HasSavedOrDeferredState(), "11H-f treated write-ok + readback-fail as restored!");
+        refl.failGusReadback = false;
+        CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && !ctrl.HasSavedOrDeferredState() &&
+              refl.gusResX == 3840 && refl.gusResY == 2160 && ctrl.HasPostRestoreGusGuard(),
+              "11H-f retry after readback recovered did not restore GUS to 3840x2160");
+        // Subcase 3: Post-restore SyncGusDisplay surfaces pending state while queued AND on readback fail!
+        refl.failGusReadback = true;
+        GtWorkItem syncFailItem{};
+        syncFailItem.action = GtWorkItem::Action::SyncGusDisplay;
+        syncFailItem.sessionId = sink.snap.sessionId;
+        ctrl.EnqueueWork(std::move(syncFailItem));
+        CHECK(ctrl.HasSavedOrDeferredState(), "11H-f queued SyncGusDisplay did not surface pending restore before GT tick!");
+        tick();
+        CHECK(ctrl.HasSavedOrDeferredState(), "11H-f SyncGusDisplay readback failure did not surface pending restore!");
+        refl.failGusReadback = false;
+        GtWorkItem syncOkItem{};
+        syncOkItem.action = GtWorkItem::Action::SyncGusDisplay;
+        syncOkItem.sessionId = sink.snap.sessionId;
+        ctrl.EnqueueWork(std::move(syncOkItem));
+        CHECK(ctrl.HasSavedOrDeferredState(), "11H-f queued recovery SyncGusDisplay did not stay pending before GT tick");
+        tick();
+        CHECK(!ctrl.HasSavedOrDeferredState(), "11H-f SyncGusDisplay recovery did not clear pending restore");
+        // Subcase 4 (F-P2-09 R3): OnReflectionDetaching while SyncGusDisplay is queued with a live waiter
+        // MUST signal doneSignal ONLY AFTER promoting guard + syncing atomic pending flag, AND must preserve
+        // temp/orig size filters across promotion so a user third-resolution menu edit while detached is NOT clobbered!
+        {
+            auto detachSig = std::make_shared<RestoreIdleSignal>();
+            GtWorkItem syncDetachItem{};
+            syncDetachItem.action = GtWorkItem::Action::SyncGusDisplay;
+            syncDetachItem.sessionId = sink.snap.sessionId;
+            syncDetachItem.doneSignal = detachSig;
+            ctrl.EnqueueWork(std::move(syncDetachItem));
+            CHECK(ctrl.HasSavedOrDeferredState(), "11H-f queued SyncGusDisplay before detach must be pending");
+            std::atomic<bool> waiterSawPending{ false };
+            std::atomic<bool> waiterWoke{ false };
+            std::thread waiter([&]() {
+                if (WaitForSingleObject(static_cast<HANDLE>(detachSig->hEvt), 3000u) == WAIT_OBJECT_0) {
+                    waiterSawPending.store(ctrl.HasSavedOrDeferredState(), std::memory_order_release);
+                    waiterWoke.store(true, std::memory_order_release);
+                }
+            });
+            Sleep(10);
+            ctrl.OnReflectionDetaching(&refl);
+            waiter.join();
+            CHECK(waiterWoke.load(std::memory_order_acquire) && waiterSawPending.load(std::memory_order_acquire) &&
+                  ctrl.HasSavedOrDeferredState(),
+                  "11H-f OnReflectionDetaching woke SyncGusDisplay waiter BEFORE pending deferred state was visible!");
+            // Simulate user menu third-resolution edit (1920x1080) while detached: re-attached restore MUST preserve it!
+            refl.gusResX = refl.gusConfX = 1920;
+            refl.gusResY = refl.gusConfY = 1080;
+            refl.gusMode = refl.gusConfMode = 2;
+            ctrl.Attach(&refl, &sink);
+            CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && !ctrl.HasSavedOrDeferredState() &&
+                  refl.gusResX == 1920 && refl.gusResY == 1080,
+                  "11H-f re-attached promoted deferred guard clobbered user third-resolution 1920x1080!");
+            const auto detTakeover = ctrl.ConsumeUserDisplayTakeover(0);
+            CHECK(detTakeover.active && detTakeover.resX == 1920 && detTakeover.resY == 1080,
+                  "11H-f promoted deferred guard did not record user third-resolution takeover");
+        }
+        // Subcase 5 (F-P2-09 R3): Re-entrant unload while post-restore guard sweep fails readback
+        // MUST preserve failed snapshot in m_deferredRestore on ScopedGtOpDepth unwind (not drop it)!
+        {
+            refl.menuRes = "r.SetRes 3840x2160wf";
+            refl.liveRes = "r.SetRes 3840x2160wf";
+            refl.gusResX = refl.gusConfX = 3840;
+            refl.gusResY = refl.gusConfY = 2160;
+            refl.gusMode = refl.gusConfMode = refl.gusPrefMode = 1;
+            sink.snap.swapchainWidth = 3840;
+            sink.snap.swapchainHeight = 2160;
+            start(R"({"res_cmd":"5120x2880w"})");
+            sink.snap.swapchainWidth = 5120;
+            sink.snap.swapchainHeight = 2880;
+            tick();
+            refl.gusResX = refl.gusConfX = 5120;
+            refl.gusResY = refl.gusConfY = 2880;
+            CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && ctrl.HasPostRestoreGusGuard(),
+                  "11H-f subcase 5 failed to arm post-restore guard");
+            refl.failGusReadback = true;
+            refl.onRestoreGusDisplay = [&]() {
+                // Simulate re-entrant uninstall_mod firing from inside reflection during guard sweep!
+                (void)ctrl.RequestOrRunUnloadRestoreOnGameThread();
+            };
+            GtWorkItem syncReentrant{};
+            syncReentrant.action = GtWorkItem::Action::SyncGusDisplay;
+            syncReentrant.sessionId = sink.snap.sessionId;
+            ctrl.EnqueueWork(std::move(syncReentrant));
+            tick();
+            CHECK(ctrl.HasSavedOrDeferredState(),
+                  "11H-f subcase 5 re-entrant unload unwind dropped failed post-restore guard snapshot!");
+            refl.failGusReadback = false;
+            CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && !ctrl.HasSavedOrDeferredState() &&
+                  refl.gusResX == 3840 && refl.gusResY == 2160,
+                  "11H-f subcase 5 recovery after re-entrant unload failed to restore 3840x2160");
+        }
+        // Subcase 6 (F-P2-09 R4): Guard expiry coinciding with re-entrant unload + readback failure MUST preserve
+        // guard snapshot for ScopedGtOpDepth unwind instead of clearing it at expiry!
+        {
+            refl.menuRes = "r.SetRes 3840x2160wf";
+            refl.liveRes = "r.SetRes 3840x2160wf";
+            refl.gusResX = refl.gusConfX = 3840;
+            refl.gusResY = refl.gusConfY = 2160;
+            refl.gusMode = refl.gusConfMode = refl.gusPrefMode = 1;
+            sink.snap.swapchainWidth = 3840;
+            sink.snap.swapchainHeight = 2160;
+            start(R"({"res_cmd":"5120x2880w"})");
+            sink.snap.swapchainWidth = 5120;
+            sink.snap.swapchainHeight = 2880;
+            tick();
+            refl.gusResX = refl.gusConfX = 5120;
+            refl.gusResY = refl.gusConfY = 2880;
+            CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && ctrl.HasPostRestoreGusGuard(),
+                  "11H-f subcase 6 failed to arm post-restore guard");
+            // Exhaust 7 of the 8 armed guard ticks so the very next tick hits remainingTicks == 0 expiry!
+            for (int t = 0; t < 7; ++t) tick();
+            CHECK(ctrl.HasPostRestoreGusGuard(), "11H-f subcase 6 guard expired earlier than expected");
+            refl.failGusReadback = true;
+            refl.onRestoreGusDisplay = [&]() {
+                (void)ctrl.RequestOrRunUnloadRestoreOnGameThread();
+            };
+            tick(); // Final expiry sweep + re-entrant unload!
+            CHECK(ctrl.HasSavedOrDeferredState(),
+                  "11H-f subcase 6 guard expiry + re-entrant unload dropped failed snapshot!");
+            refl.failGusReadback = false;
+            CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && !ctrl.HasSavedOrDeferredState() &&
+                  refl.gusResX == 3840 && refl.gusResY == 2160,
+                  "11H-f subcase 6 recovery after expiry+reentry failed");
+        }
+        // Subcase 7 (F-P2-09 R4): Original live resolution (2560x1440) differs from pending GUS menu resolution
+        // (3840x2160); live r.SetRes restores cleanly, first GUS restore fails readback, then GUS reads 2560x1440 ->
+        // retry MUST preserve origWinW/H (2560x1440) filter and restore 3840x2160 instead of misclassifying as 3rd res!
+        {
+            refl.menuRes = "r.SetRes 3840x2160wf";
+            refl.liveRes = "r.SetRes 2560x1440w";
+            refl.gusResX = refl.gusConfX = 3840;
+            refl.gusResY = refl.gusConfY = 2160;
+            refl.gusMode = refl.gusConfMode = refl.gusPrefMode = 1;
+            sink.snap.swapchainWidth = 2560;
+            sink.snap.swapchainHeight = 1440;
+            start(R"({"res_cmd":"5120x2880w"})");
+            sink.snap.swapchainWidth = 5120;
+            sink.snap.swapchainHeight = 2880;
+            tick();
+            refl.failGusReadback = true;
+            (void)ctrl.RestoreEngineStateSyncOnGameThread();
+            CHECK(ctrl.HasSavedOrDeferredState() && refl.liveRes == "r.SetRes 2560x1440w",
+                  "11H-f subcase 7 should keep pending GUS restore after live r.SetRes restored 2560x1440");
+            // Simulate viewport resize callback writing the restored live 2560x1440 into GUS before retry!
+            refl.gusResX = refl.gusConfX = 2560;
+            refl.gusResY = refl.gusConfY = 1440;
+            refl.failGusReadback = false;
+            CHECK(ctrl.RestoreEngineStateSyncOnGameThread() && !ctrl.HasSavedOrDeferredState() &&
+                  refl.gusResX == 3840 && refl.gusResY == 2160,
+                  "11H-f subcase 7 misclassified original live 2560x1440 as user third resolution and dropped 3840x2160 menu!");
+        }
+    }
+
+    sink.pendingWinResize = false;
+    sink.pendingWinW = sink.pendingWinH = 0;
+    sink.onApplyPendingWinResize = nullptr;
+    refl.enableGusSnap = false;
     return true;
 }
 
@@ -2667,6 +3152,70 @@ bool TestCase12D_DeployFailClosedAndAtomicSwap(
               !std::filesystem::exists(modsDir / L"UECapture.__backup__") &&
               !std::filesystem::exists(modsDir / L"mods.txt.__backup__"),
               "Leftover transaction/backup artifacts after clean recovery");
+    }
+
+    // Scenario 6e (Astra F-P2-25): Fresh install interrupted after promoting staging dir and before committing.
+    // (A) When EVERY file in Mods/UECapture is cryptographically proven to match stagedFiles SHA-256 -> removes partial dir cleanly!
+    // (B) When an unowned user file OR externally replaced main.dll appears after crash -> MUST fail closed and PRESERVE user files!
+    {
+        auto ue4ss = workDir / L"deploy_s6e_fresh_partial" / L"ue4ss";
+        auto modsDir = ue4ss / L"Mods";
+        auto dstMod = modsDir / L"UECapture";
+        std::filesystem::remove_all(ue4ss.parent_path());
+        std::filesystem::create_directories(dstMod / L"dlls");
+        std::filesystem::copy_file(binDir / validHostDllName, ue4ss / L"UE4SS.dll");
+        // SHA-256("PARTIAL_NEW") = B7D0A7F157E2F7C5CECEB65686239D5D2F1C1D249218B5B87A612FB0D0B10B32 (computed via PowerShell in-situ or known constant)
+        // Use empty file ("") -> SHA-256 = E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855 for exact deterministic test!
+        const char* kEmptySha = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
+        {
+            std::ofstream(dstMod / L"dlls" / L"main.dll", std::ios::binary);
+            std::ofstream(dstMod / L"enabled.txt", std::ios::binary);
+            std::ofstream(modsDir / L"UECapture.__txn__")
+                << "{\"stage\":\"committing\",\"preExisted\":false,\"targetDllSha\":\"" << kEmptySha
+                << "\",\"hadModsTxt\":false,\"stagedFiles\":{\"dlls\\\\main.dll\":\"" << kEmptySha
+                << "\",\"enabled.txt\":\"" << kEmptySha << "\"}}";
+        }
+        std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
+                           deployPs1.wstring() + L"\" -GameOrUe4ssDir \"" + ue4ss.wstring() + L"\"";
+        std::string diag;
+        int rc = RunHiddenProcess(cmd, 30000, &diag);
+        CHECK(rc == 0, ("deploy.ps1 Scenario 6e(A) proven fresh-install partial recovery failed! rc=" + std::to_string(rc) + " out=" + diag).c_str());
+        CHECK(std::filesystem::is_regular_file(dstMod / L"dlls" / L"main.dll") &&
+              std::filesystem::file_size(dstMod / L"dlls" / L"main.dll") > 0 &&
+              !std::filesystem::exists(modsDir / L"UECapture.__txn__"),
+              "deploy.ps1 Scenario 6e(A) missing clean deploy or left txn marker");
+    }
+    {
+        // Scenario 6f (Astra F-P2-25 P1): Fresh-install recovery MUST refuse deletion and preserve newly added user_custom_preset.json
+        // AND externally replaced main.dll (SHA != targetDllSha), even with -Force!
+        auto ue4ss = workDir / L"deploy_s6f_fresh_conflict" / L"ue4ss";
+        auto modsDir = ue4ss / L"Mods";
+        auto dstMod = modsDir / L"UECapture";
+        std::filesystem::remove_all(ue4ss.parent_path());
+        std::filesystem::create_directories(dstMod / L"dlls");
+        std::filesystem::copy_file(binDir / validHostDllName, ue4ss / L"UE4SS.dll");
+        const char* kEmptySha = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
+        {
+            std::ofstream(dstMod / L"dlls" / L"main.dll", std::ios::binary) << "USER_REPLACED_DLL";
+            std::ofstream(dstMod / L"user_custom_preset.json", std::ios::binary) << "{\"keep\":true}";
+            std::ofstream(modsDir / L"UECapture.__txn__")
+                << "{\"stage\":\"committing\",\"preExisted\":false,\"targetDllSha\":\"" << kEmptySha
+                << "\",\"hadModsTxt\":false,\"stagedFiles\":{\"dlls\\\\main.dll\":\"" << kEmptySha << "\"}}";
+        }
+        std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
+                           deployPs1.wstring() + L"\" -GameOrUe4ssDir \"" + ue4ss.wstring() + L"\" -Force";
+        std::string diag;
+        int rc = RunHiddenProcess(cmd, 30000, &diag);
+        CHECK(rc != 0, ("deploy.ps1 Scenario 6f MUST fail closed on unowned/modified files during fresh-install recovery! out=" + diag).c_str());
+        CHECK(std::filesystem::is_regular_file(dstMod / L"user_custom_preset.json"),
+              "deploy.ps1 Scenario 6f DELETED user_custom_preset.json during fresh-install recovery!");
+        std::ifstream dllIfs(dstMod / L"dlls" / L"main.dll", std::ios::binary);
+        std::string dllBody((std::istreambuf_iterator<char>(dllIfs)), std::istreambuf_iterator<char>());
+        CHECK(dllBody == "USER_REPLACED_DLL",
+              "deploy.ps1 Scenario 6f overwrote/deleted externally replaced main.dll!");
+        CHECK(std::filesystem::exists(modsDir / L"UECapture.__txn__"),
+              "deploy.ps1 Scenario 6f cleared txn marker despite conflict!");
+        std::printf("[Case 12D] Scenario 6e+6f fresh-install ownership proof & user-file preservation PASS\n");
     }
 
     // Scenario 6b (Round-4 P1 #10): Interrupted BEFORE commit marker (partial `mods.txt.__backup_tmp__` AND stale
@@ -7973,9 +8522,18 @@ int RunCase15GtAudioChildMode(
         // Silence pre-start audio before Verify transitions `Starting -> Recording`
         mixer.amp.store(0.0f, std::memory_order_release);
         Sleep(25);
+        auto waitNotStarting = [&](uint32_t maxMs = 5000u) -> std::string {
+            const uint64_t dl = GetTickCount64() + maxMs;
+            std::string s = CmdJson(hMod, R"({"op":"status"})");
+            while (Contains(s, "\"state\":\"starting\"") && GetTickCount64() < dl) {
+                Sleep(5);
+                s = CmdJson(hMod, R"({"op":"status"})");
+            }
+            return s;
+        };
         exp.pumpEngineTick(1.0f / 60.0f); // Apply
-        exp.pumpEngineTick(1.0f / 60.0f); // Verify -> ApplyEngineAckInternal -> ActivateSessionVirtualization -> Recording
-        const std::string stRecA = CmdJson(hMod, R"({"op":"status"})");
+        exp.pumpEngineTick(1.0f / 60.0f); // Verify -> ApplyEngineAckInternal -> off-GT prewarm -> Recording (F-P2-05)
+        const std::string stRecA = waitNotStarting(5000u);
         if (!Contains(stRecA, "\"state\":\"recording\"")) {
             std::fprintf(stderr, "[Case 15A] Did not enter recording after Apply+Verify: %s\n", stRecA.c_str());
             cleanupAll();
@@ -8076,7 +8634,11 @@ int RunCase15GtAudioChildMode(
         mixer.amp.store(0.0f, std::memory_order_release);
         Sleep(25);
         exp.pumpEngineTick(1.0f / 60.0f); // Apply
-        exp.pumpEngineTick(1.0f / 60.0f); // Verify -> Recording
+        exp.pumpEngineTick(1.0f / 60.0f); // Verify -> off-GT prewarm -> Recording
+        {
+            const uint64_t dl = GetTickCount64() + 5000u;
+            while (Contains(CmdJson(hMod, R"({"op":"status"})"), "\"state\":\"starting\"") && GetTickCount64() < dl) Sleep(5);
+        }
         // GT advances 2 ticks -> Frame-0 rejected by DXGI -> retried cleanly on same tick!
         exp.pumpEngineTick(1.0f / 60.0f);
         exp.pumpEngineTick(1.0f / 60.0f);
@@ -8127,6 +8689,10 @@ int RunCase15GtAudioChildMode(
         }
         exp.pumpEngineTick(1.0f / 60.0f);
         exp.pumpEngineTick(1.0f / 60.0f);
+        {
+            const uint64_t dl = GetTickCount64() + 5000u;
+            while (Contains(CmdJson(hMod, R"({"op":"status"})"), "\"state\":\"starting\"") && GetTickCount64() < dl) Sleep(5);
+        }
         for (uint32_t f = 0; f < 8; ++f) {
             exp.pumpEngineTick(1.0f / 60.0f);
             if (f == 4) exp.pumpEngineTick(1.0f / 60.0f); // Real mid-session 2-tick coalesce at Frame 4!
@@ -8253,6 +8819,11 @@ int RunCase16GtRhiSyncChildMode(
         }
     };
 
+    auto waitRec16 = [&](uint32_t maxMs = 5000u) {
+        const uint64_t dl = GetTickCount64() + maxMs;
+        while (Contains(CmdJson(hMod, R"({"op":"status"})"), "\"state\":\"starting\"") && GetTickCount64() < dl) Sleep(5);
+    };
+
     // --- 16A: Layer 2 CVar Protection (`r.GTSyncType=1`, `t.IdleWhenNotForeground=0`, caller override, profile, & LIFO restore) ---
     {
         // 16A-1: Deterministic audio auto-applies `r.OneFrameThreadLag=0`, `r.GTSyncType=1`, `t.IdleWhenNotForeground=0` and restores LIFO!
@@ -8269,6 +8840,7 @@ int RunCase16GtRhiSyncChildMode(
         }
         exp.pumpEngineTick(1.0f / 60.0f);
         exp.pumpEngineTick(1.0f / 60.0f);
+        waitRec16();
         if (std::fabs(exp.CvarOr(L"r.OneFrameThreadLag") - 0.0) > 0.01 ||
             std::fabs(exp.CvarOr(L"r.GTSyncType") - 1.0) > 0.01 ||
             std::fabs(exp.CvarOr(L"t.IdleWhenNotForeground") - 0.0) > 0.01)
@@ -8309,6 +8881,7 @@ int RunCase16GtRhiSyncChildMode(
         }
         exp.pumpEngineTick(1.0f / 60.0f);
         exp.pumpEngineTick(1.0f / 60.0f);
+        waitRec16();
         if (std::fabs(exp.CvarOr(L"r.GTSyncType") - 2.0) > 0.01 ||
             std::fabs(exp.CvarOr(L"t.IdleWhenNotForeground") - 1.0) > 0.01)
         {
@@ -8347,6 +8920,7 @@ int RunCase16GtRhiSyncChildMode(
         }
         exp.pumpEngineTick(1.0f / 60.0f);
         exp.pumpEngineTick(1.0f / 60.0f);
+        waitRec16();
         if (std::fabs(exp.CvarOr(L"t.UnfocusedFrameRateLimit") - 0.0) > 0.01 ||
             std::fabs(exp.CvarOr(L"t.IdleWhenNotForeground") - 0.0) > 0.01)
         {
@@ -8400,6 +8974,7 @@ int RunCase16GtRhiSyncChildMode(
         std::thread gtThread([&]() {
             exp.pumpEngineTick(1.0f / 60.0f); // Apply
             exp.pumpEngineTick(1.0f / 60.0f); // Verify -> Recording
+            waitRec16();
             gtReadyRecording.store(true, std::memory_order_release);
             qCv.notify_all();
             for (uint32_t f = 0; f < kLagFrames; ++f) {
@@ -8482,6 +9057,7 @@ int RunCase16GtRhiSyncChildMode(
         std::thread gtThreadB2([&]() {
             exp.pumpEngineTick(1.0f / 60.0f);
             exp.pumpEngineTick(1.0f / 60.0f);
+            waitRec16();
             for (uint32_t f = 0; f < 8; ++f) {
                 {
                     std::unique_lock lk(qMu);
@@ -8564,6 +9140,7 @@ int RunCase16GtRhiSyncChildMode(
             std::thread gtThread([&]() {
                 exp.pumpEngineTick(1.0f / 60.0f);
                 exp.pumpEngineTick(1.0f / 60.0f);
+                waitRec16();
                 for (int f = 0; f < 3; ++f) {
                     {
                         std::unique_lock lk(qMu);
@@ -8651,6 +9228,7 @@ int RunCase16GtRhiSyncChildMode(
             std::thread gtThread([&]() {
                 exp.pumpEngineTick(1.0f / 60.0f);
                 exp.pumpEngineTick(1.0f / 60.0f);
+                waitRec16();
                 for (int f = 0; f < 3; ++f) {
                     {
                         std::unique_lock lk(qMu);

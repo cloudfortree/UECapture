@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <new>
 #include <vector>
 #include <emmintrin.h>
 #include <intrin.h>
@@ -671,7 +672,12 @@ size_t PackAndAnalyzeFrame(
             const size_t pixels = size_t(evenSrcW) * evenSrcH;
             const auto* words = reinterpret_cast<const uint16_t*>(srcPtr);
             auto code = [&](size_t i) -> float { return srcIs10 ? float(words[i] >> 6) * 0.25f : float(srcPtr[i]); };
-            std::vector<uint32_t> rgb(pixels);
+            std::vector<uint32_t> rgb;
+            try {
+                rgb.resize(pixels);
+            } catch (const std::bad_alloc&) {
+                return 0;
+            }
             for (uint32_t y = 0; y < evenSrcH; ++y) {
                 for (uint32_t x = 0; x < evenSrcW; ++x) {
                     const size_t i = size_t(y) * evenSrcW + x;

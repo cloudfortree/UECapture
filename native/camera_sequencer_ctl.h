@@ -600,9 +600,31 @@ private:
     bool InvokeSetFrameRange(void* seqPlayer, int32_t startFrame, int32_t durationFrames, float subFrames, int32_t& outArgCount, bool* outHasSubFrames = nullptr);
     bool InvokeSetPlaybackPosition(void* seqPlayer, int32_t targetFrame, float subFrame);
 
+    struct PublishedStatusData {
+        bool        armed                 = false;
+        bool        sessionCamActive      = false;
+        bool        persistentCamActive   = false;
+        bool        antiCutActive         = false;
+        bool        seqRangesActive       = false;
+        bool        timelineTriggered     = false;
+        double      timelineElapsedSec    = 0.0;
+        uint64_t    triggerFiredCount     = 0;
+        uint64_t    antiCutSuppressedCount= 0;
+        size_t      undoStackDepth        = 0;
+        size_t      deferredUndoDepth     = 0;
+        uint32_t    peHookMask            = 0;
+        bool        wantPeHooks           = false;
+        int32_t     vecSizeBytes          = 12;
+        int32_t     setRangeArgCount      = 0;
+        bool        hasPePostHook         = false;
+        std::string lastError;
+    };
+
     void AppendReadback(AppliedRangeReadback rb);
     std::string BuildReadbacksJson() const;
+    static std::string FormatPublishedStatusPrefix(const PublishedStatusData& s);
     std::string BuildStatusJsonLocked(bool includeReadbacks = true) const;
+    std::string GetPublishedStatusJson() const;
     void UpdatePublishedStatusSnapshot();
 
     ICamSeqReflectionApi* m_refl     = nullptr;
@@ -625,7 +647,11 @@ private:
     std::atomic<uint64_t> m_localApplySeq{ 1 };
 
     mutable std::mutex    m_statusMu;
-    std::string           m_publishedStatusJson = R"({"ok":true,"armed":false,"anti_cut_active":false})";
+    PublishedStatusData   m_publishedStatusData{};
+    uint64_t              m_publishedStatusSeq   = 0;
+    mutable uint64_t      m_cachedStatusSeq      = UINT64_MAX;
+    mutable std::string   m_publishedStatusJson  = R"({"ok":true,"armed":false,"anti_cut_active":false})";
+    bool                  m_hasPublishedSnapshot = false;
 
     std::string           m_publishedReadbacksJson;
 

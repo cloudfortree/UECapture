@@ -46,6 +46,7 @@ struct RuntimeGpuCapabilities {
     uint64_t    vramUsageBytes      = 0;     // Live process usage
     VramTier    vramTier            = VramTier::Standard_12GB;
     bool        isUmaArchitecture   = false; // True on integrated/shared-memory APUs/iGPUs
+    bool        umaKnown            = false; // True only when D3D12/D3D11 UMA feature query succeeded
     std::string adapterName;
 
     // D3D12 runtime feature gates
@@ -111,8 +112,20 @@ struct ZeroCopyEncodeFootprintHints {
     bool highChroma       = false;
 };
 
+struct SystemMemorySnapshot {
+    bool     valid            = false;
+    uint64_t availPhysBytes   = 0;
+    uint64_t totalPhysBytes   = 0;
+    uint64_t availCommitBytes = 0;
+    uint64_t totalCommitBytes = 0;
+};
+
+bool QuerySystemMemorySnapshot(SystemMemorySnapshot& outSnap);
+void SetTestSystemMemoryOverride(bool enabled, uint64_t availPhysBytes, uint64_t availCommitBytes);
 bool QueryLiveVramBudget(LUID adapterLuid, uint64_t& outBudgetBytes, uint64_t& outUsageBytes);
+void InvalidateCachedVramAdapter();
 bool CanAllocateCaptureTexture(LUID luid, uint64_t bytes);
+bool CanAllocateReadbackBuffer(LUID luid, bool isUma, uint64_t bytes, SystemMemorySnapshot* outSnap = nullptr);
 uint32_t ComputeBudgetAwareRingSlots(const RuntimeGpuCapabilities& caps, size_t bytesPerSlot, bool isZeroCopy, bool lowVram);
 SessionVramBudgetPlan EvaluateSessionVramBudget(
     const RuntimeGpuCapabilities&       caps,

@@ -145,6 +145,33 @@ def check_audio(out):
                 stats["write_fault_rejected"] = True
             finally:
                 k32.CloseHandle(lock_h)
+
+            # F-P1-02: failed video-only `start` rollback MUST NOT stop an active independent `audio_start`,
+            # while a failed video `start` that owns a `mux` temp WAV MUST remove its temp WAV.
+            indep_wav = out / "nested" / "indep_survives_video_fail.wav"
+            st_ind = host.pipe_rpc(pipe, {"op": "audio_start", "output_path": str(indep_wav), "target_pid": os.getpid(), "duration_sec": 0})
+            assert st_ind.get("ok"), st_ind
+            time.sleep(.2)
+            mid_ind = host.pipe_rpc(pipe, {"op": "audio_status"})
+            assert mid_ind.get("active") is True, mid_ind
+            f_before = int(mid_ind.get("frames_written") or 0)
+            bad_vid = out / "nested" / "fail_m9_video.mp4"
+            bad_sr = host.pipe_rpc(pipe, {"op": "start", "output_path": str(bad_vid), "monitor": "m99", "source_size": "1280x720"})
+            assert bad_sr.get("ok") is False, bad_sr
+            time.sleep(.25)
+            after_ind = host.pipe_rpc(pipe, {"op": "audio_status"})
+            assert after_ind.get("active") is True and int(after_ind.get("frames_written") or 0) >= f_before, (mid_ind, after_ind)
+            stop_ind = host.pipe_rpc(pipe, {"op": "audio_stop"})
+            assert stop_ind.get("ok") is True and int(stop_ind.get("frames_written") or 0) > f_before and indep_wav.is_file(), (f_before, stop_ind)
+            mux_vid = out / "nested" / "fail_m9_mux.mp4"
+            mux_wav = Path(str(mux_vid) + ".proc_audio.wav")
+            mux_sr = host.pipe_rpc(pipe, {
+                "op": "start", "output_path": str(mux_vid), "monitor": "m99", "source_size": "1280x720",
+                "pacing": "realtime", "capture_audio": True, "audio_mode": "realtime",
+                "audio_delivery": "mux", "allow_unverified_audio_mux": True,
+            })
+            assert mux_sr.get("ok") is False and not mux_wav.exists(), (mux_sr, mux_wav.exists())
+            stats["fp1_02_audio_ownership_verified"] = True
         stats["start_ownership_guard"] = check_native_start_ownership_and_stop_guard(out, pipe)
         return stats
     finally:

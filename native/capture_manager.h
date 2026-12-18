@@ -7,6 +7,7 @@
 #include "engine_gt_controller.h"
 #include "camera_sequencer_ctl.h"
 #include "minhook_lite.h"
+#include "capture_window_session.h"
 #include "window_guard.h"
 #include "process_audio.h"
 #include "deterministic_audio.h"
@@ -48,6 +49,8 @@ struct SessionRequest {
     int          forceSplitStrips = 0;
     PacingMode   pacing           = PacingMode::EveryPresent;
     double       fps              = 60.0;
+    uint32_t     fpsNum           = 0;
+    uint32_t     fpsDen           = 1;
     uint32_t     maxFrames        = 0;
     double       maxDurationSec   = 0.0;
     uint32_t     skipInitialFrames= 0;
@@ -56,6 +59,10 @@ struct SessionRequest {
     uint32_t     stopOnIdleFrames = 0;
     uint32_t     outputWidth      = 0;
     uint32_t     outputHeight     = 0;
+    uint32_t     sourceWidth      = 0;              // Strict requested source BackBuffer width (`Stage B2/B3`), 0 = relaxed
+    uint32_t     sourceHeight     = 0;              // Strict requested source BackBuffer height (`Stage B2/B3`), 0 = relaxed
+    std::string  monitorTarget    = "auto";         // "auto" | "current" | "<id>" | "\\.\DISPLAYx"
+    bool         hasExplicitEngineAckTimeout = false;
     int          downscaleFactor  = 1;
     int          qp               = 20;
     bool         allow10Bit       = true;
@@ -112,7 +119,8 @@ public:
     void Shutdown();
     void WakeWorker();
     bool HasRunningWorkerThread() const { return m_workerRunning.load(std::memory_order_acquire); }
-    void OnModUninstalling(bool insideCallback = false);
+    void OnModUninstalling(bool insideCallback = false, bool deferWindowRestore = false);
+    void FinishModUninstallingWindowRestore();
     void WaitUnloadSessionDrain(uint32_t timeoutMs);
     void OnUe4ssUnrealInit();
     void SetGameThreadBridgeActive(bool active);
@@ -142,7 +150,8 @@ public:
     void WriteStatusSnapshotFile();
     LiveCaptureStatusSnapshot QueryLiveStatusSnapshot();
     HWND QueryTargetGameWindow() const;
-    bool ApplyEngineAckInternal(uint64_t sessionId, bool applied, const std::string& error, const std::string& detectedColorSpace);
+    bool ApplyEngineAckInternal(uint64_t sessionId, bool applied, const std::string& error,
+                                const std::string& detectedColorSpace, bool allowInlinePrewarm = false);
 
     HRESULT OnPresent(IDXGISwapChain* sc, UINT syncInterval, UINT flags, bool isPresent1,
                       const DXGI_PRESENT_PARAMETERS* pParams, PFN_Present origPres, PFN_Present1 origPres1);
@@ -158,6 +167,10 @@ public:
                           PFN_QueueSignal origSig);
 
     bool IsInitialized() const { return m_initialized.load(std::memory_order_acquire); }
+    bool IsShutdownDraining() const {
+        return m_shuttingDown.load(std::memory_order_acquire) ||
+               m_deferredShutdownCleanupPending.load(std::memory_order_acquire);
+    }
     bool IsHooksBypassed() const { return m_hooksBypass.load(std::memory_order_seq_cst); }
     void EnterHookCall() { m_activeHookCalls.fetch_add(1, std::memory_order_seq_cst); }
     void LeaveHookCall() { m_activeHookCalls.fetch_sub(1, std::memory_order_acq_rel); }
@@ -166,17 +179,21 @@ private:
     CaptureManager() = default;
 
     struct PendingSessionActivation {
-        bool needEngineHandshake = false;
-        bool needCamSeqHandshake = false;
-        bool needAutoHdrProbe    = false;
-        bool holdingHookArmScope = false;
+        bool needEngineHandshake  = false;
+        bool needCamSeqHandshake  = false;
+        bool needWindowGtSnapshot = false;
+        bool needAutoHdrProbe     = false;
+        bool needSourceSizeGate   = false;
+        bool needWindowSession    = false;
+        bool holdingHookArmScope  = false;
     };
 
     bool InitializeCommon(const wchar_t* modRootDir, bool runLateFallbackImmediately, bool markAudioUnprovenLate, bool clearModUnloading);
     bool ValidateStartLocked(const SessionRequest& req, std::string& outErr);
     bool StartRecordingLocked(const SessionRequest& req, uint64_t& outSessionId, std::string& outErr,
                               bool& outNeedDetAudioBegin, DetAudioSessionConfig& outDetCfg, PendingSessionActivation& outActivation);
-    void ActivateSessionResourcesLocked(uint64_t sid, const PendingSessionActivation& act);
+    bool ActivateSessionResourcesOutOfLock(uint64_t sid, PendingSessionActivation& act, std::string& outErr);
+    void TryCompleteStartingGateOnWorker();
     void LatchBackendMetadataLocked(int rhi, bool zeroCopy);
     void RollbackFailedDetAudioStart(uint64_t sid, const std::string& err);
     bool RemuxVideoWithAudioNative(const std::wstring& videoPath, const std::wstring& wavPath,
@@ -195,6 +212,11 @@ private:
                                   uint64_t& outCurrentSid, std::string& outCurrentReqId,
                                   SessionState& outObservedState, bool& outOwnerMatched);
     void FinalizeRecordingOnWorker(const char* fallbackReason);
+    bool RestoreWindowSessionWithTakeover(uint64_t sid, bool* outUsedTakeover = nullptr);
+    void ReapExitedThreadsLocked();
+    bool HasActiveLifecycleWorkLocked() const;
+    void FinalizeShutdownResourcesLocked();
+    void CompleteDeferredShutdown();
     void ProcessHarvestedFrame(const MappedReadbackFrame& rf);
     void ProcessZeroCopyFrame(const ZeroCopyReadyFrame& zf, int rhi);
     int64_t MediaPts(uint64_t qpc) const;
@@ -206,6 +228,10 @@ private:
     void EnqueueGtWorkItem(GtWorkItem::Action action, uint64_t sessionId, const std::string& optionsJson = "");
     void ResetTickSyncForSessionStartLocked();
     void ClearTickSyncActiveLocked();
+    void RecordPresentCostSample(uint64_t costUs) noexcept;
+    uint64_t ComputePresentCostPercentileUs(uint32_t pct) const noexcept;
+    void MarkRecordingArmedLocked() noexcept;
+    void ResetSourceStabilityLocked() noexcept;
 
     class HostSinkAdapter final : public ICaptureHostSink {
     public:
@@ -216,11 +242,18 @@ private:
             return st == SessionState::Starting || st == SessionState::Recording || st == SessionState::Draining;
         }
         LiveCaptureStatusSnapshot QueryLiveStatus() override { return m_owner->QueryLiveStatusSnapshot(); }
+        bool IsSessionStarting(uint64_t sessionId) override {
+            return m_owner->m_state.load(std::memory_order_acquire) == SessionState::Starting &&
+                   m_owner->m_sessionId.load(std::memory_order_acquire) == sessionId;
+        }
         bool SubmitEngineAck(uint64_t sid, bool applied, const std::string& err, const std::string& detCs) override;
         uint64_t AllocateCrossModuleApplySeq() override {
             return m_owner->m_crossModuleApplySeq.fetch_add(1, std::memory_order_acq_rel);
         }
         bool BeforeEngineRestoreOnGameThread(uint64_t sessionId) override;
+        bool HasPendingWindowResize(uint64_t sessionId) const override;
+        bool GetPendingWindowResizeSize(uint64_t sessionId, uint32_t& outW, uint32_t& outH) const override;
+        bool ApplyPendingWindowResizeOnGameThread(uint64_t sessionId, std::string& outErr) override;
         bool TryHandoffCameraCutToNewerLayer(
             const WeakObjectHandle& seqPlayer, uint64_t engApplySeq, bool origWasDisabled) override;
     private:
@@ -292,6 +325,7 @@ private:
     D3D12Backend          m_d3d12;
     D3D11Backend          m_d3d11;
     EncoderPipe           m_encoder;
+    CaptureWindowSession  m_windowSession;
     WindowGuard           m_windowGuard;
     std::atomic<bool>     m_stickyWindowCheckPending{ false };
     ProcessAudioRecorder       m_audioRecorder;
@@ -328,12 +362,15 @@ private:
     std::atomic<bool>     m_deliverableReady{false};
     std::atomic<bool>     m_muxFinalized{false};
     std::atomic<bool>     m_detAudioBeginInFlight{false};
+    std::atomic<bool>     m_sessionActivateInFlight{false};
+    std::atomic<uint64_t> m_recordingGen{ 0 };
     std::atomic<bool>     m_testOneFrameLagVerified{false};
     std::atomic<uint64_t> m_crossModuleApplySeq{ 1 };
     HANDLE                m_cancelEvt = nullptr;
     HANDLE                m_verdictEvt = nullptr;
     SRWLOCK               m_encQueueLock   = SRWLOCK_INIT;
     EncQueueSlot          m_encQueue[kEncQueueSlots]{};
+    uint32_t              m_activeEncQueueSlots = kEncQueueSlots;
     uint32_t              m_encWriteIdx    = 0;
     uint32_t              m_encReadIdx     = 0;
     uint32_t              m_encReadyCount  = 0;
@@ -345,9 +382,14 @@ private:
     std::atomic<HANDLE>   m_workerWakeEvtAtomic{ nullptr };
     std::atomic<bool>     m_workerRunning{ false };
     std::atomic<DWORD>    m_workerThreadId{ 0 };
+    std::atomic<bool>     m_encThreadRunning{ false };
+    std::atomic<DWORD>    m_encThreadId{ 0 };
+    std::atomic<bool>     m_pipeThreadRunning{ false };
+    std::atomic<DWORD>    m_pipeThreadId{ 0 };
     HANDLE                m_encWakeEvt     = nullptr;
     HANDLE                m_encSpaceEvt    = nullptr;
     HANDLE                m_gtRestoreQueuedEvt = nullptr;
+    HANDLE                m_activateDoneEvt = nullptr;
     HANDLE                m_doneEvt        = nullptr;
     HANDLE                m_workerThread   = nullptr;
     HANDLE                m_encThread      = nullptr;
@@ -417,6 +459,9 @@ private:
     // Explicit Session Lifecycle State
     std::atomic<SessionState> m_state{ SessionState::Idle };
     std::atomic<uint64_t>     m_sessionId{ 0 };
+    uint64_t                  m_finalizedSessionId = 0;
+    uint64_t                  m_deferredActivationCleanupSid = 0;
+    std::atomic<bool>         m_deferredShutdownCleanupPending{ false };
     std::string               m_lastStartReqId;
     std::string               m_lastStartRespJson;
     uint64_t                  m_lastStartSessionId = 0;
@@ -435,15 +480,60 @@ private:
     bool                  m_sessionCopyQueueUsed  = false;
     bool                  m_sessionSemiPlanarUsed = false;
     bool                  m_sessionAudioUsed      = false;
+    bool                  m_sessionAudioTempOwned = false;
     bool                  m_sessionDetAudioUsed   = false;
     bool                  m_sessionAudioMuxed     = false;
+    bool                  m_wasStickyBeforeThisSession  = false;
+    bool                  m_addedStickyThisSession      = false;
+    bool                  m_touchedWinGuardThisSession  = false;
+    bool                  m_hadWgSavedBeforeThisSession = false;
+    bool                  m_hadWgZOrderBeforeThisSession= false;
+    bool                  m_enteredRecordingThisSession = false;
     AudioCaptureStats     m_latchedAudioStats{};
     DetAudioSessionSummary m_latchedDetAudioSummary{};
     std::string           m_sessionZcFallbackReason;
+    std::string           m_encoderFallbackReason;
     std::string           m_sessionQueueProofMode;
     std::string           m_effectiveChroma = "420";
     std::string           m_chromaFallbackReason;
     uint32_t              m_sessionActiveRingSlots = 0;
+    uint32_t              m_sessionMuxQueueHighWatermark = 0;
+    uint64_t              m_sessionRingWaitTotalUs = 0;
+    uint64_t              m_sessionRingWaitMaxUs   = 0;
+
+    // Source identity & strict source-size contract state (`Stage B2/B3` + `PERF-29`, guarded by `m_ctrlLock`)
+    bool                  m_needSourceSizeGate        = false;
+    bool                  m_needEngineHandshakeActive = false;
+    bool                  m_engineHandshakeDone       = false;
+    bool                  m_pendingDetAudioArm        = false;
+    bool                  m_pendingDetAudioLagVer     = false;
+    bool                  m_pendingOffLockPrewarm     = false;
+    bool                  m_pendingReadbackProbeWarmup= false;
+    DXGI_COLOR_SPACE_TYPE m_sessionEngineDetectedCs   = static_cast<DXGI_COLOR_SPACE_TYPE>(-1);
+    HWND                  m_sourceTargetHwnd          = nullptr;
+    IUnknown*             m_sourceStableScId          = nullptr;
+    int                   m_sourceStableRhi           = 0;
+    IUnknown*             m_sourceStableDev           = nullptr;
+    DXGI_FORMAT           m_sourceStableFormat        = DXGI_FORMAT_UNKNOWN;
+    DXGI_COLOR_SPACE_TYPE m_sourceStableCs            = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    bool                  m_sourceStableCsExplicit    = false;
+    uint64_t              m_sourceStableResizeGen     = 0;
+    uint32_t              m_sourceStablePresents      = 0;
+    uint32_t              m_sourceActualW             = 0;
+    uint32_t              m_sourceActualH             = 0;
+    uint32_t              m_firstSourceW              = 0;
+    uint32_t              m_firstSourceH              = 0;
+    uint32_t              m_lastSourceW               = 0;
+    uint32_t              m_lastSourceH               = 0;
+    uint64_t              m_sourceResizeGen           = 0;
+    uint64_t              m_sourceSizeMismatchCount   = 0;
+    uint64_t              m_unexpectedScalingCount    = 0;
+    bool                  m_hasFirstMismatchFrame     = false;
+    uint64_t              m_firstMismatchFrame        = 0;
+    bool                  m_sourceSizeVerified        = false;
+    std::string           m_sourcePhase               = "idle";
+    WindowSessionSnapshot m_latchedWinSessionSnap{};
+    bool                  m_hasLatchedWinSessionSnap  = false;
     uint32_t              m_sessionSplitReconfigAttempts = 0;
     uint32_t              m_sessionSplitReconfigSuccesses = 0;
     int                   m_sessionSplitReconfigLastStatus = 0;
@@ -455,6 +545,22 @@ private:
     uint64_t              m_sessionStartUs       = 0;
     uint64_t              m_sessionEndUs         = 0;
     uint64_t              m_nextRealTimeTargetUs = 0;
+
+    // Phased performance diagnostics (`PERF-10`, QPC microseconds, fixed-capacity histogram, zero per-frame I/O)
+    std::atomic<uint64_t> m_recordingArmedQpcUs{ 0 };
+    std::atomic<uint64_t> m_secondDeliveredQpcUs{ 0 };
+    std::atomic<uint64_t> m_lastDeliveredQpcUs{ 0 };
+    std::atomic<uint64_t> m_first10MaxGapUs{ 0 };
+    std::atomic<uint32_t> m_first10MaxGapFrame{ 0 };
+    std::atomic<uint32_t> m_first10GapSamples{ 0 };
+    std::atomic<uint64_t> m_ctrlLockWaitSumUs{ 0 };
+    std::atomic<uint64_t> m_ctrlLockWaitMaxUs{ 0 };
+    std::atomic<uint64_t> m_stopEnterQpcUs{ 0 };
+    std::atomic<uint64_t> m_drainDoneQpcUs{ 0 };
+    std::atomic<uint64_t> m_verifyDoneQpcUs{ 0 };
+    std::atomic<uint64_t> m_deliveryDoneQpcUs{ 0 };
+    static constexpr uint32_t kPresentCostHistogramBins = 64;
+    std::atomic<uint32_t> m_presentCostBins[kPresentCostHistogramBins]{};
 
     std::atomic<uint64_t> m_submittedToRing{ 0 };
     std::atomic<uint64_t> m_harvestedCount{ 0 };

@@ -1,5 +1,6 @@
 #include "ue_capture_audio_abi.h"
 #include "wav_master_writer.h"
+#include "process_audio.h"
 
 #include <audioclient.h>
 #include <d3d11.h>
@@ -829,6 +830,78 @@ bool RunCase1_WavRf64AndFormatValidation(const fs::path& outDir) {
             return false;
         }
     }
+
+    // F-P3-03: Verify TruncateToFrames recomputes exact peakDb/rmsDb and firstNonZero over retained frames!
+    {
+        uecap::AudioPcmFormat tfmt{};
+        tfmt.sampleRate         = 48000;
+        tfmt.channels           = 2;
+        tfmt.bitsPerSample      = 32;
+        tfmt.validBitsPerSample = 32;
+        tfmt.blockAlign         = 8;
+        tfmt.channelMask        = 0x3u;
+        tfmt.isFloat            = true;
+        tfmt.useExtensible      = false;
+
+        fs::path truncPath = outDir / L"case1_truncate_metrics.wav";
+        std::string truncErr;
+        uecap::WavMasterWriter w;
+        std::vector<float> headQuiet(240u * 2u, 0.25f);
+        std::vector<float> tailLoud(240u * 2u, 0.95f);
+        if (!w.Open(truncPath.wstring(), tfmt, truncErr) ||
+            !w.WriteFrames(headQuiet.data(), 240u, false, 123456ull, truncErr) ||
+            !w.WriteFrames(tailLoud.data(), 240u, false, 234567ull, truncErr))
+        {
+            std::fprintf(stderr, "[Case 1-Trunc] Setup failed: %s\n", truncErr.c_str());
+            return false;
+        }
+        const auto mBefore = w.GetMetrics();
+        if (!w.TruncateToFrames(240u, truncErr) || !w.Finalize(truncErr)) {
+            std::fprintf(stderr, "[Case 1-Trunc] Truncate/Finalize failed: %s\n", truncErr.c_str());
+            return false;
+        }
+        const auto mAfter = w.GetMetrics();
+        fs::remove(truncPath);
+        if (mBefore.peakDb <= -1.0 ||
+            mAfter.framesWritten != 240u ||
+            mAfter.peakDb < -12.2 || mAfter.peakDb > -11.9 ||
+            mAfter.rmsDb  < -12.2 || mAfter.rmsDb  > -11.9 ||
+            mAfter.firstNonZeroFrame != 0u ||
+            mAfter.firstNonZeroQpcUs != 123456ull)
+        {
+            std::fprintf(stderr,
+                "[Case 1-Trunc] FAIL: stale metrics after TruncateToFrames! beforePeak=%.2f afterPeak=%.2f afterRms=%.2f fnz=%llu qpc=%llu\n",
+                mBefore.peakDb, mAfter.peakDb, mAfter.rmsDb,
+                static_cast<unsigned long long>(mAfter.firstNonZeroFrame),
+                static_cast<unsigned long long>(mAfter.firstNonZeroQpcUs));
+            return false;
+        }
+
+        // Also check silent head + loud truncated tail -> metrics reset cleanly to silence!
+        fs::path truncSilPath = outDir / L"case1_truncate_silence.wav";
+        uecap::WavMasterWriter ws;
+        if (!ws.Open(truncSilPath.wstring(), tfmt, truncErr) ||
+            !ws.WriteSilenceFrames(100u, 111111ull, truncErr) ||
+            !ws.WriteFrames(tailLoud.data(), 100u, false, 222222ull, truncErr) ||
+            !ws.TruncateToFrames(100u, truncErr) ||
+            !ws.Finalize(truncErr))
+        {
+            std::fprintf(stderr, "[Case 1-TruncSil] Failed: %s\n", truncErr.c_str());
+            return false;
+        }
+        const auto mSil = ws.GetMetrics();
+        fs::remove(truncSilPath);
+        if (mSil.framesWritten != 100u || mSil.peakDb > -119.0 || mSil.rmsDb > -119.0 ||
+            mSil.firstNonZeroFrame != UINT64_MAX || mSil.firstNonZeroQpcUs != 0u)
+        {
+            std::fprintf(stderr,
+                "[Case 1-TruncSil] FAIL: silent head retained stale tail metrics! peak=%.2f rms=%.2f fnz=%llu qpc=%llu\n",
+                mSil.peakDb, mSil.rmsDb,
+                static_cast<unsigned long long>(mSil.firstNonZeroFrame),
+                static_cast<unsigned long long>(mSil.firstNonZeroQpcUs));
+            return false;
+        }
+    }
     std::printf("[Case 1] PASSED.\n");
     return true;
 }
@@ -851,6 +924,9 @@ struct TestCAbiProviderCtx {
     std::atomic<bool>      wrongBindSeq{ false };
     std::atomic<bool>      failFinalize{ false };
     std::atomic<bool>      emitMutedFlag{ false };
+    std::atomic<bool>      emitDiscontinuityOnStep1{ false };
+    std::atomic<bool>      emitZeroFrameDiscontinuityOnStep1{ false };
+    std::atomic<bool>      reportSpeakerSuppressed{ true };
     std::atomic<bool>      testCloseMidSession{ false };
     std::atomic<bool>      openUntaggedCompanion{ false };
     std::atomic<bool>      lateUntaggedCompanion{ false };
@@ -898,7 +974,7 @@ int32_t __cdecl TestProv_Prepare(void* ctxVoid, const uecap_audio_session_params
     ctx->lastFinalizedStepsArg.store(UINT64_MAX, std::memory_order_release);
     outPlan->accepted           = 1;
     outPlan->format_proven      = 1;
-    outPlan->speaker_suppressed = 1;
+    outPlan->speaker_suppressed = ctx->reportSpeakerSuppressed.load(std::memory_order_acquire) ? 1 : 0;
     outPlan->max_step_lookahead = ctx->lateUntaggedCompanion.load(std::memory_order_acquire) ? 1u : 4u;
 
     uecap_audio_stream_format_t sf{};
@@ -1118,12 +1194,30 @@ int32_t __cdecl TestProv_Advance(void* ctxVoid, const uecap_audio_step_cmd_t* cm
             pkt.stream_handle     = handle;
             pkt.format_generation = fgen;
             pkt.frame_count       = 800u;
+            bool zeroOk = true;
+            if (ctx->emitZeroFrameDiscontinuityOnStep1.load(std::memory_order_acquire) && step == 1u) {
+                uecap_audio_pcm_packet_t zpkt{};
+                zpkt.struct_size       = sizeof(zpkt);
+                zpkt.session_id        = sid;
+                zpkt.stream_handle     = handle;
+                zpkt.format_generation = fgen;
+                zpkt.frame_count       = 0u;
+                zpkt.qpc_us            = 0;
+                zpkt.step_index        = step;
+                zpkt.frame_bind_token  = token;
+                zpkt.packet_flags      = UECAP_AUDIO_PKT_FLAG_DISCONTINUITY;
+                zpkt.byte_size         = 0u;
+                zpkt.pcm_data          = nullptr;
+                zeroOk = (ctx->fnSubmit(ctx->providerId, &zpkt) == UECAP_AUDIO_OK);
+            }
             pkt.step_index        = step;
             pkt.frame_bind_token  = token;
-            pkt.packet_flags      = mutedMode ? UECAP_AUDIO_PKT_FLAG_UPSTREAM_MUTED : 0u;
+            pkt.packet_flags      = (mutedMode ? UECAP_AUDIO_PKT_FLAG_UPSTREAM_MUTED : 0u) |
+                                    ((ctx->emitDiscontinuityOnStep1.load(std::memory_order_acquire) && step == 1u)
+                                        ? UECAP_AUDIO_PKT_FLAG_DISCONTINUITY : 0u);
             pkt.byte_size         = static_cast<uint32_t>(buf.size() * sizeof(float));
             pkt.pcm_data          = buf.data();
-            submitOk = (ctx->fnSubmit(ctx->providerId, &pkt) == UECAP_AUDIO_OK);
+            submitOk = zeroOk && (ctx->fnSubmit(ctx->providerId, &pkt) == UECAP_AUDIO_OK);
         }
         if (auxHandle != 0 && !lateAux) {
             // Submit untagged (UINT64_MAX) continuous PCM on companion track to verify per-track Tier-1 disqualification!
@@ -1527,6 +1621,45 @@ int wmain(int argc, wchar_t** argv) {
         {
             std::fprintf(stderr, "[Case 2B] Session 2 ALAC both delivery failed: %s\n", final2b.c_str());
             return 23;
+        }
+
+        // Subcase 2B-mux (F-P3-04): Successful deterministic `audio_delivery == "mux"` MUST delete intermediate WAVs
+        // AND clear output_path / track wav_path in BOTH status JSON and rewritten `.audio.json` sidecar!
+        {
+            fs::path vid2bm = outDir / L"case2b_mux_clean.mp4";
+            fs::path wav2bm = outDir / L"case2b_mux_clean.mp4.master.wav";
+            fs::path js2bm  = outDir / L"case2b_mux_clean.mp4.audio.json";
+            std::string start2bm = CmdJson(hMod,
+                "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(vid2bm.wstring()) +
+                "\",\"fps\":60,\"pacing\":\"game_tick\",\"encoder\":\"software\",\"zero_copy\":false,"
+                "\"capture_audio\":true,\"audio_mode\":\"deterministic\",\"audio_max_tier\":\"tier1\","
+                "\"audio_delivery\":\"mux\",\"audio_codec\":\"alac\"}");
+            if (!Contains(start2bm, "\"ok\":true")) {
+                std::fprintf(stderr, "[Case 2B-mux] Start failed: %s\n", start2bm.c_str());
+                return 23;
+            }
+            mixer.sessionOrigin.store(mixer.sampleCursor.load(), std::memory_order_release);
+            for (uint32_t f = 0; f < 20; ++f) {
+                fnTick();
+                d3d.PresentFrame(140 + f);
+            }
+            std::string final2bm = CmdJson(hMod, "{\"op\":\"stop\",\"timeout_ms\":30000}");
+            const std::string side2bm = ReadTextFile(js2bm);
+            if (!Contains(final2bm, "\"state\":\"completed\"") ||
+                !Contains(final2bm, "\"audio_muxed\":true") ||
+                !Contains(final2bm, "\"output_path\":\"\"") ||
+                !Contains(final2bm, "\"wav_path\":\"\"") ||
+                fs::exists(wav2bm) ||
+                !fs::exists(js2bm) ||
+                !Contains(side2bm, "\"ok\":true") ||
+                !Contains(side2bm, "\"output_path\":\"\"") ||
+                Contains(side2bm, ".wav"))
+            {
+                std::fprintf(stderr,
+                    "[Case 2B-mux] FAIL: successful mux left stale WAV path in status or sidecar! wavExists=%d fin=%s side=%s\n",
+                    fs::exists(wav2bm) ? 1 : 0, final2bm.c_str(), side2bm.c_str());
+                return 23;
+            }
         }
 
         // Subcase 2C: Honest Tier 2 capping when pacing is `every_present` (unproven step binding!)
@@ -3403,6 +3536,99 @@ int wmain(int argc, wchar_t** argv) {
             return 34;
         }
 
+        // Case 3D (Astra F-P1-04): Reject unsupported explicit_mix channel layouts (3, 5, 7, 9) and verify
+        // isolated FL/FR preservation into 5.1 (6ch, mask 0x3F) with zero 0.5/0.5 fold collapse.
+        for (int badCh : { 3, 5, 7, 9 }) {
+            fs::path vidBad = outDir / (L"case3d_badch_" + std::to_wstring(badCh) + L".mp4");
+            std::string rBad = CmdJson(hMod,
+                "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(vidBad.wstring()) +
+                "\",\"fps\":60,\"pacing\":\"game_tick\",\"encoder\":\"software\",\"zero_copy\":false,"
+                "\"capture_audio\":true,\"audio_mode\":\"deterministic\",\"audio_max_tier\":\"tier2\","
+                "\"audio_mix_policy\":\"explicit_mix\",\"audio_mix_sample_rate\":48000,\"audio_mix_channels\":" +
+                std::to_string(badCh) + "}");
+            if (Contains(rBad, "\"ok\":true") || !Contains(rBad, "unsupported_audio_mix_channels")) {
+                std::fprintf(stderr, "[Case 3D] FAIL: audio_mix_channels=%d was not rejected: %s\n", badCh, rBad.c_str());
+                return 38;
+            }
+        }
+        {
+            SynthMixerRunner mFl, mFr;
+            mFl.onlyChannel = 0; // FL only (positive tone)
+            mFr.onlyChannel = 1; // FR only (opposite-polarity-friendly separate channel)
+            mFl.Start(hMod, 48000, 2, 0x3u, 500.0, 0.4f);
+            mFr.Start(hMod, 48000, 2, 0x3u, 500.0, -0.4f); // inverted vs FL; 0.5/0.5 fold would cancel!
+            Sleep(25);
+            fs::path vid51 = outDir / L"case3d_iso_51.mp4";
+            fs::path mix51 = outDir / L"case3d_iso_51.mp4.master.wav";
+            std::string st51 = CmdJson(hMod,
+                "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(vid51.wstring()) +
+                "\",\"fps\":23.977,\"pacing\":\"game_tick\",\"max_frames\":10,\"encoder\":\"software\",\"zero_copy\":false,"
+                "\"capture_audio\":true,\"audio_mode\":\"deterministic\",\"audio_max_tier\":\"tier2\","
+                "\"audio_mix_policy\":\"explicit_mix\",\"audio_mix_sample_rate\":48000,\"audio_mix_channels\":6}");
+            if (!Contains(st51, "\"ok\":true")) { mFl.Stop(); mFr.Stop(); return 38; }
+            for (uint32_t f = 0; f < 10; ++f) { fnTick(); d3d.PresentFrame(740 + f); }
+            std::string fin51 = CmdJson(hMod, "{\"op\":\"stop\",\"timeout_ms\":20000}");
+            mFl.Stop();
+            mFr.Stop();
+            ParsedWav pw51{};
+            if (!Contains(fin51, "\"state\":\"completed\"") || !Contains(fin51, "\"explicit_mix_generated\":true") ||
+                !Contains(fin51, "\"target_video_fps_num\":24000") || !Contains(fin51, "\"target_video_fps_den\":1001") ||
+                !Contains(fin51, "\"fps_num\":24000") || !Contains(fin51, "\"fps_den\":1001") ||
+                !ParseWavFile(mix51, pw51) || pw51.channels != 6 || pw51.channelMask != 0x3Fu)
+            {
+                std::fprintf(stderr, "[Case 3D] FAIL: 5.1 mix or 23.977 rational FPS parity failed! ch=%u mask=0x%X fin=%s\n",
+                             pw51.channels, pw51.channelMask, fin51.c_str());
+                return 38;
+            }
+            const auto* s51 = reinterpret_cast<const float*>(pw51.pcm.data());
+            const size_t n51 = pw51.pcm.size() / (6u * sizeof(float));
+            double peakFl = 0.0, peakFr = 0.0, peakFc = 0.0;
+            for (size_t i = 0; i < n51; ++i) {
+                peakFl = std::max(peakFl, std::fabs(static_cast<double>(s51[i * 6 + 0])));
+                peakFr = std::max(peakFr, std::fabs(static_cast<double>(s51[i * 6 + 1])));
+                peakFc = std::max(peakFc, std::fabs(static_cast<double>(s51[i * 6 + 2])));
+            }
+            if (peakFl < 0.15 || peakFr < 0.15 || peakFc > 0.001) {
+                std::fprintf(stderr, "[Case 3D] FAIL: FL/FR collapsed or leaked to FC! FL=%.4f FR=%.4f FC=%.4f\n", peakFl, peakFr, peakFc);
+                return 38;
+            }
+            std::printf("[Case 3D] PASSED (rejected 3/5/7/9ch, inverted FL/FR preserved in 5.1 0x3F FL=%.3f FR=%.3f FC=%.4f, 23.977->24000/1001 parity).\n",
+                        peakFl, peakFr, peakFc);
+        }
+
+        // Case 3E (Astra F-P2-14): WASAPI packet alignment across discontinuity, stall, regression, and recovery.
+        {
+            uecap::WasapiPacketAligner al(1000000ULL);
+            uint64_t tot = 0;
+            auto stepPkt = [&](uint64_t devPos, uint64_t relMs, bool discont, uint32_t wantKept, uint64_t wantTotAfter, const char* tag) -> bool {
+                const uint64_t qpc100ns = (1000000ULL + relMs * 1000ULL) * 10ULL;
+                const auto r = al.ProcessPacket(480u, devPos, qpc100ns, false, discont, 1000000ULL + (relMs + 10ULL) * 1000ULL, tot);
+                if (r.targetFrame > tot) tot = r.targetFrame;
+                tot += r.keptFrames;
+                if (r.keptFrames != wantKept || tot != wantTotAfter) {
+                    std::fprintf(stderr, "[Case 3E] FAIL %s: kept=%u (want %u) tot=%llu (want %llu) target=%llu overlap=%u\n",
+                                 tag, r.keptFrames, wantKept, static_cast<unsigned long long>(tot),
+                                 static_cast<unsigned long long>(wantTotAfter),
+                                 static_cast<unsigned long long>(r.targetFrame), r.overlapFrames);
+                    return false;
+                }
+                return true;
+            };
+            bool ok3e = true;
+            ok3e &= stepPkt(0,    0,  false, 480u,  480u, "p1_init");
+            ok3e &= stepPkt(480,  10, false, 480u,  960u, "p2_advances");
+            ok3e &= stepPkt(480,  20, true,  480u, 1440u, "p3_discont");
+            ok3e &= stepPkt(480,  30, false, 480u, 1920u, "p4_flat_after_discont");
+            ok3e &= stepPkt(960,  40, false, 480u, 2400u, "p5_recover_advance");
+            ok3e &= stepPkt(1440, 50, false, 480u, 2880u, "p6_steady_advance");
+            ok3e &= stepPkt(1440, 60, false, 480u, 3360u, "p7_stall_again");
+            ok3e &= stepPkt(100,  70, false, 480u, 3840u, "p8_regress");
+            ok3e &= stepPkt(580,  80, false, 480u, 4320u, "p9_recover_post_regress");
+            ok3e &= stepPkt(580, 180, false, 480u, 9120u, "p10_100ms_silence_gap_pad");
+            if (!ok3e) return 39;
+            std::printf("[Case 3E] PASSED (WASAPI aligner preserves PCM across discontinuity->flat->recover->stall->regress->gap).\n");
+        }
+
         // Case 3C: P1 #7 — 4.0 Quad speaker-mask fold (BL ch2 -> L only, R stays ~0) + mid-session dynamic Start() offset + max_frames=15 duration!
         {
             SynthMixerRunner mQuad, mMid;
@@ -3547,6 +3773,64 @@ int wmain(int argc, wchar_t** argv) {
                          static_cast<long long>(p4Mid2), static_cast<long long>(p4Tail),
                          fin4.c_str());
             return 43;
+        }
+
+        // Case 4G (Astra F-P2-15): Provider speaker_suppressed=0 & UECAP_AUDIO_PKT_FLAG_DISCONTINUITY
+        // must surface in evidence (requested=true, active=false, discontinuity_count>=1) and disqualify Tier 1.
+        {
+            pctx.reportSpeakerSuppressed.store(false, std::memory_order_release);
+            pctx.emitDiscontinuityOnStep1.store(true, std::memory_order_release);
+            fs::path vid4g = outDir / L"case4g_discont_nosup.mp4";
+            std::string st4g = CmdJson(hMod,
+                "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(vid4g.wstring()) +
+                "\",\"fps\":60,\"pacing\":\"every_present\",\"encoder\":\"software\",\"zero_copy\":false,"
+                "\"capture_audio\":true,\"audio_mode\":\"deterministic\",\"audio_max_tier\":\"tier2\","
+                "\"audio_suppress_speakers\":true}");
+            std::string fin4g;
+            if (Contains(st4g, "\"ok\":true")) {
+                for (uint32_t f = 0; f < 4; ++f) d3d.PresentFrame(815 + f);
+                fin4g = CmdJson(hMod, "{\"op\":\"stop\",\"timeout_ms\":20000}");
+            }
+            pctx.reportSpeakerSuppressed.store(true, std::memory_order_release);
+            pctx.emitDiscontinuityOnStep1.store(false, std::memory_order_release);
+            if (!Contains(st4g, "\"ok\":true") ||
+                !Contains(fin4g, "\"speaker_suppression_requested\":true") ||
+                !Contains(fin4g, "\"speaker_suppression_active\":false") ||
+                !Contains(fin4g, "\"discontinuity_count\":1") ||
+                !Contains(fin4g, "\"step_index\":1,\"sample_frame\":800") ||
+                !Contains(fin4g, "\"first_discontinuity_step\":1,\"first_discontinuity_sample\":800") ||
+                !Contains(fin4g, "provider_packet_discontinuity") ||
+                Contains(fin4g, "\"tier\":\"tier1_verified_deterministic\""))
+            {
+                std::fprintf(stderr, "[Case 4G] FAIL: discontinuity/speaker_suppressed evidence mismatch! fin=%s\n", fin4g.c_str());
+                return 43;
+            }
+            std::printf("[Case 4G] PASSED (speaker_suppression_active=false, discontinuity_count=1, OOO step1 sample_frame=800, Tier 1 disqualified).\n");
+        }
+        // Case 4G-zero (F-P2-15 R3): Out-of-order zero-frame DISCONTINUITY marker on step 1 arriving BEFORE step 0's 800 frames
+        // MUST report reordered sample_frame=800 (NOT receive-time 0)!
+        {
+            pctx.emitZeroFrameDiscontinuityOnStep1.store(true, std::memory_order_release);
+            fs::path vid4gz = outDir / L"case4g_zero_discont_ooo.mp4";
+            std::string st4gz = CmdJson(hMod,
+                "{\"op\":\"start\",\"output_path\":\"" + EscapeJsonPath(vid4gz.wstring()) +
+                "\",\"fps\":60,\"pacing\":\"every_present\",\"encoder\":\"software\",\"zero_copy\":false,"
+                "\"capture_audio\":true,\"audio_mode\":\"deterministic\",\"audio_max_tier\":\"tier2\"}");
+            std::string fin4gz;
+            if (Contains(st4gz, "\"ok\":true")) {
+                for (uint32_t f = 0; f < 4; ++f) d3d.PresentFrame(821 + f);
+                fin4gz = CmdJson(hMod, "{\"op\":\"stop\",\"timeout_ms\":20000}");
+            }
+            pctx.emitZeroFrameDiscontinuityOnStep1.store(false, std::memory_order_release);
+            if (!Contains(st4gz, "\"ok\":true") ||
+                !Contains(fin4gz, "\"discontinuity_count\":1") ||
+                !Contains(fin4gz, "\"step_index\":1,\"sample_frame\":800") ||
+                !Contains(fin4gz, "\"first_discontinuity_step\":1,\"first_discontinuity_sample\":800"))
+            {
+                std::fprintf(stderr, "[Case 4G-zero] FAIL: OOO zero-frame discontinuity did not anchor at sample_frame=800! fin=%s\n", fin4gz.c_str());
+                return 43;
+            }
+            std::printf("[Case 4G-zero] PASSED (OOO zero-frame discontinuity on step1 anchored at sample_frame=800).\n");
         }
 
         // Case 4F (R2 P1 #2): CloseProviderStream rejects subsequent submit on closed gen-1 handle AND prunes closed 0-frame track from `.audio.json`!

@@ -122,3 +122,70 @@ bool ConvertRowFast_Avx2(
 } // namespace detail_avx2
 
 } // namespace uecap::simd
+
+namespace uecap {
+
+// Canonical FPS -> reduced integer rational p/q (shared across Tick, deterministic audio, NVENC/IVF & FFmpeg).
+inline void NormalizeFpsToRational(double fps, uint32_t& outNum, uint32_t& outDen) noexcept {
+    if (!(fps > 0.0)) {
+        outNum = 60u;
+        outDen = 1u;
+        return;
+    }
+    struct KnownRate { double approx; uint32_t num; uint32_t den; };
+    static constexpr KnownRate kKnown[] = {
+        { 23.976023976, 24000u, 1001u },
+        { 29.970029970, 30000u, 1001u },
+        { 47.952047952, 48000u, 1001u },
+        { 59.940059940, 60000u, 1001u },
+        { 119.88011988, 120000u, 1001u },
+    };
+    for (const auto& kr : kKnown) {
+        const double diff = (fps >= kr.approx) ? (fps - kr.approx) : (kr.approx - fps);
+        if (diff < 0.002) {
+            outNum = kr.num;
+            outDen = kr.den;
+            return;
+        }
+    }
+    const double roundedInt = static_cast<double>(static_cast<uint64_t>(fps + 0.5));
+    const double intDiff = (fps >= roundedInt) ? (fps - roundedInt) : (roundedInt - fps);
+    if (intDiff < 1e-4 && roundedInt >= 1.0 && roundedInt <= 1000.0) {
+        outNum = static_cast<uint32_t>(roundedInt);
+        outDen = 1u;
+        return;
+    }
+    const double scaled = fps * 1000.0 + 0.5;
+    uint32_t n = (scaled >= 1.0 && scaled <= 4000000000.0) ? static_cast<uint32_t>(scaled) : 60000u;
+    uint32_t d = 1000u;
+    uint32_t a = n, b = d;
+    while (b != 0u) {
+        const uint32_t t = a % b;
+        a = b;
+        b = t;
+    }
+    const uint32_t g = (a > 0u) ? a : 1u;
+    outNum = n / g;
+    outDen = d / g;
+}
+
+// Single source color space precedence: explicit override > explicit SetColorSpace1 > engine HDR CVar > swapchain default.
+inline DXGI_COLOR_SPACE_TYPE ResolveEffectiveSourceColorSpace(
+    DXGI_COLOR_SPACE_TYPE overrideCs,
+    DXGI_COLOR_SPACE_TYPE engineCs,
+    DXGI_COLOR_SPACE_TYPE swapchainCs,
+    bool                  swapchainCsExplicit) noexcept
+{
+    const auto kUnset = static_cast<DXGI_COLOR_SPACE_TYPE>(-1);
+    if (overrideCs != kUnset) return overrideCs;
+    if (swapchainCsExplicit) return swapchainCs;
+    if (engineCs != kUnset) return engineCs;
+    return swapchainCs;
+}
+
+// Canonical supported channel counts for deterministic explicit_mix (0 = auto default 2ch; others match FallbackChannelMaskForCount).
+inline bool IsSupportedExplicitMixChannels(uint16_t ch) noexcept {
+    return ch == 0u || ch == 1u || ch == 2u || ch == 4u || ch == 6u || ch == 8u;
+}
+
+} // namespace uecap

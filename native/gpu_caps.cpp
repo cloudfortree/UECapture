@@ -4,6 +4,7 @@
 
 #include <d3d11_4.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -333,35 +334,156 @@ const NvCodecCaps& GetCodecCapsForName(const RuntimeGpuCapabilities& caps, const
     return caps.hevcCaps;
 }
 
+namespace {
+SRWLOCK        g_vramAdpLock = SRWLOCK_INIT;
+LUID           g_vramAdpLuid{};
+IDXGIAdapter3* g_vramAdp3    = nullptr;
+} // namespace
+
+void InvalidateCachedVramAdapter() {
+    AcquireSRWLockExclusive(&g_vramAdpLock);
+    IDXGIAdapter3* old = g_vramAdp3;
+    g_vramAdp3 = nullptr;
+    g_vramAdpLuid = LUID{};
+    ReleaseSRWLockExclusive(&g_vramAdpLock);
+    if (old) old->Release();
+}
+
 bool QueryLiveVramBudget(LUID adapterLuid, uint64_t& outBudgetBytes, uint64_t& outUsageBytes) {
     outBudgetBytes = 0;
     outUsageBytes  = 0;
-    IDXGIFactory4* fac4 = OpenSystemDxgiFactory4(nullptr);
-    if (!fac4) return false;
 
-    bool ok = false;
-    IDXGIAdapter1* adp1 = nullptr;
-    if (SUCCEEDED(fac4->EnumAdapterByLuid(adapterLuid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adp1))) && adp1) {
-        IDXGIAdapter3* adp3 = nullptr;
-        if (SUCCEEDED(adp1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adp3))) && adp3) {
-            DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
-            if (SUCCEEDED(adp3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
-                outBudgetBytes = vmi.Budget;
-                outUsageBytes  = vmi.CurrentUsage;
-                ok = (vmi.Budget > 0);
-            }
-            adp3->Release();
-        }
-        adp1->Release();
+    // Fast path (`PERF-06`): reuse cached IDXGIAdapter3 by Adapter LUID while still querying live DXGI memory info.
+    IDXGIAdapter3* adp3 = nullptr;
+    AcquireSRWLockShared(&g_vramAdpLock);
+    if (g_vramAdp3 &&
+        g_vramAdpLuid.LowPart == adapterLuid.LowPart &&
+        g_vramAdpLuid.HighPart == adapterLuid.HighPart)
+    {
+        adp3 = g_vramAdp3;
+        adp3->AddRef();
     }
-    fac4->Release();
-    return ok;
+    ReleaseSRWLockShared(&g_vramAdpLock);
+
+    if (!adp3) {
+        IDXGIFactory4* fac4 = OpenSystemDxgiFactory4(nullptr);
+        if (!fac4) return false;
+        IDXGIAdapter1* adp1 = nullptr;
+        if (SUCCEEDED(fac4->EnumAdapterByLuid(adapterLuid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adp1))) && adp1) {
+            adp1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adp3));
+            adp1->Release();
+        }
+        fac4->Release();
+        if (!adp3) return false;
+
+        AcquireSRWLockExclusive(&g_vramAdpLock);
+        IDXGIAdapter3* prev = g_vramAdp3;
+        g_vramAdp3    = adp3;
+        g_vramAdp3->AddRef();
+        g_vramAdpLuid = adapterLuid;
+        ReleaseSRWLockExclusive(&g_vramAdpLock);
+        if (prev) prev->Release();
+    }
+
+    DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+    const HRESULT hr = adp3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi);
+    adp3->Release();
+    if (SUCCEEDED(hr)) {
+        outBudgetBytes = vmi.Budget;
+        outUsageBytes  = vmi.CurrentUsage;
+        return (vmi.Budget > 0);
+    }
+
+    InvalidateCachedVramAdapter();
+    return false;
 }
 
 bool CanAllocateCaptureTexture(LUID luid, uint64_t bytes) {
     uint64_t budget = 0, usage = 0;
     return QueryLiveVramBudget(luid, budget, usage) && usage < budget &&
            bytes <= (budget - usage) * 3 / 4;
+}
+
+namespace {
+std::atomic<bool>     g_testMemOverride{ false };
+std::atomic<uint64_t> g_testAvailPhysBytes{ 0 };
+std::atomic<uint64_t> g_testAvailCommitBytes{ 0 };
+} // namespace
+
+void SetTestSystemMemoryOverride(bool enabled, uint64_t availPhysBytes, uint64_t availCommitBytes) {
+    g_testAvailPhysBytes.store(availPhysBytes, std::memory_order_relaxed);
+    g_testAvailCommitBytes.store(availCommitBytes, std::memory_order_relaxed);
+    g_testMemOverride.store(enabled, std::memory_order_release);
+}
+
+bool QuerySystemMemorySnapshot(SystemMemorySnapshot& outSnap) {
+    outSnap = SystemMemorySnapshot{};
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        outSnap.valid            = true;
+        outSnap.availPhysBytes   = static_cast<uint64_t>(ms.ullAvailPhys);
+        outSnap.totalPhysBytes   = static_cast<uint64_t>(ms.ullTotalPhys);
+        outSnap.availCommitBytes = static_cast<uint64_t>(ms.ullAvailPageFile);
+        outSnap.totalCommitBytes = static_cast<uint64_t>(ms.ullTotalPageFile);
+    }
+    if (g_testMemOverride.load(std::memory_order_acquire)) {
+        outSnap.valid            = true;
+        outSnap.availPhysBytes   = g_testAvailPhysBytes.load(std::memory_order_relaxed);
+        outSnap.availCommitBytes = g_testAvailCommitBytes.load(std::memory_order_relaxed);
+    }
+    return outSnap.valid;
+}
+
+bool CanAllocateReadbackBuffer(LUID luid, bool isUma, uint64_t bytes, SystemMemorySnapshot* outSnap) {
+    if (outSnap) *outSnap = SystemMemorySnapshot{};
+    if (isUma) {
+        return CanAllocateCaptureTexture(luid, bytes);
+    }
+    // `D3D12_HEAP_TYPE_READBACK` and `D3D11_USAGE_STAGING` on discrete GPUs are backed by WDDM shared
+    // system commit (RAM + pagefile, 0 bytes dedicated VRAM). On heavy AAA games Windows routinely keeps
+    // `ullAvailPhys` near 100-600 MiB and trims idle background working sets to the pagefile only on demand;
+    // therefore gate on system commit headroom (`ullAvailPageFile`) with a 256 MiB reserve and let the D3D
+    // allocator (`CreateCommittedResource` / `CreateTexture2D`) remain authoritative if WDDM returns OOM.
+    SystemMemorySnapshot snap{};
+    if (!QuerySystemMemorySnapshot(snap)) {
+        return true;
+    }
+    if (outSnap) *outSnap = snap;
+    constexpr uint64_t kMinCommitReserve = 256ULL * 1024ULL * 1024ULL;
+    auto hasHeadroom = [&](const SystemMemorySnapshot& s) -> bool {
+        return s.availCommitBytes > kMinCommitReserve && bytes <= (s.availCommitBytes - kMinCommitReserve);
+    };
+    if (hasHeadroom(snap)) {
+        return true;
+    }
+    // `GlobalMemoryStatusEx().ullAvailPageFile` reports only the *current* commit limit, not the maximum
+    // expandable limit when Windows automatic/dynamic pagefile growth is enabled. On heavy games (e.g. E33
+    // 5K readback), `availCommit` can briefly dip below `bytes + 256 MiB` right before Windows extends
+    // `pagefile.sys` by ~1 GiB on the next commit request. Perform a bounded, zero-touch `VirtualAlloc`
+    // probe for `bytes + kMinCommitReserve` (skipped under test memory overrides) and immediately release
+    // it: on a fixed/exhausted pagefile it fails atomically with 0 bytes committed; on an expandable
+    // pagefile it lets the OS extend the commit limit before we re-check headroom.
+    constexpr uint64_t kMaxExpandProbeBytes = 512ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kProbeFailCooldownMs = 1000ULL;
+    static std::atomic<uint64_t> s_lastProbeFailTickMs{ 0 };
+    if (!g_testMemOverride.load(std::memory_order_acquire) && bytes <= kMaxExpandProbeBytes) {
+        const uint64_t nowMs = GetTickCount64();
+        const uint64_t lastFailMs = s_lastProbeFailTickMs.load(std::memory_order_relaxed);
+        if (lastFailMs == 0 || nowMs < lastFailMs || (nowMs - lastFailMs) >= kProbeFailCooldownMs) {
+            const SIZE_T probeBytes = static_cast<SIZE_T>((bytes > 0 ? bytes : 4096ULL) + kMinCommitReserve);
+            if (void* probe = VirtualAlloc(nullptr, probeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
+                VirtualFree(probe, 0, MEM_RELEASE);
+                s_lastProbeFailTickMs.store(0, std::memory_order_relaxed);
+                if (QuerySystemMemorySnapshot(snap) && outSnap) {
+                    *outSnap = snap;
+                }
+            } else {
+                s_lastProbeFailTickMs.store(nowMs ? nowMs : 1ULL, std::memory_order_relaxed);
+            }
+        }
+    }
+    return hasHeadroom(snap);
 }
 
 uint32_t ComputeBudgetAwareRingSlots(const RuntimeGpuCapabilities& caps, size_t bytesPerSlot, bool isZeroCopy, bool lowVram) {
@@ -504,6 +626,7 @@ RuntimeGpuCapabilities ProbeD3D12GpuCapabilities(ID3D12Device* device, IDXGISwap
     D3D12_FEATURE_DATA_ARCHITECTURE arch{};
     if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch)))) {
         caps.isUmaArchitecture = (arch.UMA == TRUE);
+        caps.umaKnown = true;
     }
 
     auto checkTypedUavStore = [&](DXGI_FORMAT fmt) -> bool {
@@ -578,6 +701,13 @@ RuntimeGpuCapabilities ProbeD3D11GpuCapabilities(ID3D11Device* device, IDXGISwap
 
     RuntimeGpuCapabilities caps{};
     PopulateAdapterInfoByLuid(luid, swapChain, caps);
+    {
+        D3D11_FEATURE_DATA_D3D11_OPTIONS2 opt2{};
+        if (SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &opt2, sizeof(opt2)))) {
+            caps.isUmaArchitecture = (opt2.UnifiedMemoryArchitecture != FALSE);
+            caps.umaKnown = true;
+        }
+    }
 
     auto typedStore = [device](DXGI_FORMAT format) {
         D3D11_FEATURE_DATA_FORMAT_SUPPORT2 support{format, 0};
@@ -614,6 +744,7 @@ std::string CapabilitiesToJson(const RuntimeGpuCapabilities& c) {
         << ",\"vram_usage_mib\":" << (c.vramUsageBytes / (1024ULL * 1024ULL))
         << ",\"vram_tier\":\"" << VramTierToString(c.vramTier) << "\""
         << ",\"uma\":" << (c.isUmaArchitecture ? "true" : "false")
+        << ",\"uma_known\":" << (c.umaKnown ? "true" : "false")
         << ",\"copy_queue\":" << (c.supportsCopyQueue ? "true" : "false")
         << ",\"compute_prepass\":" << (c.supportsComputePrepass ? "true" : "false")
         << ",\"uav_rgba8\":" << (c.uavStoreRgba8 ? "true" : "false")
@@ -636,6 +767,20 @@ std::string CapabilitiesToJson(const RuntimeGpuCapabilities& c) {
         << ",\"max_lookahead_level\":" << c.maxLookaheadLevel
         << ",\"max_encode_width\":" << c.maxWidth
         << ",\"max_encode_height\":" << c.maxHeight
+        << ",\"codec_caps\":{"
+        << "\"av1\":{\"supported\":" << (c.av1Caps.supported ? "true" : "false")
+        << ",\"max_width\":" << c.av1Caps.maxWidth
+        << ",\"max_height\":" << c.av1Caps.maxHeight
+        << ",\"ten_bit\":" << (c.av1Caps.supports10Bit ? "true" : "false") << "}"
+        << ",\"hevc\":{\"supported\":" << (c.hevcCaps.supported ? "true" : "false")
+        << ",\"max_width\":" << c.hevcCaps.maxWidth
+        << ",\"max_height\":" << c.hevcCaps.maxHeight
+        << ",\"ten_bit\":" << (c.hevcCaps.supports10Bit ? "true" : "false") << "}"
+        << ",\"h264\":{\"supported\":" << (c.h264Caps.supported ? "true" : "false")
+        << ",\"max_width\":" << c.h264Caps.maxWidth
+        << ",\"max_height\":" << c.h264Caps.maxHeight
+        << ",\"ten_bit\":" << (c.h264Caps.supports10Bit ? "true" : "false") << "}"
+        << "}"
         << ",\"zerocopy_ring_slots\":" << c.recommendedZeroCopyRingSlots
         << ",\"readback_ring_slots\":" << c.recommendedReadbackRingSlots
         << "}";

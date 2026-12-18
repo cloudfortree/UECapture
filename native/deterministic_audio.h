@@ -30,6 +30,8 @@ struct DetAudioSessionConfig {
     std::wstring audioWavPath;                  // Master WAV path (default: <outputVideoPath>.master.wav)
     std::wstring sidecarJsonPath;               // Evidence JSON path (default: <outputVideoPath>.audio.json)
     double       fps                            = 60.0;
+    uint32_t     fpsNum                         = 0;              // Optional canonical rational FPS numerator (0 = derive from fps)
+    uint32_t     fpsDen                         = 1;              // Optional canonical rational FPS denominator
     std::string  audioMode                      = "auto";         // auto | deterministic | realtime | calibration
     std::string  audioMaxTier                   = "tier2";        // tier1 | tier2 | tier3
     std::string  audioDelivery                  = "wav";          // wav | mux | both
@@ -69,6 +71,10 @@ struct DetAudioTrackReport {
     uint64_t       upstreamPackets     = 0;
     uint64_t       upstreamNonZeroFrms = 0;
     uint64_t       speakerSuppressed   = 0;
+    bool           discontinuityFlagged     = false;
+    uint64_t       discontinuityCount       = 0;
+    uint64_t       firstDiscontinuityStep   = UINT64_MAX;
+    uint64_t       firstDiscontinuitySample = 0;
 };
 
 struct DetAudioTickMismatchInfo {
@@ -106,7 +112,12 @@ struct DetAudioSessionSummary {
     bool                             oneFrameThreadLagZeroVerified= false;
     bool                             deviceSwitchDetected         = false;
     bool                             silentDueToSessionMute       = false;
+    bool                             speakerSuppressionRequested  = false;
     bool                             speakerSuppressionActive     = false;
+    uint64_t                         discontinuityCount           = 0;
+    uint64_t                         firstDiscontinuityStreamId   = 0;
+    uint64_t                         firstDiscontinuityStep       = UINT64_MAX;
+    uint64_t                         firstDiscontinuitySample     = 0;
     bool                             explicitMixGenerated         = false;
     uint64_t                         deliveredVideoFrames         = 0;
     uint64_t                         totalStepsAdvanced           = 0;
@@ -279,7 +290,9 @@ private:
         const uint8_t*      data,
         uint32_t            frames,
         bool                isSilent,
-        uint64_t            qpcUs);
+        uint64_t            qpcUs,
+        bool                discontinuity = false,
+        uint64_t            stepIndex = UINT64_MAX);
     void FlushProviderReorderWindowLocked(
         ActiveSessionState& sess,
         ActiveSessionTrack& tr,

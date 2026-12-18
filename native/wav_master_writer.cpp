@@ -546,12 +546,60 @@ bool WavMasterWriter::TruncateToFrames(uint64_t maxFrames, std::string& outErr) 
         outErr = "wav_truncate_failed_" + std::to_string(GetLastError());
         return false;
     }
-    m_framesWritten    = maxFrames;
-    m_dataBytesWritten = newDataBytes;
-    m_totalSamples     = maxFrames * static_cast<uint64_t>(m_fmt.channels);
-    if (m_firstNonZeroFrame >= maxFrames) {
-        m_firstNonZeroFrame = UINT64_MAX;
-        m_firstNonZeroQpcUs = 0;
+
+    const uint64_t prevFirstNonZeroFrame = m_firstNonZeroFrame;
+    const uint64_t prevFirstNonZeroQpcUs = m_firstNonZeroQpcUs;
+    m_framesWritten     = 0;
+    m_dataBytesWritten  = 0;
+    m_peakAbs           = 0.0;
+    m_sumSq             = 0.0;
+    m_totalSamples      = 0;
+    m_firstNonZeroFrame = UINT64_MAX;
+    m_firstNonZeroQpcUs = 0;
+
+    if (newDataBytes > 0) {
+        LARGE_INTEGER dataStart{};
+        dataStart.QuadPart = static_cast<LONGLONG>(m_headerSize);
+        if (!SetFilePointerEx(m_file, dataStart, nullptr, FILE_BEGIN)) {
+            outErr = "wav_truncate_rescan_seek_failed_" + std::to_string(GetLastError());
+            m_framesWritten    = maxFrames;
+            m_dataBytesWritten = newDataBytes;
+            m_totalSamples     = maxFrames * static_cast<uint64_t>(m_fmt.channels);
+            (void)SetFilePointerEx(m_file, targetPos, nullptr, FILE_BEGIN);
+            return false;
+        }
+        const uint32_t blockAlign = m_fmt.blockAlign;
+        const uint32_t maxChunkFrames = std::max<uint32_t>(1u, 65536u / std::max<uint32_t>(1u, blockAlign));
+        std::vector<uint8_t> scanBuf(static_cast<size_t>(maxChunkFrames) * blockAlign);
+        uint64_t remFrames = maxFrames;
+        while (remFrames > 0) {
+            const uint32_t chunkFrames = static_cast<uint32_t>(std::min<uint64_t>(remFrames, maxChunkFrames));
+            const DWORD chunkBytes = static_cast<DWORD>(chunkFrames) * static_cast<DWORD>(blockAlign);
+            DWORD gotTotal = 0;
+            while (gotTotal < chunkBytes) {
+                DWORD got = 0;
+                if (!ReadFile(m_file, scanBuf.data() + gotTotal, chunkBytes - gotTotal, &got, nullptr) || got == 0) {
+                    outErr = "wav_truncate_rescan_read_failed_" + std::to_string(GetLastError());
+                    m_framesWritten    = maxFrames;
+                    m_dataBytesWritten = newDataBytes;
+                    m_totalSamples     = maxFrames * static_cast<uint64_t>(m_fmt.channels);
+                    (void)SetFilePointerEx(m_file, targetPos, nullptr, FILE_BEGIN);
+                    return false;
+                }
+                gotTotal += got;
+            }
+            AnalyzePcmMetrics(scanBuf.data(), chunkFrames, 0u);
+            m_framesWritten    += chunkFrames;
+            m_dataBytesWritten += chunkBytes;
+            remFrames          -= chunkFrames;
+        }
+        if (m_firstNonZeroFrame != UINT64_MAX && m_firstNonZeroFrame == prevFirstNonZeroFrame) {
+            m_firstNonZeroQpcUs = prevFirstNonZeroQpcUs;
+        }
+        if (!SetFilePointerEx(m_file, targetPos, nullptr, FILE_BEGIN)) {
+            outErr = "wav_truncate_seek_eof_failed_" + std::to_string(GetLastError());
+            return false;
+        }
     }
     return true;
 }

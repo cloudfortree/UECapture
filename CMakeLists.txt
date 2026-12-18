@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ue4ss_universal_capture VERSION 1.2.1 LANGUAGES CXX)
+project(ue4ss_universal_capture VERSION 1.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -96,6 +96,8 @@ add_library(ue_capture SHARED
     native/d3d12_compute.cpp
     native/d3d12_backend.cpp
     native/d3d11_backend.cpp
+    native/background_input_guard.cpp
+    native/capture_window_session.cpp
     native/window_guard.cpp
     native/process_audio.cpp
     native/wav_master_writer.cpp
@@ -180,11 +182,12 @@ set_target_properties(mock_transitive_gfx_importer PROPERTIES
 add_executable(verify_game_thread_cpp
     tests/verify_game_thread_cpp.cpp
     native/engine_gt_controller.cpp
+    native/capture_window_session.cpp
     native/camera_sequencer_ctl.cpp
     native/minhook_lite.cpp
 )
 target_include_directories(verify_game_thread_cpp PRIVATE native tests)
-target_link_libraries(verify_game_thread_cpp PRIVATE kernel32 user32 ole32 uuid)
+target_link_libraries(verify_game_thread_cpp PRIVATE kernel32 user32 gdi32 ole32 uuid)
 set_target_properties(verify_game_thread_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin"

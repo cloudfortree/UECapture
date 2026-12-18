@@ -44,6 +44,7 @@ void D3D12ComputePrepass::Swap(D3D12ComputePrepass& other) noexcept {
     swap(m_descStep, other.m_descStep);
     swap(m_telemetryUav, other.m_telemetryUav);
     swap(m_telemetryRb, other.m_telemetryRb);
+    swap(m_descCache, other.m_descCache);
     swap(m_initDiag, other.m_initDiag);
 }
 
@@ -180,6 +181,19 @@ bool D3D12ComputePrepass::Initialize(ID3D12Device* device, std::string& outErr) 
                 if (m_psoTelemetry) { m_psoTelemetry->Release(); m_psoTelemetry = nullptr; }
                 break;
             }
+            // Pre-create constant per-slot telemetry output UAV descriptor once (`PERF-05`).
+            const uint32_t uavIdx = i * 4 + 3;
+            D3D12_CPU_DESCRIPTOR_HANDLE cpuBase = m_srvUavHeap->GetCPUDescriptorHandleForHeapStart();
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+            uavDesc.Format              = DXGI_FORMAT_R32_TYPELESS;
+            uavDesc.ViewDimension       = D3D12_UAV_DIMENSION_BUFFER;
+            uavDesc.Buffer.FirstElement = 0;
+            uavDesc.Buffer.NumElements  = 64;
+            uavDesc.Buffer.Flags        = D3D12_BUFFER_UAV_FLAG_RAW;
+            device->CreateUnorderedAccessView(
+                m_telemetryUav[i], nullptr, &uavDesc,
+                D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(uavIdx) * m_descStep });
+            m_descCache[uavIdx] = CachedDescriptorEntry{ m_telemetryUav[i], DXGI_FORMAT_R32_TYPELESS, 64u, true, true };
         }
     }
 
@@ -212,17 +226,27 @@ bool D3D12ComputePrepass::RecordImageConvert(
     D3D12_CPU_DESCRIPTOR_HANDLE cpuBase = m_srvUavHeap->GetCPUDescriptorHandleForHeapStart();
     D3D12_GPU_DESCRIPTOR_HANDLE gpuBase = m_srvUavHeap->GetGPUDescriptorHandleForHeapStart();
 
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-    srvDesc.Format                  = MakeSrvCompatibleFormat(srcFmt);
-    srvDesc.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDesc.Texture2D.MipLevels     = 1;
-    m_device->CreateShaderResourceView(srcSrvTex, &srvDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(srvIdx) * m_descStep });
+    const DXGI_FORMAT srvFmt = MakeSrvCompatibleFormat(srcFmt);
+    auto& srvEnt = m_descCache[srvIdx];
+    if (!srvEnt.valid || srvEnt.isBuffer || srvEnt.resource != srcSrvTex || srvEnt.format != srvFmt) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format                  = srvFmt;
+        srvDesc.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDesc.Texture2D.MipLevels     = 1;
+        m_device->CreateShaderResourceView(srcSrvTex, &srvDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(srvIdx) * m_descStep });
+        srvEnt = CachedDescriptorEntry{ srcSrvTex, srvFmt, 0u, false, true };
+    }
 
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-    uavDesc.Format        = MakeSrvCompatibleFormat(dstUavFmt);
-    uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    m_device->CreateUnorderedAccessView(dstUavTex, nullptr, &uavDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(uavIdx) * m_descStep });
+    const DXGI_FORMAT uavFmt = MakeSrvCompatibleFormat(dstUavFmt);
+    auto& uavEnt = m_descCache[uavIdx];
+    if (!uavEnt.valid || uavEnt.isBuffer || uavEnt.resource != dstUavTex || uavEnt.format != uavFmt) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+        uavDesc.Format        = uavFmt;
+        uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        m_device->CreateUnorderedAccessView(dstUavTex, nullptr, &uavDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(uavIdx) * m_descStep });
+        uavEnt = CachedDescriptorEntry{ dstUavTex, uavFmt, 0u, false, true };
+    }
 
     const float whiteNits = (hdrPaperWhiteNits > 20.0f) ? hdrPaperWhiteNits : 200.0f;
     uint32_t whiteBits = 0;
@@ -274,24 +298,34 @@ bool D3D12ComputePrepass::RecordSemiPlanarConvert(
     D3D12_CPU_DESCRIPTOR_HANDLE cpuBase = m_srvUavHeap->GetCPUDescriptorHandleForHeapStart();
     D3D12_GPU_DESCRIPTOR_HANDLE gpuBase = m_srvUavHeap->GetGPUDescriptorHandleForHeapStart();
 
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-    srvDesc.Format                  = MakeSrvCompatibleFormat(srcFmt);
-    srvDesc.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDesc.Texture2D.MipLevels     = 1;
-    m_device->CreateShaderResourceView(srcSrvTex, &srvDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(srvIdx) * m_descStep });
+    const DXGI_FORMAT srvFmt = MakeSrvCompatibleFormat(srcFmt);
+    auto& srvEnt = m_descCache[srvIdx];
+    if (!srvEnt.valid || srvEnt.isBuffer || srvEnt.resource != srcSrvTex || srvEnt.format != srvFmt) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format                  = srvFmt;
+        srvDesc.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDesc.Texture2D.MipLevels     = 1;
+        m_device->CreateShaderResourceView(srcSrvTex, &srvDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(srvIdx) * m_descStep });
+        srvEnt = CachedDescriptorEntry{ srcSrvTex, srvFmt, 0u, false, true };
+    }
 
     const size_t totalBytes = is10BitP010
         ? (static_cast<size_t>(dstW) * dstH * 3)
         : ((static_cast<size_t>(dstW) * dstH * 3) / 2);
+    const UINT numElems = static_cast<UINT>(totalBytes / 4);
 
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-    uavDesc.Format              = DXGI_FORMAT_R32_TYPELESS;
-    uavDesc.ViewDimension       = D3D12_UAV_DIMENSION_BUFFER;
-    uavDesc.Buffer.FirstElement = 0;
-    uavDesc.Buffer.NumElements  = static_cast<UINT>(totalBytes / 4);
-    uavDesc.Buffer.Flags        = D3D12_BUFFER_UAV_FLAG_RAW;
-    m_device->CreateUnorderedAccessView(dstUavBuffer, nullptr, &uavDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(uavIdx) * m_descStep });
+    auto& uavEnt = m_descCache[uavIdx];
+    if (!uavEnt.valid || !uavEnt.isBuffer || uavEnt.resource != dstUavBuffer || uavEnt.numElems != numElems) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+        uavDesc.Format              = DXGI_FORMAT_R32_TYPELESS;
+        uavDesc.ViewDimension       = D3D12_UAV_DIMENSION_BUFFER;
+        uavDesc.Buffer.FirstElement = 0;
+        uavDesc.Buffer.NumElements  = numElems;
+        uavDesc.Buffer.Flags        = D3D12_BUFFER_UAV_FLAG_RAW;
+        m_device->CreateUnorderedAccessView(dstUavBuffer, nullptr, &uavDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(uavIdx) * m_descStep });
+        uavEnt = CachedDescriptorEntry{ dstUavBuffer, DXGI_FORMAT_R32_TYPELESS, numElems, true, true };
+    }
 
     const float whiteNits = (hdrPaperWhiteNits > 20.0f) ? hdrPaperWhiteNits : 200.0f;
     uint32_t whiteBits = 0;
@@ -341,20 +375,29 @@ bool D3D12ComputePrepass::RecordTelemetrySample64(
     D3D12_CPU_DESCRIPTOR_HANDLE cpuBase = m_srvUavHeap->GetCPUDescriptorHandleForHeapStart();
     D3D12_GPU_DESCRIPTOR_HANDLE gpuBase = m_srvUavHeap->GetGPUDescriptorHandleForHeapStart();
 
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-    srvDesc.Format                  = MakeSrvCompatibleFormat(srcFmt);
-    srvDesc.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDesc.Texture2D.MipLevels     = 1;
-    m_device->CreateShaderResourceView(srcSrvTex, &srvDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(srvIdx) * m_descStep });
+    const DXGI_FORMAT srvFmt = MakeSrvCompatibleFormat(srcFmt);
+    auto& srvEnt = m_descCache[srvIdx];
+    if (!srvEnt.valid || srvEnt.isBuffer || srvEnt.resource != srcSrvTex || srvEnt.format != srvFmt) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format                  = srvFmt;
+        srvDesc.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDesc.Texture2D.MipLevels     = 1;
+        m_device->CreateShaderResourceView(srcSrvTex, &srvDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(srvIdx) * m_descStep });
+        srvEnt = CachedDescriptorEntry{ srcSrvTex, srvFmt, 0u, false, true };
+    }
 
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-    uavDesc.Format              = DXGI_FORMAT_R32_TYPELESS;
-    uavDesc.ViewDimension       = D3D12_UAV_DIMENSION_BUFFER;
-    uavDesc.Buffer.FirstElement = 0;
-    uavDesc.Buffer.NumElements  = 64;
-    uavDesc.Buffer.Flags        = D3D12_BUFFER_UAV_FLAG_RAW;
-    m_device->CreateUnorderedAccessView(m_telemetryUav[tSlot], nullptr, &uavDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(uavIdx) * m_descStep });
+    auto& uavEnt = m_descCache[uavIdx];
+    if (!uavEnt.valid || !uavEnt.isBuffer || uavEnt.resource != m_telemetryUav[tSlot] || uavEnt.numElems != 64u) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+        uavDesc.Format              = DXGI_FORMAT_R32_TYPELESS;
+        uavDesc.ViewDimension       = D3D12_UAV_DIMENSION_BUFFER;
+        uavDesc.Buffer.FirstElement = 0;
+        uavDesc.Buffer.NumElements  = 64;
+        uavDesc.Buffer.Flags        = D3D12_BUFFER_UAV_FLAG_RAW;
+        m_device->CreateUnorderedAccessView(m_telemetryUav[tSlot], nullptr, &uavDesc, D3D12_CPU_DESCRIPTOR_HANDLE{ cpuBase.ptr + static_cast<SIZE_T>(uavIdx) * m_descStep });
+        uavEnt = CachedDescriptorEntry{ m_telemetryUav[tSlot], DXGI_FORMAT_R32_TYPELESS, 64u, true, true };
+    }
 
     D3D12_RESOURCE_BARRIER bToUav{};
     bToUav.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -450,9 +493,26 @@ void D3D12ComputePrepass::Quarantine(std::vector<IUnknown*>& objects) {
     detach(m_psoTelemetry);
     detach(m_rootSig);
     detach(m_device);
+    for (uint32_t i = 0; i < kTelemetrySlots * 4; ++i) {
+        m_descCache[i] = CachedDescriptorEntry{};
+    }
+}
+
+void D3D12ComputePrepass::InvalidateDescriptorCache() {
+    for (uint32_t i = 0; i < kTelemetrySlots * 4; ++i) {
+        // Keep constant per-slot telemetry output UAVs (index `s * 4 + 3`) intact while device is alive;
+        // Shutdown() clears the entire array explicitly.
+        if ((i & 3u) == 3u && m_telemetryUav[i / 4u] != nullptr) {
+            continue;
+        }
+        m_descCache[i] = CachedDescriptorEntry{};
+    }
 }
 
 void D3D12ComputePrepass::Shutdown() {
+    for (uint32_t i = 0; i < kTelemetrySlots * 4; ++i) {
+        m_descCache[i] = CachedDescriptorEntry{};
+    }
     for (uint32_t i = 0; i < kTelemetrySlots; ++i) {
         if (m_telemetryUav[i]) { m_telemetryUav[i]->Release(); m_telemetryUav[i] = nullptr; }
         if (m_telemetryRb[i])  { m_telemetryRb[i]->Release();  m_telemetryRb[i]  = nullptr; }

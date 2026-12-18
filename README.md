@@ -138,12 +138,15 @@ Confirm `"capture_ready": true` and check `"bridge_level"` (`2` for full GameThr
 
 ### 4. D3D12/D3D11 Hardware Encoding & Color-Space Verification
 - **In-VRAM NVENC Zero-Copy (NVIDIA)**: Requires **NVENC API `13.0+`** plus device/codec/shared-resource support and sufficient live DXGI VRAM budget. Keeps raw frames in GPU memory (GPU-side copy/format conversion may still occur) for `AV1`, `HEVC 10-bit`, and `H.264` (`4:2:0`, plus `4:2:2` / `4:4:4` where supported by the GPU and codec; `AV1` Zero-Copy and the semi-planar `NV12`/`P010` readback pipeline encode `4:2:0` — inspect `requested_chroma`, `effective_chroma`, and `chroma_fallback_reason` in `status`).
+- **VRAM & System Memory Budgeting**: Queries live DXGI adapter budgets (`vram_budget_mib`, `vram_usage_mib`) and UMA architecture detection (`uma`, `uma_known` in `gpu_capabilities`) alongside system physical/commit memory snapshots to size Zero-Copy and readback rings safely while preparing encoders off the control lock.
 - **Vendor-Sorted Readback Fallback**: When Zero-Copy is unavailable or disabled, the readback pipeline probes encoders sorted by active adapter vendor (including FFmpeg NVENC on NVIDIA, AMF on AMD, QSV on Intel, Media Foundation, and software `libx264`).
 - **Dual-Active `DIRECT` Queue Proof (DLSS-G Streamline / FSR3)**: Binds SwapChain presentation queues via creation, `ResizeBuffers1`, or live `Present` queue proof; if multi-queue ownership cannot be proven safely, fails honestly with `ambiguous_multi_active_direct_queues` rather than risking unsafe synchronization.
 - **HDR10 vs. 10-Bit SDR Signal Priority**: Resolves source color space in strict priority order: manual `--source-color-space` override → observed `IDXGISwapChain3::SetColorSpace1` → engine HDR CVar probe (when available) → pixel-format default. `--preserve-hdr10` requests ST.2084 PQ (`BT.2020`) preservation when the source is classified as HDR10 and a 10-bit encoder initializes (readback falls back to NV12 SDR if 10-bit encoder init fails).
 
 ### 5. Non-Intrusive Background Automation, Director Controls & Reversible LIFO Restore
 - **Background launch and window control.** Use the matching CLI and DLL with `--launch-mode background --exe <path>`. The DLL cloaks game and debug windows through DWM while the game continues presenting. It suppresses taskbar buttons before the first show and restores the original taskbar style bits on explicit restore. On attachment, `--window-mode unocclude_bottom` skips the tree when the main window is in front. For Level 2 sessions, set `t.IdleWhenNotForeground=0` to limit background throttling.
+- **Unfocused Input & Focus-Steal Guard (`--unfocused-guard`)**: Main-module IAT isolation (`BackgroundInputGuard`, enabled at launch via `--unfocused-guard` / `UECAP_UNFOCUSED_GUARD=1` or toggled at runtime via `window-ctl --unfocused-guard` / `--no-unfocused-guard`) blocks unfocused games from stealing foreground focus, confining/moving the cursor (`ClipCursor` / `SetCursorPos`), or capturing mouse input, while passing through transparently whenever the user focuses the game window (reported under `background_input` telemetry).
+- **Oversized Source Capture & Monitor Routing (`--source-size`, `--monitor`, `monitors`)**: Enumerate displays with `monitors`, route windowed capture to a chosen display (`--monitor auto|current|<id>|\\.\DISPLAYx`), and request strict above-desktop capture resolutions (e.g. `2K → 4K` or `4K → 5K` via `--source-size WxH` without calling `ChangeDisplaySettings`). UECapture manages `WM_GETMINMAXINFO` relaxation and on-demand `WS_POPUP` fallback on the owning GUI thread, verifies actual SwapChain dimensions fail-closed (`source_size_verified` / `source_size_mismatch`), and unconditionally restores original window style and geometry on stop (preserving user geometry if the user selects a third resolution mid-session).
 - **Camera & Sequencer Director API (`Level 2`)**: Supports `tripod` (automatically suppresses camera cuts), `wide`, `fixed`, `follow`, piecewise keyframe interpolation with optional `ease` curves, and `LevelSequence` `[start_frame, end_frame)` clipping (matching via `filter` / `sequence` / `actor_name` / `asset_name`, both on currently playing matched sequences and on future plays when `on_new_play: true`). Session-scoped `--camera-ctl-json` / `--sequence-ranges-json` auto-restore on session end; standalone `camera-ctl` / `sequence-ctl` overrides persist until explicitly restored.
 - **Reversible LIFO Restore**: Session stop and `restore-all` restore EngineGT and Camera/Sequencer overrides in strict LIFO order while the GameThread is active (`restore-all` returns camera/sequencer status and fails with `restore_all_incomplete` if incomplete; query `status` for session-level `host_restored`, `engine_restore_pending`, and `camseq_restore_failed`; `clear_camera_fade: "force_clear"` invokes `StopCameraFade` and restores readable pre-override fields). Window placement and host-saved WASAPI process mute are restored separately via `window-ctl --mode restore` and `mute-process --mode restore`.
 
@@ -219,8 +222,8 @@ UECapture reports **honest telemetry** instead of masking edge cases. Review wha
 6. **HUD / Custom Slate Overlays**:
    - Captures the final presented SwapChain backbuffer. `hide_hud: true` requires a readable standard Unreal `AHUD` (missing/unreadable `AHUD` fails start when `hide_hud: true` is requested), and custom Slate/UMG widgets bypassing `AHUD::bShowHUD` remain visible unless disabled in-game.
 7. **Above-desktop resolutions and Shipping console allowlists**
-   - UECapture reads the game's main SwapChain. It does not render an offscreen `SceneCapture`. On a `2560×1600` desktop, `WindowedFullscreen` normally follows the desktop size. Even a regular window can be capped by the game or the window manager. For native 4K, select a supported 4K display mode before capture or verify that the game accepts an oversized window. UECapture does not change the system desktop resolution.
-   - Automatic desktop resizing during a remote session can switch between 2K and 4K and trigger a SwapChain resize or rebuild. Keep the desktop size fixed throughout the take. A requested size that never appears on the SwapChain fails the start handshake with `swapchain_res_pending`.
+   - UECapture reads the game's main SwapChain (it does not render an offscreen `SceneCapture`) and never alters the system desktop resolution (`ChangeDisplaySettings`). For above-desktop targets (such as `4K` on a `2K` desktop or `5K` on a `4K` desktop), use `--source-size WxH` (and optional `--monitor`) so `CaptureWindowSession` relaxes windowed size limits on the GUI thread, verifies actual backbuffer dimensions fail-closed, and restores original window geometry on stop. Titles or display modes that hard-clamp their SwapChain size despite windowed relaxation still fail the handshake honestly (`source_size_timeout` / `source_size_mismatch` / `swapchain_res_pending`), and physical GPU VRAM must still fit the target resolution.
+   - Automatic desktop resizing during a remote session can switch between 2K and 4K and trigger a SwapChain resize or rebuild. Keep the desktop size fixed throughout the take.
    - Some Shipping builds silently discard console commands. Optional profile tuning such as Lumen tolerates read-only or clamped values. Required profile settings can still cause `cvar_mismatch`. Start with the [minimal settings below](#resolution-and-shipping-console-settings) and add overrides one at a time.
 
 ---
@@ -294,10 +297,11 @@ python -X utf8 .\host\uecap_agent.py `
 5. **Verify isolation through menu transitions and recording.** Check `window-ctl --mode query` for `sticky_bottom` and `cloaked` alongside `visible: true` and `iconic: false`. Confirm that `total_presents` advances, the cumulative `occluded_presents` count stays flat and no target window takes foreground. For audio, check that `silent_due_to_session_mute` is false. Note that `luma_mean`, `motion_mad`, and `present_hook_cost_us` report the latest sample; use `present_hook_cost_avg_us` / `present_hook_cost_max_us` / `present_hook_cost_samples` and `orig_present_total_us` / `orig_present_max_us` for session aggregates.
 6. **Check host headroom before launch and fail fast on non-zero exit.** Confirm no conflicting game instance is running before editing shared configs or mods, and watch for heavy background CPU or memory contention (such as repository repacking, builds, or archiving), which can stall early loader initialization or leave empty crash dumps under low commit headroom. If a `--launch-mode` command exits non-zero, stop immediately and inspect `stderr` JSON, process liveness, and loader logs instead of chaining follow-up `window-ctl` or `status` calls (each default RPC waits up to `15 s`). A timeout reporting that the pipe did not return an active SwapChain (especially alongside a native window rollback `RPC deadline expired`) usually indicates the target stalled during early loader or engine startup rather than inside capture; also avoid switching `-basedir` to an 8.3 short path purely to bypass spaces, because the host already expands resolvable absolute 8.3 `-basedir` paths.
 
-### 2. Health Audit & Hardware Encoder Probe
+### 2. Health Audit, Display Enumeration & Hardware Encoder Probe
 ```powershell
 python -X utf8 .\host\uecap_agent.py doctor
 python -X utf8 .\host\uecap_agent.py status
+python -X utf8 .\host\uecap_agent.py monitors
 python -X utf8 .\host\uecap_agent.py probe
 ```
 
@@ -313,6 +317,7 @@ python -X utf8 .\host\uecap_agent.py record `
 
 | Goal | Parameter or check |
 |---|---|
+| Strict above-desktop / oversized capture | Pass `--source-size 3840x2160` (and optional `--monitor auto\|current\|m2\|\\.\DISPLAY2`) on `start` / `record`. Manages oversized windowed resizing without changing desktop resolution, verifies `source.source_size_verified == true` fail-closed, and restores window geometry on stop. |
 | Request a specific game resolution | `"res_cmd":"r.SetRes 1920x1080w"` requests windowed mode. Use `wf` for borderless desktop or `f` for fullscreen. To request a 4K window without a profile, use `{"fixed_fps":60,"res_cmd":"r.SetRes 3840x2160w"}`. |
 | Use the 4K profile at the current size | `{"profile":"master_4k_native","set_res_4k":false,"fixed_fps":60}` suppresses the profile's default `r.SetRes 3840x2160w`. An explicit `res_cmd` takes precedence. Other profile settings still apply. |
 | Allow optional tuning to be clamped | `"strict_cvars":false` relaxes eligible entries in the caller's `cvars` map. Required profile values and dedicated options such as `max_fps` still need to match. Thread-lag and frame-generation checks stay strict when requested. Omit `max_fps` and the profile if `t.MaxFPS` is locked. |
@@ -439,7 +444,7 @@ else:
     raise TimeoutError(f"Timed out waiting for session {sid}")
 ```
 
-Core RPC operations: `status`, `probe_encoders`, `start`, `wait`, `stop`, `window_ctl`, `camera_ctl`, `camera_status`, `sequence_ctl`, `trigger_timeline`, `restore_camera`, `restore_all`, `audio_start`, `audio_stop`, `audio_status`.
+Core RPC operations: `status`, `monitors`, `probe_encoders`, `start`, `wait`, `stop`, `window_ctl`, `camera_ctl`, `camera_status`, `sequence_ctl`, `trigger_timeline`, `restore_camera`, `restore_all`, `audio_start`, `audio_stop`, `audio_status`.
 
 ---
 

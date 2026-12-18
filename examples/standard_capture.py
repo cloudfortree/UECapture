@@ -52,6 +52,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Sequence
+import uuid
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 DEFAULT_AGENT_PATH = Path(__file__).resolve().parent.parent / "host" / "uecap_agent.py"
@@ -879,7 +880,7 @@ def validate_and_build_config(ns: argparse.Namespace) -> CaptureConfig:
     pacing = ns.pacing or recipe.get("pacing")
     fps = ns.fps if ns.fps is not None else recipe.get("fps")
     if ns.fps is not None and ns.recipe in ("slow-render", "fast-render") and "fixed_fps" not in (user_engine_opts or {}):
-        engine_opts["fixed_fps"] = float(ns.fps)
+        engine_opts["fixed_fps"] = _canonicalize_fps(float(ns.fps))
     for key in ("fixed_fps", "super_realtime_mult"):
         if key in engine_opts:
             try:
@@ -1253,6 +1254,28 @@ def _keepalive(cfg: CaptureConfig, receipt: dict, pid: int, pipe: str,
             signal.signal(sig, handler)
 
 
+def _canonicalize_fps(fps: float) -> float:
+    """Mirror native NormalizeFpsToRational so auto-derived GT fixed_fps matches CFR/audio timebase (`F-P2-13`)."""
+    if not math.isfinite(fps) or fps <= 0.0:
+        return 60.0
+    for approx, num, den in (
+        (23.976023976, 24000, 1001),
+        (29.970029970, 30000, 1001),
+        (47.952047952, 48000, 1001),
+        (59.940059940, 60000, 1001),
+        (119.88011988, 120000, 1001),
+    ):
+        if abs(fps - approx) < 0.002:
+            return num / den
+    rounded = round(fps)
+    if abs(fps - rounded) < 1e-4 and 1 <= rounded <= 1000:
+        return float(rounded)
+    n = int(fps * 1000.0 + 0.5)
+    if 1 <= n <= 4_000_000_000:
+        return n / 1000.0
+    return 60.0
+
+
 def _norm_path_key(path: str) -> str:
     try:
         resolved = os.path.realpath(path)
@@ -1262,8 +1285,103 @@ def _norm_path_key(path: str) -> str:
 
 
 def _start_and_wait(cfg: CaptureConfig, receipt: dict, call: Callable[..., AgentCallResult],
-                    target: list[str], start: list[str]) -> AgentCallResult:
-    response = call(start, timeout=(cfg.start_timeout or 60.0) + 180.0)
+                    target: list[str], start: list[str],
+                    *, _reconcile_timeout_s: float | None = None,
+                    _reconcile_poll_s: float = 0.25) -> AgentCallResult:
+    pre_sid = (receipt.get("pre_status") or {}).get("session_id")
+    output = _norm_path_key(cfg.output)
+    active_states = ("starting", "recording", "draining")
+    # F-P2-17: Bind caller-owned request_id BEFORE spawning start so pre-ack reconciliation
+    # can NEVER mistakenly stop a concurrent client sharing the same output path.
+    my_request_id = uuid.uuid4().hex
+    start_with_id = list(start)
+    if "--request-id" not in start_with_id:
+        start_with_id.extend(["--request-id", my_request_id])
+    receipt["request_id"] = my_request_id
+    try:
+        response = call(start_with_id, timeout=(cfg.start_timeout or 60.0) + 180.0)
+    except BaseException:
+        # F-P2-17: Native pipe handles `start` synchronously; on KeyboardInterrupt the child is
+        # terminated by subprocess.run while the native start may still be running for up to ~45s+.
+        # Poll status across the full bounded reconciliation window instead of a single 5s probe.
+        budget_s = (
+            float(_reconcile_timeout_s)
+            if _reconcile_timeout_s is not None
+            else max(45.0, float(cfg.start_timeout or 60.0))
+        )
+        deadline = time.monotonic() + max(1.0, budget_s)
+        reconciled = False
+        last_err = ""
+        try:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                try:
+                    st_res = call(target + ["status"], timeout=min(5.0, max(1.0, rem)))
+                except BaseException as probe_exc:
+                    last_err = str(probe_exc)
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(min(float(_reconcile_poll_s), max(0.0, deadline - time.monotonic())))
+                    continue
+                st_p = (st_res.payload or {}) if (st_res and st_res.returncode == 0) else {}
+                # F-P2-17: Native `status` sets `service_ok=True` even on valid failed terminal states
+                # (`state="failed", ok=False`); accept healthy status payloads rather than spinning 45-60s.
+                healthy_status = bool(
+                    isinstance(st_p, dict)
+                    and st_p
+                    and (st_p.get("service_ok") is True or (st_p.get("ok") is True and "state" in st_p))
+                )
+                if not healthy_status:
+                    last_err = (
+                        (st_res.stderr.strip() if st_res and st_res.stderr else "")
+                        or str((st_res.payload or {}).get("error") if st_res and st_res.payload else "")
+                        or f"status_rc_{st_res.returncode if st_res else 'none'}"
+                    )
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(min(float(_reconcile_poll_s), max(0.0, deadline - time.monotonic())))
+                    continue
+                st_state = st_p.get("state")
+                st_sid = st_p.get("session_id")
+                st_req = st_p.get("request_id")
+                st_out = st_p.get("output_path")
+                if (st_state in active_states
+                        and type(st_sid) is int and st_sid > 0 and st_sid != pre_sid
+                        and st_req == my_request_id
+                        and st_out and _norm_path_key(st_out) == output):
+                    stop_lim = min(float(cfg.stop_timeout), 15.0)
+                    aborted = call(
+                        target + ["stop", "--timeout", str(stop_lim),
+                                  "--expected-session-id", str(st_sid), "--expected-request-id", my_request_id],
+                        timeout=stop_lim + 20.0,
+                    )
+                    receipt["cleanup"]["pre_ack_emergency_stop_rc"] = aborted.returncode
+                    ab_p = (aborted.payload or {}) if aborted else {}
+                    if aborted.returncode or ab_p.get("recording") or ab_p.get("state") in active_states:
+                        receipt["cleanup_ok"] = False
+                    reconciled = True
+                    break
+                if st_state in active_states:
+                    # Foreign active session detected: refuse to stop it AND mark owner_mismatch so
+                    # outer cleanup does not restore window or close a game owned by another client!
+                    receipt["owner_mismatch"] = True
+                    receipt["cleanup"]["foreign_session_active"] = True
+                    receipt["cleanup_ok"] = False
+                    reconciled = True
+                    break
+                # Pipe answered healthy non-active status (idle / completed / failed): synchronous `start`
+                # on the single-threaded pipe has already completed or never reached the pipe.
+                reconciled = True
+                break
+            if not reconciled:
+                receipt["cleanup"]["pre_ack_reconcile_error"] = last_err or "status_unreachable_timeout"
+                receipt["cleanup_ok"] = False
+        except BaseException as rec_exc:
+            receipt["cleanup"]["pre_ack_reconcile_error"] = str(rec_exc)
+            receipt["cleanup_ok"] = False
+        raise
     data = response.payload or {}
     receipt["start"] = _summarize_status(data)
     if response.returncode or data.get("ok") is not True:
@@ -1271,8 +1389,6 @@ def _start_and_wait(cfg: CaptureConfig, receipt: dict, call: Callable[..., Agent
     sid, request_id = data.get("session_id"), data.get("request_id")
     if type(sid) is not int or sid <= 0 or not isinstance(request_id, str) or not request_id:
         raise RunnerError("Missing start session_id or request_id")
-    output = _norm_path_key(cfg.output)
-    active_states = ("starting", "recording", "draining")
     active_started = data.get("state") in active_states
     extra = ["--contact-sheet"] if cfg.contact_sheet else []
     stop = target + ["stop", "--timeout", str(cfg.stop_timeout),
@@ -1316,6 +1432,9 @@ def _start_and_wait(cfg: CaptureConfig, receipt: dict, call: Callable[..., Agent
         if not active_started:
             if data.get("state") != "completed":
                 raise RunnerError("Unexpected start state")
+            if cfg.trigger_cmd:
+                receipt["trigger_executed"] = False
+                raise RunnerError("trigger_not_executed: capture completed synchronously before --trigger-cmd could run")
             final = call(target + ["wait", "--timeout", "5.0"] + extra, timeout=185.0)
             if not checked_terminal(final):
                 raise RunnerError("Synchronous start did not remain completed")

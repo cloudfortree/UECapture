@@ -17,7 +17,7 @@ jobs:
   build-and-verify:
     runs-on: windows-2022
     steps:
-      - name: Checkout ue4ss-universal-capture
+      - name: Checkout UECapture
         uses: actions/checkout@v7
 
       - name: Install FFmpeg GPL (ffmpeg + ffprobe)

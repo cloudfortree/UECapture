@@ -2208,6 +2208,7 @@ def launch_ue_game(
     audio_backend: Any = None,
     launch_env: Sequence[str] = (),
     launch_unset_env: Sequence[str] = (),
+    unfocused_guard: bool = False,
 ) -> tuple[str, int]:
     """Background launch arms the in-process window guard before the first swap chain."""
     raw_env = _validate_launch_env_sequence(launch_env, "--launch-env")
@@ -2250,12 +2251,17 @@ def launch_ue_game(
 
     fg_before = _get_foreground_hwnd() if mode == "background" else 0
     si = subprocess.STARTUPINFO()
+    if unfocused_guard:
+        _apply_launch_env(env, (("UECAP_UNFOCUSED_GUARD", "1"),), ())
     if mode == "background":
         _apply_launch_env(env, (("UECAP_BACKGROUND", "1"),), ())
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = subprocess.SW_HIDE
     elif mode == "foreground":
         _apply_launch_env(env, (), ("UECAP_BACKGROUND",))
+        if unfocused_guard or env.get("UECAP_UNFOCUSED_GUARD") == "1":
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 4  # SW_SHOWNOACTIVATE: prevent early pre-UE4SS boot focus steal
     proc = _spawn_launch_process(
         command,
         cwd=str(exe.parent),
@@ -2358,8 +2364,14 @@ def launch_ue_game(
                 last_status_pipe = p_name
                 last_status_err = None
                 if st.get("pid") == cpid and st.get("hooks_installed") and int(st.get("swapchain_width") or 0) >= 64:
+                    if unfocused_guard:
+                        _validate_unfocused_guard_status(st)
                     if apply_boot_mute and last_mute_err is not None:
                         raise CaptureError(f"Boot audio mute failed: {last_mute_err}")
+                    def _mark_verified_unfocused() -> None:
+                        global _LAST_VERIFIED_LAUNCH_UNFOCUSED
+                        if unfocused_guard:
+                            _LAST_VERIFIED_LAUNCH_UNFOCUSED = (p_name, cpid)
                     if mode == "background":
                         while True:
                             u = _window_api()
@@ -2404,6 +2416,7 @@ def launch_ue_game(
                             if (wc_q.get("ok") and win_visible_ok and target_hwnd == main_hwnd
                                     and wc_q.get("cloaked", True) and wc_q.get("sticky_bottom", True)
                                     and pushed_sync > 0 and push_diag["ok"] and not fg_still_target):
+                                _mark_verified_unfocused()
                                 return finish_launch(p_name, cpid)
                             last_win_err = (
                                 "Background launch failed window verification "
@@ -2413,6 +2426,7 @@ def launch_ue_game(
                             if time.monotonic() + 0.1 >= deadline:
                                 raise CaptureError(last_win_err)
                             time.sleep(0.1)
+                    _mark_verified_unfocused()
                     return finish_launch(p_name, cpid)
             root_rc = proc.poll()
             if root_rc is None or not tree.all_exited:
@@ -2510,6 +2524,27 @@ def _default_rpc_timeout_s(payload: dict[str, Any]) -> float:
     return 15.0
 
 
+_LAST_VERIFIED_LAUNCH_UNFOCUSED: tuple[str, int] | None = None
+
+
+def _validate_unfocused_guard_status(st: Any) -> None:
+    """Fail closed when --unfocused-guard is unsupported OR installed hook coverage is zero (`F-P2-16`)."""
+    if not isinstance(st, dict) or (st.get("capabilities") or {}).get("background_input_guard") is not True:
+        raise CaptureError(
+            "Connected UECapture DLL does not support --unfocused-guard "
+            "(upgrade Mods/UECapture/dlls/main.dll)"
+        )
+    bg = st.get("background_input")
+    if isinstance(bg, dict):
+        cov = str(bg.get("coverage") or "").lower()
+        eff = bg.get("unfocused_guard_effective")
+        if eff is False or cov == "none" or ("unfocused_guard_effective" in bg and eff is not True):
+            raise CaptureError(
+                "Requested --unfocused-guard is not effective on target process "
+                f"(coverage={cov or 'unknown'}, unfocused_guard_effective={eff}, background_input={bg})"
+            )
+
+
 def _default_start_reconcile_timeout_s(payload: dict[str, Any]) -> float:
     """Post-write reconciliation budget: always covers full cold-start window regardless of short `--start-timeout`."""
     return max(45.0, _default_rpc_timeout_s(payload))
@@ -2598,6 +2633,13 @@ def pipe_rpc(pipe_name: str, payload: dict[str, Any], timeout_s: float | None = 
             chunks.append(buffer.raw[:count])
             if err != ERROR_MORE_DATA:
                 break
+    except BaseException as exc:
+        if not hasattr(exc, "rpc_sent"):
+            try:
+                setattr(exc, "rpc_sent", write_attempted)
+            except Exception:
+                pass
+        raise
     finally:
         if event:
             k32.CloseHandle(event)
@@ -2929,6 +2971,10 @@ def audit_local_engine_ini(project_name: str | None) -> list[dict[str, str]]:
     return warnings
 
 
+def _resolve_short_probe_threads() -> int:
+    return min(max(int(os.cpu_count() or 1), 1), 8)
+
+
 def probe_video_file(video_path: str) -> dict[str, Any]:
     ffprobe = _find_ffmpeg_tool("ffprobe.exe")
     ffmpeg = _find_ffmpeg_tool("ffmpeg.exe")
@@ -2955,16 +3001,38 @@ def probe_video_file(video_path: str) -> dict[str, Any]:
         pkt_count = len(packets)
         st0["nb_read_packets"] = str(pkt_count)
         if 0 < pkt_count <= 90:
-            dec_raw = subprocess.check_output(
-                [
-                    ffprobe, "-v", "error", "-select_streams", "v:0",
-                    "-count_frames",
-                    "-show_entries",
-                    "stream=codec_name,profile,pix_fmt,color_space,color_transfer,color_primaries,width,height,r_frame_rate,avg_frame_rate,nb_read_frames,duration:format=size,bit_rate",
-                    "-of", "json", video_path,
-                ],
-                text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+            probe_threads = _resolve_short_probe_threads()
+            base_cmd = [
+                ffprobe, "-v", "error", "-select_streams", "v:0",
+                "-count_frames",
+                "-show_entries",
+                "stream=codec_name,profile,pix_fmt,color_space,color_transfer,color_primaries,width,height,r_frame_rate,avg_frame_rate,nb_read_frames,duration:format=size,bit_rate",
+                "-of", "json", video_path,
+            ]
+            if probe_threads > 1:
+                threaded_cmd = base_cmd[:5] + ["-threads", str(probe_threads)] + base_cmd[5:]
+                try:
+                    dec_raw = subprocess.check_output(
+                        threaded_cmd,
+                        stderr=subprocess.PIPE,
+                        text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                except subprocess.CalledProcessError as exc:
+                    err_txt = str(exc.stderr or "")
+                    if ("Unrecognized option" in err_txt or
+                            "Option threads not found" in err_txt or
+                            "Failed to set value" in err_txt):
+                        dec_raw = subprocess.check_output(
+                            base_cmd,
+                            text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+                        )
+                    else:
+                        raise
+            else:
+                dec_raw = subprocess.check_output(
+                    base_cmd,
+                    text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+                )
             return json.loads(dec_raw)
         if pkt_count > 90:
             hdr_nb = st0.get("nb_frames")
@@ -3465,11 +3533,26 @@ def _emit_rpc_result(res: dict[str, Any]) -> int:
     return 0 if ok else 1
 
 
+def _parse_source_size_arg(text: str) -> tuple[int, int]:
+    raw = (text or "").strip()
+    m = re.fullmatch(r"(\d+)\s*[xX]\s*(\d+)", raw)
+    if not m:
+        raise CaptureError(f"invalid_source_size: expected WxH (e.g. 3840x2160), got '{text}'")
+    w, h = int(m.group(1)), int(m.group(2))
+    if w < 64 or h < 64 or w > 8192 or h > 8192 or (w & 1) != 0 or (h & 1) != 0 or (w * h > 8192 * 4320):
+        raise CaptureError(
+            f"invalid_source_size: {w}x{h} must be positive even dimensions within 8192x4320"
+        )
+    return w, h
+
+
 def _verify_completed_session(
     st: dict[str, Any],
     expected_session_id: int | None,
     out_path: str | None,
     min_mtime_ns: int | None = None,
+    expected_source_size: tuple[int, int] | None = None,
+    expected_output_size: tuple[int, int] | None = None,
 ) -> tuple[bool, str]:
     """Strict session & deliverable verification (`Correctness #5`):
     Requires `state == completed`, `session_id` match, target `output_path` identity, AND exact frame parity
@@ -3512,6 +3595,33 @@ def _verify_completed_session(
             return False, f"Output video {out_path} contains 0 decodable frames"
         if nb_read != enc_frames:
             return False, f"Decoded frame count ({nb_read}) != encoded_frames ({enc_frames}) in {out_path}"
+        if expected_output_size is not None:
+            want_ow, want_oh = expected_output_size
+            got_ow = int(streams[0].get("width") or 0)
+            got_oh = int(streams[0].get("height") or 0)
+            if (got_ow, got_oh) != (want_ow, want_oh):
+                return False, f"Output video dimensions ({got_ow}x{got_oh}) != expected ({want_ow}x{want_oh}) in {out_path}"
+
+    src_any = st.get("source")
+    if isinstance(src_any, dict) and src_any.get("restore_pending") is True:
+        return False, "Window session restore still pending after capture completion"
+
+    if expected_source_size is not None:
+        exp_w, exp_h = expected_source_size
+        if st.get("stop_reason") == "source_size_mismatch":
+            return False, f"Capture stopped due to source_size_mismatch ({st.get('last_error')})"
+        src = st.get("source")
+        if not isinstance(src, dict):
+            return False, "Missing source verification block in final status for requested --source-size"
+        if src.get("source_size_verified") is not True:
+            return False, f"Requested source_size {exp_w}x{exp_h} was not verified (source={src})"
+        mm_cnt = int(src.get("source_size_mismatch_count") or 0)
+        if mm_cnt > 0:
+            return False, f"Detected {mm_cnt} source_size_mismatch frame(s) (first_mismatch_frame={src.get('first_mismatch_frame')})"
+        fw, fh = int(src.get("first_source_width") or 0), int(src.get("first_source_height") or 0)
+        lw, lh = int(src.get("last_source_width") or 0), int(src.get("last_source_height") or 0)
+        if (fw, fh) != (exp_w, exp_h) or (lw, lh) != (exp_w, exp_h):
+            return False, f"Observed source size first={fw}x{fh}, last={lw}x{lh} != requested {exp_w}x{exp_h}"
     return True, ""
 
 
@@ -3589,6 +3699,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="Attach to running process, or launch --exe in background (zero focus steal) or foreground")
     ap.add_argument("--exe", help="Game executable path when --launch-mode is background or foreground")
     ap.add_argument("--launch-args", default="", help="Optional command-line arguments when launching --exe")
+    ap.add_argument("--unfocused-guard", dest="launch_unfocused_guard", action="store_true", help="Enable UECAP_UNFOCUSED_GUARD=1 when launching --exe so the game cannot steal focus or lock the cursor while unfocused")
     ap.add_argument(
         "--launch-env",
         action="append",
@@ -3617,10 +3728,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor", help="Audit GPU VRAM, DXGI budget, hardware encoders, CLI flags, and Engine.ini CVars")
     sub.add_parser("status", help="Query live SwapChain RHI, resolution, pixel format, FPS, and capture counters")
     sub.add_parser("probe", help="Probe available hardware encoders (NVENC / AMF / QSV / MF / CPU)")
+    sub.add_parser("monitors", help="List active display monitors, virtual desktop rects, DPI, and HDR state")
 
     p_win = sub.add_parser("window-ctl", help="Query or adjust game window occlusion state without stealing focus")
     p_win.add_argument("--mode", choices=["query", "keep", "unocclude_bottom", "unocclude_noactivate", "restore"], default="query")
     p_win.add_argument("--force-if-foreground", action="store_true")
+    p_win.add_argument("--unfocused-guard", dest="window_unfocused_guard", action=argparse.BooleanOptionalAction, default=None, help="Enable or disable runtime unfocused input/focus-steal guard")
 
     p_mute = sub.add_parser("mute-process", help="Query, apply, or restore WASAPI ISimpleAudioVolume mute for process tree")
     p_mute.add_argument("--mode", choices=["query", "mute", "unmute", "restore"], default="query")
@@ -3674,6 +3787,9 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--trigger-on-motion", action="store_true")
         p.add_argument("--stop-on-idle", type=int, default=0)
         p.add_argument("--downscale", type=int, choices=[1, 2], default=1)
+        p.add_argument("--source-size", default="", help="Require actual SwapChain capture source size WxH (e.g. 3840x2160 or 7680x4320); fails closed on mismatch")
+        p.add_argument("--monitor", default="auto", help="Display routing target: auto | current | <monitor_id> | \\\\.\\DISPLAYx")
+        p.add_argument("--engine-ack-timeout-ms", type=int, default=None, help="GameThread/source-size handshake timeout in ms (default: 5000, or 15000 with --source-size)")
         p.add_argument("--qp", type=int, default=20)
         p.add_argument("--cq", type=int, help="Alias for --qp / VBR constant quality target")
         p.add_argument("--preset", default="", help="Optional explicit HW encoder preset (e.g. p1..p7)")
@@ -3723,6 +3839,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="Source swapchain color space (auto uses explicit SetColorSpace1 / UE HDR CVars)")
         p.add_argument("--start-timeout", type=float, default=None,
                        help="Start RPC deadline in seconds (default: >= 60s cold-start budget)")
+        p.add_argument("--request-id", default="",
+                       help="Optional caller-generated request_id for idempotent start & ownership reconciliation")
         p.add_argument("--contact-sheet", action="store_true")
 
     p_stop = sub.add_parser("stop", help="Stop active capture, flush GPU ring, and verify output")
@@ -3762,6 +3880,32 @@ def main(argv: list[str] | None = None) -> int:
                     "--launch-mode background or foreground and --exe"
                 )
             _parse_launch_env(ns.launch_env, ns.launch_unset_env)
+
+        if ns.cmd in ("start", "record"):
+            if getattr(ns, "source_size", ""):
+                _parse_source_size_arg(ns.source_size)
+            _enc_val = (getattr(ns, "encoder", "") or "").strip().lower()
+            _known_encoders = {
+                "", "auto", "zerocopy",
+                "nvenc", "h264_nvenc", "hevc_nvenc", "av1_nvenc",
+                "amf", "h264_amf", "hevc_amf", "av1_amf",
+                "qsv", "h264_qsv", "hevc_qsv", "av1_qsv",
+                "mf", "h264_mf", "hevc_mf", "av1_mf",
+                "software", "cpu", "libx264", "libx265",
+            }
+            if _enc_val not in _known_encoders:
+                raise CaptureError(
+                    f"unsupported_encoder: '{ns.encoder}' is not a supported encoder "
+                    "(supported: auto, zerocopy, nvenc, amf, qsv, mf, software, cpu, "
+                    "h264/hevc/av1_{nvenc,amf,qsv,mf}, libx264, libx265)"
+                )
+            if bool(getattr(ns, "capture_audio", False)):
+                _mix_ch = int(getattr(ns, "audio_mix_channels", 0) or 0)
+                if _mix_ch not in (0, 1, 2, 4, 6, 8):
+                    raise CaptureError(
+                        f"unsupported_audio_mix_channels: {_mix_ch} has no defined channel layout "
+                        "(supported: 0/auto, 1, 2, 4, 6, 8)"
+                    )
 
         if ns.cmd == "doctor":
             print(json.dumps(run_doctor(ns.pid, ns.pipe), indent=2, ensure_ascii=False))
@@ -3892,6 +4036,7 @@ def main(argv: list[str] | None = None) -> int:
                     mute_versions=mute_versions,
                     launch_env=ns.launch_env,
                     launch_unset_env=ns.launch_unset_env,
+                    unfocused_guard=bool(ns.launch_unfocused_guard),
                 )
                 target_pid = launched_pid
                 if mute_snapshot and not mute_versions:
@@ -3899,6 +4044,26 @@ def main(argv: list[str] | None = None) -> int:
                         _publish_mute_locked(target_pid, mute_snapshot, mute_versions)
                 launched_background = ns.launch_mode == "background"
                 boot_mute_applied_in_launch = bool(ns.mute_boot or ns.mute_until_record)
+                if ns.launch_unfocused_guard:
+                    global _LAST_VERIFIED_LAUNCH_UNFOCUSED
+                    already_verified = (_LAST_VERIFIED_LAUNCH_UNFOCUSED == (pipe_name, target_pid))
+                    _LAST_VERIFIED_LAUNCH_UNFOCUSED = None
+                    if not already_verified:
+                        try:
+                            try:
+                                st_uf = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=2.0)
+                            except Exception as uf_exc:
+                                raise CaptureError(
+                                    f"Failed to query status for --unfocused-guard verification: {uf_exc}"
+                                ) from uf_exc
+                            _validate_unfocused_guard_status(st_uf)
+                        except Exception as uf_fail:
+                            if launched_background:
+                                try:
+                                    pipe_rpc(pipe_name, {"op": "window_ctl", "mode": "restore"}, timeout_s=2.0)
+                                except Exception:
+                                    pass
+                            raise uf_fail
             else:
                 pipe_name, proc_info = resolve_pipe(ns.pid, ns.pipe)
                 pipe_pid = (proc_info or {}).get("pid") or _extract_pid_from_pipe(pipe_name)
@@ -3960,12 +4125,21 @@ def main(argv: list[str] | None = None) -> int:
                 session_rc = emit_command(pipe_rpc(pipe_name, {"op": "status"}))
             elif ns.cmd == "probe":
                 session_rc = emit_command(pipe_rpc(pipe_name, {"op": "probe_encoders"}, timeout_s=20.0))
+            elif ns.cmd == "monitors":
+                mon_res = pipe_rpc(pipe_name, {"op": "monitors"}, timeout_s=5.0)
+                if not isinstance(mon_res.get("monitors"), list):
+                    raise CaptureError(
+                        "Connected UECapture DLL does not support 'monitors' RPC (upgrade Mods/UECapture/dlls/main.dll)"
+                    )
+                session_rc = emit_command(mon_res)
             elif ns.cmd == "window-ctl":
                 before = _before_window_rpc(target_pid) if ns.mode == "unocclude_bottom" else {}
                 fg_before_wc = _get_foreground_hwnd() if ns.mode == "unocclude_bottom" else 0
                 win_req: dict[str, Any] = {"op": "window_ctl", "mode": ns.mode}
                 if ns.force_if_foreground:
                     win_req["force_if_foreground"] = True
+                if ns.window_unfocused_guard is not None:
+                    win_req["unfocused_guard"] = bool(ns.window_unfocused_guard)
                 if ns.mode == "unocclude_bottom":
                     win_req["sticky"] = True
                     win_req["include_siblings"] = bool(ns.force_if_foreground)
@@ -3974,6 +4148,11 @@ def main(argv: list[str] | None = None) -> int:
                 elif ns.mode == "keep":
                     win_req["sticky"] = False
                 wc_res = pipe_rpc(pipe_name, win_req)
+                if ns.window_unfocused_guard is not None and wc_res.get("ok") and "unfocused_guard" not in wc_res:
+                    raise CaptureError(
+                        "Connected UECapture DLL does not support 'unfocused_guard' in window_ctl "
+                        "(upgrade Mods/UECapture/dlls/main.dll)"
+                    )
                 if ns.mode == "unocclude_bottom" and wc_res.get("ok"):
                     host_window = _push_target_tree_windows_for_unocclude_bottom(
                         target_pid, fg_before_wc, force_if_foreground=ns.force_if_foreground,
@@ -4075,12 +4254,34 @@ def main(argv: list[str] | None = None) -> int:
             elif ns.cmd == "audio-status":
                 session_rc = emit_command(pipe_rpc(pipe_name, {"op": "audio_status"}))
             elif ns.cmd in ("start", "record"):
+                parsed_source_size: tuple[int, int] | None = None
+                if getattr(ns, "source_size", ""):
+                    parsed_source_size = _parse_source_size_arg(ns.source_size)
+                mon_arg = (getattr(ns, "monitor", "auto") or "auto").strip()
+                wants_source_caps = (parsed_source_size is not None) or (mon_arg.lower() not in ("", "auto", "current"))
+
                 cur_st_probe = initial_st_probe
-                if ns.mute_boot or ns.mute_until_record:
+                if ns.mute_boot or ns.mute_until_record or (wants_source_caps and cur_st_probe is None):
                     try:
-                        cur_st_probe = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=1.0)
+                        cur_st_probe = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=2.0)
                     except Exception:
                         pass
+                if wants_source_caps:
+                    if not isinstance(cur_st_probe, dict):
+                        raise CaptureError("Unable to verify UECapture DLL capabilities for --source-size / --monitor")
+                    dll_caps = cur_st_probe.get("capabilities")
+                    if not isinstance(dll_caps, dict):
+                        dll_caps = {}
+                    if parsed_source_size is not None and dll_caps.get("source_size") is not True:
+                        raise CaptureError(
+                            "Connected UECapture DLL does not support source_size (upgrade Mods/UECapture/dlls/main.dll); "
+                            "refusing to silently ignore --source-size"
+                        )
+                    if mon_arg.lower() not in ("", "auto", "current") and dll_caps.get("monitor_routing") is not True:
+                        raise CaptureError(
+                            "Connected UECapture DLL does not support monitor_routing (upgrade Mods/UECapture/dlls/main.dll); "
+                            "refusing to silently ignore --monitor"
+                        )
                 session_already_active = _is_status_session_active(cur_st_probe)
                 if not session_already_active:
                     if not boot_mute_applied_in_launch and ns.mute_boot and not ns.mute_until_record and target_pid:
@@ -4122,7 +4323,7 @@ def main(argv: list[str] | None = None) -> int:
                 eff_qp = ns.cq if ns.cq is not None else ns.qp
                 req: dict[str, Any] = {
                     "op": "start",
-                    "request_id": uuid.uuid4().hex,
+                    "request_id": (str(getattr(ns, "request_id", "") or "").strip() or uuid.uuid4().hex),
                     "output_path": out_abs,
                     "fps": ns.fps,
                     "codec": ns.codec,
@@ -4149,6 +4350,14 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 if ns.source_color_space and ns.source_color_space != "auto":
                     req["source_color_space"] = ns.source_color_space
+                if parsed_source_size is not None:
+                    req["source_size"] = f"{parsed_source_size[0]}x{parsed_source_size[1]}"
+                if mon_arg and mon_arg.lower() != "auto":
+                    req["monitor"] = mon_arg
+                if getattr(ns, "engine_ack_timeout_ms", None) is not None:
+                    req["engine_ack_timeout_ms"] = max(100, min(60000, int(ns.engine_ack_timeout_ms)))
+                elif parsed_source_size is not None:
+                    req["engine_ack_timeout_ms"] = 15000
                 if ns.preset:
                     req["preset"] = ns.preset
                 if ns.rc:
@@ -4249,6 +4458,20 @@ def main(argv: list[str] | None = None) -> int:
                         raise CaptureError(
                             f"{start_exc} (reconciled request_id={req_id} on session {sid_note}, but stop recovery could not confirm idle)"
                         ) from start_exc
+                    raise
+                except BaseException as start_intr:
+                    if getattr(start_intr, "rpc_sent", None) is not False:
+                        try:
+                            eff_intr_reconcile_s = _default_start_reconcile_timeout_s(req)
+                            reconcile_timed_out_start(
+                                pipe_name,
+                                req_id,
+                                target_pid=target_pid,
+                                reconcile_timeout_s=eff_intr_reconcile_s,
+                                stop_timeout_ms=10000,
+                            )
+                        except BaseException:
+                            pass
                     raise
                 if not res.get("ok"):
                     if "capture_audio_active" in res and isinstance(res.get("capture_audio_active"), bool):
@@ -4365,7 +4588,17 @@ def main(argv: list[str] | None = None) -> int:
                             _finish_window_restore(target_pid, final_st, expected_owner=(req_id, owned_sid))
                         probe_res = probe_video_file(out_abs)
                         final_st["ffprobe"] = probe_res
-                        valid, v_err = _verify_completed_session(final_st, expected_sid, out_abs, min_mtime_ns=start_Floor_ns)
+                        exp_out_size: tuple[int, int] | None = None
+                        if int(getattr(ns, "output_width", 0) or 0) >= 16 and int(getattr(ns, "output_height", 0) or 0) >= 16:
+                            exp_out_size = (int(ns.output_width) & ~1, int(ns.output_height) & ~1)
+                        elif parsed_source_size is not None and int(getattr(ns, "downscale", 1) or 1) <= 1:
+                            exp_out_size = (parsed_source_size[0] & ~1, parsed_source_size[1] & ~1)
+                        valid, v_err = _verify_completed_session(
+                            final_st, expected_sid, out_abs,
+                            min_mtime_ns=start_Floor_ns,
+                            expected_source_size=parsed_source_size,
+                            expected_output_size=exp_out_size,
+                        )
                         if not valid:
                             final_st["verification_error"] = v_err
                             print(json.dumps(final_st, indent=2, ensure_ascii=False), file=sys.stderr)

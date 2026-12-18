@@ -1068,6 +1068,129 @@ public:
         return true;
     }
 
+    bool CaptureGusDisplayFields(void* settings, GusDisplaySnapshot& outSnap) {
+        outSnap = GusDisplaySnapshot{};
+        int32_t oldX = 0, oldY = 0;
+        double oldMode = -1.0;
+        if (!InvokeIntPointReturn(settings, L"GetScreenResolution", oldX, oldY) || oldX <= 0 || oldY <= 0 ||
+            !InvokeScalarReturn(settings, L"GetFullscreenMode", {}, oldMode) ||
+            !(oldMode == 0 || oldMode == 1 || oldMode == 2) ||
+            !FindFunctionByName(settings, L"SetScreenResolution") ||
+            !FindFunctionByName(settings, L"SetFullscreenMode"))
+        {
+            return false;
+        }
+        static constexpr const wchar_t* kFieldNames[GusDisplaySnapshot::kIntFieldCount] = {
+            L"ResolutionSizeX", L"ResolutionSizeY", L"FullscreenMode",
+            L"PreferredFullscreenMode", L"LastConfirmedFullscreenMode",
+            L"LastUserConfirmedResolutionSizeX", L"LastUserConfirmedResolutionSizeY",
+            L"DesiredScreenWidth", L"DesiredScreenHeight",
+            L"LastUserConfirmedDesiredScreenWidth", L"LastUserConfirmedDesiredScreenHeight",
+            L"WindowPosX", L"WindowPosY", L"LastConfirmedAudioQualityLevel",
+        };
+        for (size_t i = 0; i < GusDisplaySnapshot::kIntFieldCount; ++i) {
+            outSnap.fields[i].name  = kFieldNames[i];
+            outSnap.fields[i].saved = ReadInt32Property(settings, kFieldNames[i], outSnap.fields[i].value);
+        }
+        outSnap.haveHdr = ReadBoolProperty(settings, L"bUseHDRDisplayOutput", outSnap.hdr);
+        double scale = 0.0, minScale = 0.0, maxScale = 0.0;
+        const bool haveScale = InvokeGetResolutionScaleInfo(settings, scale, minScale, maxScale) && std::isfinite(scale);
+        if (haveScale && !FindFunctionByName(settings, L"SetResolutionScaleValueEx")) return false;
+        outSnap.valid     = true;
+        outSnap.resX      = oldX;
+        outSnap.resY      = oldY;
+        outSnap.mode      = static_cast<int32_t>(oldMode);
+        outSnap.haveScale = haveScale;
+        outSnap.scale     = scale;
+        outSnap.minScale  = minScale;
+        outSnap.maxScale  = maxScale;
+        return true;
+    }
+
+    static bool IsViewportResizedGusField(const wchar_t* name) {
+        return name && (
+            std::wcscmp(name, L"ResolutionSizeX") == 0 ||
+            std::wcscmp(name, L"ResolutionSizeY") == 0 ||
+            std::wcscmp(name, L"LastConfirmedFullscreenMode") == 0 ||
+            std::wcscmp(name, L"LastUserConfirmedResolutionSizeX") == 0 ||
+            std::wcscmp(name, L"LastUserConfirmedResolutionSizeY") == 0 ||
+            std::wcscmp(name, L"DesiredScreenWidth") == 0 ||
+            std::wcscmp(name, L"DesiredScreenHeight") == 0);
+    }
+
+    bool WriteGusDisplayFields(void* settings, const GusDisplaySnapshot& snap, bool forceSetters, bool viewportResizedOnly) {
+        if (!IsValidObject(settings) || !snap.valid) return false;
+        bool restored = true;
+        int32_t curX = 0, curY = 0;
+        const bool haveCurRes = !forceSetters && InvokeIntPointReturn(settings, L"GetScreenResolution", curX, curY);
+        if (forceSetters || !haveCurRes || curX != snap.resX || curY != snap.resY) {
+            restored &= InvokeIntPointVoid(settings, L"SetScreenResolution", snap.resX, snap.resY);
+        }
+        if (!viewportResizedOnly) {
+            double curMode = -1.0;
+            const bool haveCurMode = !forceSetters && InvokeScalarReturn(settings, L"GetFullscreenMode", {}, curMode);
+            if (forceSetters || !haveCurMode || static_cast<int32_t>(std::llround(curMode)) != snap.mode) {
+                restored &= InvokeVoid(settings, L"SetFullscreenMode", { ParamValue::I64(static_cast<int64_t>(snap.mode)) });
+            }
+        }
+        if (!viewportResizedOnly && snap.haveScale) {
+            double current = 0.0, curMin = 0.0, curMax = 0.0;
+            if (!InvokeGetResolutionScaleInfo(settings, current, curMin, curMax) || current != snap.scale) {
+                restored &= InvokeVoid(settings, L"SetResolutionScaleValueEx", { ParamValue::F64(snap.scale) });
+                restored &= InvokeGetResolutionScaleInfo(settings, current, curMin, curMax) && current == snap.scale;
+            }
+        }
+        for (const auto& f : snap.fields) {
+            if (!f.saved || !f.name) continue;
+            if (viewportResizedOnly && !IsViewportResizedGusField(f.name)) continue;
+            int32_t curVal = 0;
+            if (forceSetters || !ReadInt32Property(settings, f.name, curVal) || curVal != f.value) {
+                restored &= WriteInt32Property(settings, f.name, f.value);
+            }
+        }
+        if (!viewportResizedOnly && snap.haveHdr) {
+            bool curHdr = false;
+            if (forceSetters || !ReadBoolProperty(settings, L"bUseHDRDisplayOutput", curHdr) || curHdr != snap.hdr) {
+                restored &= WriteBoolProperty(settings, L"bUseHDRDisplayOutput", snap.hdr);
+            }
+        }
+        int32_t checkX = 0, checkY = 0;
+        if (!InvokeIntPointReturn(settings, L"GetScreenResolution", checkX, checkY) ||
+            checkX != snap.resX || checkY != snap.resY)
+        {
+            return false;
+        }
+        if (!viewportResizedOnly) {
+            double checkMode = -1.0;
+            if (!InvokeScalarReturn(settings, L"GetFullscreenMode", {}, checkMode) ||
+                static_cast<int32_t>(std::llround(checkMode)) != snap.mode)
+            {
+                return false;
+            }
+        }
+        return restored;
+    }
+
+    bool SnapshotGusDisplaySettings(void* gusCdo, GusDisplaySnapshot& outSnap) override {
+        outSnap = GusDisplaySnapshot{};
+        if (!IsValidObject(gusCdo)) return false;
+        ScopedReflectionGuard g;
+        void* settings = nullptr;
+        if (!InvokeObjectReturn(gusCdo, L"GetGameUserSettings", {}, settings) || !IsValidObject(settings)) return false;
+        return CaptureGusDisplayFields(settings, outSnap);
+    }
+
+    bool RestoreGusDisplaySettings(void* gusCdo, const GusDisplaySnapshot& snap) override {
+        if (!IsValidObject(gusCdo) || !snap.valid) return false;
+        ScopedReflectionGuard g;
+        void* settings = nullptr;
+        if (!InvokeObjectReturn(gusCdo, L"GetGameUserSettings", {}, settings) || !IsValidObject(settings)) return false;
+        // Only undo fields mutated by `UGameEngine::OnViewportResized` (`SetScreenResolution` +
+        // `ConfirmVideoMode` + `SetResolutionScaleValueEx` side effects); leave `FullscreenMode`,
+        // `PreferredFullscreenMode`, HDR, and window position untouched outside `ApplyResolutionViaGus`.
+        return WriteGusDisplayFields(settings, snap, false, true);
+    }
+
     bool ApplyResolutionViaGus(void* gusCdo, const std::string& normalizedCmd) override {
         int32_t width = 0, height = 0, mode = -1;
         if (!IsValidObject(gusCdo) || !ParseNormalizedSetResCmd(normalizedCmd, width, height, mode)) return false;
@@ -1077,55 +1200,15 @@ public:
 
         // Live r.SetRes can differ from the user's pending menu selection.
         // Keep the latter intact on both the apply and rollback paths.
-        int32_t oldX = 0, oldY = 0;
-        double oldMode = -1.0;
-        if (!InvokeIntPointReturn(settings, L"GetScreenResolution", oldX, oldY) || oldX <= 0 || oldY <= 0 ||
-            !InvokeScalarReturn(settings, L"GetFullscreenMode", {}, oldMode) ||
-            !(oldMode == 0 || oldMode == 1 || oldMode == 2) ||
-            !FindFunctionByName(settings, L"SetScreenResolution") ||
-            !FindFunctionByName(settings, L"SetFullscreenMode") ||
-            !FindFunctionByName(settings, L"ApplyResolutionSettings")) return false;
-
-        // SetScreenResolution/SetFullscreenMode recompute resolution quality.
-        // ValidateSettings and resize callbacks can also touch these cached fields.
-        struct Field { const wchar_t* name; int32_t value = 0; bool saved = false; };
-        Field fields[] = {
-            { L"ResolutionSizeX" }, { L"ResolutionSizeY" }, { L"FullscreenMode" },
-            { L"PreferredFullscreenMode" }, { L"LastConfirmedFullscreenMode" },
-            { L"LastUserConfirmedResolutionSizeX" }, { L"LastUserConfirmedResolutionSizeY" },
-            { L"DesiredScreenWidth" }, { L"DesiredScreenHeight" },
-            { L"LastUserConfirmedDesiredScreenWidth" }, { L"LastUserConfirmedDesiredScreenHeight" },
-            { L"WindowPosX" }, { L"WindowPosY" }, { L"LastConfirmedAudioQualityLevel" },
-        };
-        for (auto& f : fields) f.saved = ReadInt32Property(settings, f.name, f.value);
-        bool hdr = false;
-        const bool haveHdr = ReadBoolProperty(settings, L"bUseHDRDisplayOutput", hdr);
-        double scale = 0.0, minScale = 0.0, maxScale = 0.0;
-        const bool haveScale = InvokeGetResolutionScaleInfo(settings, scale, minScale, maxScale) && std::isfinite(scale);
-        if (haveScale && !FindFunctionByName(settings, L"SetResolutionScaleValueEx")) return false;
+        if (!FindFunctionByName(settings, L"ApplyResolutionSettings")) return false;
+        GusDisplaySnapshot saved{};
+        if (!CaptureGusDisplayFields(settings, saved)) return false;
 
         const bool applied = SetAndApplyResolution(settings, width, height, mode);
         // Restore the menu cache even after a partial setter failure. A second
         // Apply would undo the live request. Never commit settings to disk.
-        if (!IsValidObject(settings)) return false;
-        bool restored = InvokeIntPointVoid(settings, L"SetScreenResolution", oldX, oldY);
-        restored &= InvokeVoid(settings, L"SetFullscreenMode", { ParamValue::I64(static_cast<int64_t>(oldMode)) });
-        if (haveScale) {
-            double current = 0.0;
-            if (!InvokeGetResolutionScaleInfo(settings, current, minScale, maxScale) || current != scale) {
-                restored &= InvokeVoid(settings, L"SetResolutionScaleValueEx", { ParamValue::F64(scale) });
-                restored &= InvokeGetResolutionScaleInfo(settings, current, minScale, maxScale) && current == scale;
-            }
-        }
-        for (const auto& f : fields) {
-            if (f.saved) restored &= WriteInt32Property(settings, f.name, f.value);
-        }
-        if (haveHdr) restored &= WriteBoolProperty(settings, L"bUseHDRDisplayOutput", hdr);
-        int32_t checkX = 0, checkY = 0;
-        double checkMode = -1.0;
-        return applied && restored && InvokeIntPointReturn(settings, L"GetScreenResolution", checkX, checkY) &&
-               checkX == oldX && checkY == oldY &&
-               InvokeScalarReturn(settings, L"GetFullscreenMode", {}, checkMode) && checkMode == oldMode;
+        const bool restored = WriteGusDisplayFields(settings, saved, true, false);
+        return applied && restored;
     }
 
     bool ReadGameUserSettingCvar(void* gusCdo, const std::string& cvarName, double& outVal) override {
@@ -4213,6 +4296,18 @@ void* Ue4ssBridge::StartMod(const void* callerRetAddr) {
     }
     mod->runtime->api = mod->api;
 
+    // F-P2-06: Initialize CaptureManager BEFORE constructing CppUserModBase or publishing g_activeMod;
+    // if a prior deferred shutdown is still draining an old provider/thread, refuse start_mod cleanly!
+    const bool hostAlreadyInit = (mod->api.isUe4ssInitialized != nullptr) && mod->api.isUe4ssInitialized();
+    CaptureManager::Instance().InitializeEarlyFromMod(modRoot.c_str(), hostAlreadyInit);
+    if (CaptureManager::Instance().IsShutdownDraining() || !CaptureManager::Instance().IsInitialized()) {
+        delete mod;
+        std::lock_guard lock(g_modMutex);
+        g_bridgeDiag = "start_mod_refused_shutdown_draining";
+        AppendBootLog(modRoot, "[UECapture] start_mod refused: prior CaptureManager shutdown is still draining.");
+        return nullptr;
+    }
+
     // 1. Construct CppUserModBase via verified host constructor.
     mod->api.baseCtor(&mod->base);
 
@@ -4252,8 +4347,6 @@ void* Ue4ssBridge::StartMod(const void* callerRetAddr) {
     m_hostLoaded.store(true, std::memory_order_release);
     m_bridgeLevel.store(1, std::memory_order_release);
 
-    const bool hostAlreadyInit = (mod->api.isUe4ssInitialized != nullptr) && mod->api.isUe4ssInitialized();
-    CaptureManager::Instance().InitializeEarlyFromMod(modRoot.c_str(), hostAlreadyInit);
     CaptureManager::Instance().SetHostBridgeMetadata(true, 1, check.detail);
 
     AppendBootLog(modRoot, "[UECapture] start_mod succeeded (profile=" + check.abiProfile +
@@ -4296,7 +4389,8 @@ void Ue4ssBridge::ActivateUnrealInitLocked(void* modBasePtr) {
     std::unique_lock<std::timed_mutex> initLock(runtime->initSealMu);
     if (mod->destroying.load(std::memory_order_acquire) ||
         runtime->directShutdownSealed.load(std::memory_order_seq_cst) ||
-        !CaptureManager::Instance().IsInitialized())
+        !CaptureManager::Instance().IsInitialized() ||
+        CaptureManager::Instance().IsShutdownDraining())
     {
         AppendBootLog(mod->modRoot, "[UECapture] OnUnrealInit skipped: runtime already sealed by shutdown/destroy");
         return;
@@ -4445,19 +4539,24 @@ void Ue4ssBridge::OnDestroyModInternal(void* modBasePtr, uint32_t deleteFlags) {
     }
 
     const bool insideCallback = (tl_inUe4ssCallbackDepth > 0);
+    const bool onGameThread = insideCallback ||
+        (runtime && runtime->reflection && runtime->gate &&
+         ((runtime->api.isInGameThreadRaw && runtime->api.isGameThreadInit &&
+           runtime->api.isGameThreadInit() && runtime->api.isInGameThreadRaw()) ||
+          (runtime->gate->authoritativeGtTid.load(std::memory_order_acquire) == GetCurrentThreadId())));
+    // F-P1-01: Whenever uninstall runs outside an active UE4SS callback stack with live reflection
+    // (BOTH on-GT AND off-GT!), defer CaptureWindowSession restoration until AFTER GT engine/GUS
+    // restore runs so any user third-resolution selected during Recording is detected as a takeover
+    // BEFORE HWND restoration executes!
+    const bool deferWinRestoreUntilAfterGt = (!insideCallback && runtime && runtime->reflection);
 
     // 1. Immediately seal CaptureManager against any new RPC `start` / `audio_start` and disable GT bridge!
     CaptureManager::Instance().SetGameThreadBridgeActive(false);
-    CaptureManager::Instance().OnModUninstalling(insideCallback);
+    CaptureManager::Instance().OnModUninstalling(insideCallback, deferWinRestoreUntilAfterGt);
 
     // 2. Restore engine overrides safely BEFORE unregistering callbacks!
     if (runtime && runtime->reflection) {
         auto gate = runtime->gate;
-        const bool onGameThread = insideCallback ||
-            (runtime->api.isInGameThreadRaw && runtime->api.isGameThreadInit &&
-             runtime->api.isGameThreadInit() && runtime->api.isInGameThreadRaw()) ||
-            (gate->authoritativeGtTid.load(std::memory_order_acquire) == GetCurrentThreadId());
-
         if (onGameThread) {
             try {
                 auto& camSeq = CaptureManager::Instance().GetCamSeqController();
@@ -4522,6 +4621,9 @@ void Ue4ssBridge::OnDestroyModInternal(void* modBasePtr, uint32_t deleteFlags) {
                     return !runtime->camSeqHasLiveScriptHooks.load(std::memory_order_acquire);
                 });
             }
+        }
+        if (deferWinRestoreUntilAfterGt) {
+            CaptureManager::Instance().FinishModUninstallingWindowRestore();
         }
     }
 

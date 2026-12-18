@@ -3,7 +3,7 @@
 > Language: **English** | [简体中文](CLI_REFERENCE.zh-CN.md)  
 > Host CLI: [host/uecap_agent.py](../host/uecap_agent.py) | Reference Runner: [examples/standard_capture.py](../examples/standard_capture.py)
 
-This reference documents every CLI global option, all 18 subcommands, JSON payloads, Named Pipe RPC-only `start` fields, exit codes, key telemetry fields, and common wrapper-script pitfalls, verified directly against the repository source. For automation or AI agents, **prefer using or importing [examples/standard_capture.py](../examples/standard_capture.py)** instead of writing ad-hoc wrappers from scratch.
+This reference documents every CLI global option, all 19 subcommands, JSON payloads, Named Pipe RPC-only `start` fields, exit codes, key telemetry fields, and common wrapper-script pitfalls, verified directly against the repository source. For automation or AI agents, **prefer using or importing [examples/standard_capture.py](../examples/standard_capture.py)** instead of writing ad-hoc wrappers from scratch.
 
 ---
 
@@ -12,7 +12,7 @@ This reference documents every CLI global option, all 18 subcommands, JSON paylo
 1. [Quick Decision Matrix](#1-quick-decision-matrix)
 2. [Reference Runner Quick Start](#2-reference-runner-quick-start)
 3. [Global Options (Must Precede the Subcommand)](#3-global-options-must-precede-the-subcommand)
-4. [All 18 Subcommands & Control Flags](#4-all-18-subcommands--control-flags)
+4. [All 19 Subcommands & Control Flags](#4-all-19-subcommands--control-flags)
 5. [`start` / `record` Capture Options](#5-start--record-capture-options)
 6. [`stop` / `wait` Options](#6-stop--wait-options)
 7. [`--engine-opts-json` Fields & Built-In Profiles](#7---engine-opts-json-fields--built-in-profiles)
@@ -109,6 +109,7 @@ All global options must appear **before** the subcommand (`status`, `record`, `s
 | `--launch-mode` | `attach` \| `background` \| `foreground` | `attach` | `attach` to running process; `background` launches `--exe` without stealing focus; `foreground` launches normally. |
 | `--exe` | `str` | None | Target game executable. **Point directly at `*-Win64-Shipping.exe`**, not a wrapper launcher. |
 | `--launch-args` | `str` | `""` | UE arguments passed as **one string** (quote paths with spaces, e.g. `-basedir="C:\My Game\..."`; resolvable absolute 8.3 `-basedir` paths are auto-expanded). Avoid `-UseFixedTimeStep`. |
+| `--unfocused-guard` | flag | `False` | Sets `UECAP_UNFOCUSED_GUARD=1` when launching `--exe` (and uses `SW_SHOWNOACTIVATE` for foreground launch) so the game cannot steal focus or lock/move the cursor while unfocused; fails closed if unsupported or zero IAT hook coverage. |
 | `--launch-env` | `KEY=VALUE` (repeatable) | `[]` | Valid only with `background`/`foreground` + `--exe`. Case-insensitive; applied in order (last wins); `KEY=` sets empty string. Rejected by `doctor` and `mute-process`. |
 | `--launch-unset-env` | `KEY` (repeatable) | `[]` | Removes inherited environment variables before `--launch-env` is applied. |
 | `--steam-app-id` | `str` | `""` | Explicit `SteamAppId` / `SteamGameId` / `SteamOverlayGameId` override. |
@@ -120,14 +121,15 @@ All global options must appear **before** the subcommand (`status`, `record`, `s
 
 ---
 
-## 4. All 18 Subcommands & Control Flags
+## 4. All 19 Subcommands & Control Flags
 
 | Subcommand | Purpose | Subcommand Flags (Defaults) |
 |---|---|---|
 | `doctor` | Audit GPU VRAM, DXGI budget, hardware encoders, CLI, and `Engine.ini` | None |
 | `status` | Query live SwapChain RHI, size, format, FPS, and counters | None (prints JSON to stdout and exits `0` even if a prior failed session yields `ok: false`) |
 | `probe` | Probe available hardware encoders (NVENC / AMF / QSV / MF / CPU) | None (`20s` RPC timeout) |
-| `window-ctl` | Query or adjust occlusion/cloaking without stealing focus | `--mode`: `query` (default) \| `keep` \| `unocclude_bottom` \| `unocclude_noactivate` \| `restore`; `--force-if-foreground` |
+| `monitors` | List active display monitors, virtual desktop rects, physical mode, refresh rate, DPI, and HDR state | None (`5s` RPC timeout; fails closed if DLL lacks `monitors` RPC) |
+| `window-ctl` | Query or adjust occlusion/cloaking or unfocused input guard without stealing focus | `--mode`: `query` (default) \| `keep` \| `unocclude_bottom` \| `unocclude_noactivate` \| `restore`; `--force-if-foreground`; `--unfocused-guard` / `--no-unfocused-guard` (`None` default) |
 | `mute-process` | Query, apply, or restore WASAPI mute (per-PID mutex + atomic replace) | `--mode`: `query` (default) \| `mute` \| `unmute` \| `restore` |
 | `audio-start` | Start standalone Tier 3 process-tree loopback WAV (Win11 `20348+`) | `-o/--output` (required); `--duration` (`3600.0`); `--start-timeout` (default `30s`) |
 | `audio-stop` | Stop standalone loopback WAV and return QPC sync stats | None |
@@ -162,6 +164,10 @@ All global options must appear **before** the subcommand (`status`, `record`, `s
 | `--faststart` | flag | `False` | Emit `+faststart` MP4 instead of fragmented MP4 (default). |
 | `--contact-sheet` | flag | `False` | `record` generates a sheet after verification. For split capture request it on `stop` or `wait`. `start` accepts the flag but does not generate a sheet. |
 | `--start-timeout` | `float` (sec) | `>= 60.0` | `start` RPC deadline (includes cold-start warmup). |
+| `--source-size` | `str` (`WxH`) | `""` | Require actual SwapChain capture source size (even dimensions within `64..8192` and area ≤ `8192×4320`, e.g. `3840x2160` or `5120x2880`); enables oversized windowed capture without changing OS desktop resolution, verifies `source.source_size_verified` fail-closed, and restores window geometry on stop. |
+| `--monitor` | `str` | `auto` | Display routing target: `auto` \| `current` \| `<monitor_id>` \| `\\.\DISPLAYx` (validated against `capabilities.monitor_routing`). |
+| `--engine-ack-timeout-ms` | `int` (ms) | `None` (`5000`; `15000` with `--source-size`) | GameThread / `source_size` handshake timeout (clamped `100–60000`). |
+| `--request-id` | `str` | `""` | Optional caller-generated `request_id` for idempotent `start` and pre-ack ownership reconciliation. |
 
 ### 5.2 Encoder, Quality, Chroma & Color Space
 
@@ -187,7 +193,7 @@ All global options must appear **before** the subcommand (`status`, `record`, `s
 | `--preserve-hdr10` | flag | `False` | Preserve ST.2084 PQ (`BT.2020`) when source is classified as HDR10 and a 10-bit encoder initializes. |
 | `--source-color-space` | `auto` \| `sdr` \| `hdr10_pq` \| `scrgb` | `auto` | Override source SwapChain color space (`auto`: `SetColorSpace1 → engine HDR probe → format default`). |
 
-`auto` and `nvenc` permit NVENC Zero-Copy unless disabled. The native RPC also recognizes `zerocopy`. For readback, `nvenc`, `amf` and `qsv` select their respective candidate families. Recognized exact candidates are `h264_nvenc`, `hevc_nvenc`, `av1_nvenc`, `h264_amf`, `hevc_amf`, `av1_amf`, `h264_qsv`, `hevc_qsv` and `av1_qsv`. AV1 can fall back to HEVC, and hardware candidates can fall back to CPU. `software`, `cpu` and `libx264` select libx264. `mf` and other unrecognized strings use the adapter-ordered readback list, followed by Media Foundation and CPU. Arbitrary FFmpeg encoder names are not forwarded verbatim.
+`auto`, `zerocopy`, and `nvenc` permit NVENC Zero-Copy unless disabled. The CLI validates `--encoder` against the supported list (`auto`, `zerocopy`, `nvenc`, `amf`, `qsv`, `mf`, `software`, `cpu`, `h264/hevc/av1_{nvenc,amf,qsv,mf}`, `libx264`, `libx265`) and fails fast with `unsupported_encoder` on unknown values. AV1 can fall back to HEVC, and hardware candidates can fall back to CPU. Arbitrary FFmpeg encoder names are not forwarded verbatim.
 
 ### 5.3 Window & Mute Flags
 
@@ -208,7 +214,7 @@ All global options must appear **before** the subcommand (`status`, `record`, `s
 | `--audio-delivery` | `wav` \| `mux` \| `both` | `wav` | `wav` keeps standalone `.wav` + `.audio.json`; `mux` muxes and deletes temp `.wav`; `both` keeps both. |
 | `--audio-codec` | `str` | `""` | **Required** when `--audio-delivery` is `mux` or `both` (e.g. `aac`, `flac`, `alac`, `pcm_s24le`, `pcm_f32le`). |
 | `--audio-mix-policy` | `native_tracks` \| `explicit_mix` | `native_tracks` | `native_tracks` splits lossless tracks; `explicit_mix` downmixes with anti-aliased FIR. |
-| `--audio-mix-rate` / `--audio-mix-channels` | `int` | `0` | Target sample rate / channel count for `explicit_mix`. |
+| `--audio-mix-rate` / `--audio-mix-channels` | `int` | `0` | Target sample rate / channel count for `explicit_mix` (`--audio-mix-channels` accepts `0`, `1`, `2`, `4`, `6`, `8`). |
 | `--no-suppress-speakers` | flag | `False` | Keep live physical speaker output during deterministic capture (muted by default while capturing upstream). |
 | `--allow-video-only-on-audio-unavailable` | flag | `False` | The deterministic path can return `video_only` when no active render stream exists, with a verified sidecar and `audio_muxed=false` for all three delivery modes. |
 | `--allow-session-mute` | flag | `False` | Permit `--mute-boot` / session mute alongside deterministic capture (still audited via `silent_due_to_session_mute`). |
@@ -300,7 +306,8 @@ Supply an array, a single rule, or an object containing a `ranges` or `rules` ar
 ## 9. Named Pipe `start` RPC-Only Top-Level Fields
 
 Direct `pipe_rpc` requests are limited to one UTF-8 message of 64 KiB. Each raw nested `engine_capture_options`, `camera_ctl` and `sequence_playback_ranges` value has a separate 16,384-byte limit.
-- `request_id` / `client_request_id` (`str`, ≤ 4096 B; rejects `\u0000` and malformed escapes)
+- `request_id` / `client_request_id` (`str`, ≤ 4096 B; rejects `\u0000` and malformed escapes; `request_id` is also available via `--request-id` on `start`/`record`)
+- `source_width` / `source_height` (`int`, alternative to `source_size` `"WxH"`; rejects mismatches/conflicts)
 - `ffmpeg_path` (`str`)
 - `output_width` / `output_height` set the encoded canvas without resizing the SwapChain. Set both dimensions. Zero selects automatic sizing. Parsing clamps to 0–16384, then start rejects either side above 8192 or an area above `8192 × 4320` pixels.
 - `motion_threshold` (`float`, `0.05–255.0`, default `1.2`)
@@ -309,7 +316,7 @@ Direct `pipe_rpc` requests are limited to one UTF-8 message of 64 KiB. Each raw 
 - `crash_safe_mp4` (`bool`), `hdr_white_nits` (`float`, `80–1000`, default `200`), `probe_engine_hdr` (`bool`)
 - `allow_late_queue_heuristic` / `require_proven_queue` / `disable_dxgi_witness` (`bool`)
 - `audio_max_step_lookahead` / `audio_step_progress_timeout_ms` (`int`)
-- `engine_ack_timeout_ms` / `game_tick_timeout_ms` (`int`)
+- `engine_ack_timeout_ms` / `game_tick_timeout_ms` (`int`; `engine_ack_timeout_ms` is also exposed via `--engine-ack-timeout-ms`)
 
 ---
 
@@ -318,9 +325,11 @@ Direct `pipe_rpc` requests are limited to one UTF-8 message of 64 KiB. Each raw 
 - `0` means success. `record`, `stop` and `wait` verify delivery. `status` and `probe` retain exit 0 for a returned JSON reply even when `ok=false`.
 - `1` covers validation, RPC, ownership and handshake errors. The runner also reports cleanup failures with a nonzero code.
 - `2` can mean an argparse error (usage text), a delivery failure (terminal JSON with `verification_error`) or an expired `wait` polling interval. Continue only for the same active `session_id`, `request_id` and `output_path` with a valid `starting`, `recording` or `draining` response. Do not retry a failed terminal verification.
-- **Liveness**: `service_ok`, `capture_ready`, `bridge_level`, `state` (`idle`/`starting`/`recording`/`draining`/`completed`/`failed`).
-- Canvas and encoding include `swapchain_width`, `swapchain_height`, `output_width`, `output_height`, `active_encoder`, `zero_copy_active`, `active_ring_slots`, `requested_chroma`, `effective_chroma` and `chroma_fallback_reason`.
-- **Pacing & perf**: `encoded_frames`, `dropped_frames`, `ring_skips`, `tick_delta_mismatches` (committed frames only, including degraded `tick_delta=0`), `first_tick_mismatch`, `present_hook_cost_avg_us` / `present_hook_cost_max_us` / `present_hook_cost_samples`, `orig_present_total_us` / `orig_present_max_us` / `orig_present_samples`, `split_encode_mode`/`split_reconfig_attempts`/`split_reconfig_successes`/`split_reconfig_last_status`. *(Note: `luma_mean`, `motion_mad`, and `present_hook_cost_us` are latest-frame values.)*
+- **Liveness & capabilities**: `service_ok`, `capture_ready`, `bridge_level`, `state` (`idle`/`starting`/`recording`/`draining`/`completed`/`failed`), `capabilities` (`source_size`, `monitor_routing`, `background_input_guard`, `two_stage_startup`).
+- **Source & window routing (`source` object)**: `requested`, `actual`, `client`, `phase`, `route` (`already_matched`/`secondary_monitor`/`oversized_windowed`/`unchanged`), `monitor`, `requested_monitor`, `monitor_verified`, `monitor_matched`, `dpi`, `used_popup_fallback`, `source_size_verified`, `first_source_width`/`height`, `last_source_width`/`height`, `source_size_mismatch_count`, `unexpected_scaling_count`, `first_mismatch_frame`, `restore_pending`.
+- **Unfocused / background input guard (`background_input` object)**: `active`, `active_effective`, `unfocused_guard`, `unfocused_guard_requested`, `unfocused_guard_effective`, `unfocused_guard_persistent`, `unfocused_guard_session`, `scope`, `installed`, `coverage` (`none`/`partial`), `blocked_focus_steals`, `blocked_clip_requests`, `blocked_cursor_moves`, `blocked_capture_requests`.
+- Canvas, encoding & GPU budgets include `swapchain_width`, `swapchain_height`, `output_width`, `output_height`, `active_encoder`, `zero_copy_active`, `active_ring_slots`, `requested_chroma`, `effective_chroma`, `chroma_fallback_reason`, and `gpu_capabilities` (`vram_mib`, `vram_budget_mib`, `vram_usage_mib`, `vram_tier`, `uma`, `uma_known`).
+- **Pacing & perf**: `encoded_frames`, `dropped_frames`, `ring_skips`, `tick_delta_mismatches` (committed frames only, including degraded `tick_delta=0`), `first_tick_mismatch`, `present_hook_cost_avg_us` / `present_hook_cost_max_us` / `present_hook_cost_samples`, `orig_present_total_us` / `orig_present_max_us` / `orig_present_samples`, `perf_diag` (`startup_ms`, `first_frame_gap_ms`, `first_10_max_gap_ms`, `steady_capture_fps`, `present_cpu_p50_us`/`p95`/`p99`, `ctrl_lock_wait_*`, `ring_wait_*`, `mux_queue_high_watermark`, `drain_ms`, `verify_ms`, `delivery_ms`), `split_encode_mode`/`split_reconfig_attempts`/`split_reconfig_successes`/`split_reconfig_last_status`. *(Note: `luma_mean`, `motion_mad`, and `present_hook_cost_us` are latest-frame values.)*
 - Native delivery and restore fields include `deliverable_ready`, `video_finalized`, `audio_finalized`, `host_restored`, `engine_restore_pending`, `stop_reason` and `last_error`. The host or runner adds `host_deadline_reached` and `verification_error` when applicable.
 - **Audio (`audio` object)**: `ok`, `backend` (`virtual_wasapi`, `c_abi_provider`, `process_loopback` or `video_only`), `tier`, `silent_due_to_session_mute`, `output_path`, `sidecar_path`, `last_error` (appends `; sidecar_write_failed: ...` when sidecar write fails on top of an existing error).
 

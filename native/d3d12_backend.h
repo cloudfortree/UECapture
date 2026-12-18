@@ -50,7 +50,27 @@ struct PrewarmSwapChainHint {
     uint32_t                             height            = 0;
     DXGI_FORMAT                          format            = DXGI_FORMAT_UNKNOWN;
     DXGI_COLOR_SPACE_TYPE                colorSpace        = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    bool                                 colorSpaceExplicit= false;
     bool                                 canPrewarmEncoder = false;
+};
+
+// Call-stack-scoped observation passed from OnPresent into D3D12Backend (`PERF-12`) to avoid duplicate COM unwrap/device queries.
+struct PresentObservation {
+    IDXGISwapChain*      unwrappedSwapChain = nullptr;
+    IUnknown*            scIdentity         = nullptr;
+    ID3D12Device*        device12           = nullptr;
+    DXGI_SWAP_CHAIN_DESC desc               {};
+    bool                 hasDesc            = false;
+    uint64_t             presentSequence    = 0;
+    uint64_t             observationQpcUs   = 0;
+};
+
+// Reuses already-read BackBuffer dimensions and locked resize generation (`PERF-29`) without adding any extra GetDesc/lock.
+struct EnqueueSourceFeedback {
+    uint32_t srcW               = 0;
+    uint32_t srcH               = 0;
+    uint64_t resizeGeneration   = 0;
+    bool     sourceSizeMismatch = false;
 };
 
 using FrameReadyCallback    = std::function<void(const MappedReadbackFrame&)>;
@@ -65,6 +85,8 @@ struct D3D12SessionOptions {
     bool                  needTelemetry               = false; // True when motion-trigger or idle-stop is active (`Correctness #2`)
     uint32_t              lockedWidth                 = 0;
     uint32_t              lockedHeight                = 0;
+    uint32_t              requiredSourceWidth         = 0; // Strict source-size contract (`PERF-29`): 0 = relaxed legacy behavior
+    uint32_t              requiredSourceHeight        = 0;
     int                   downscaleFactor             = 1;
     float                 hdrPaperWhiteNits           = 200.0f;
     bool                  preserveHdr10Pq             = false;
@@ -96,7 +118,29 @@ public:
     void BeginDxgiPresentWitness(ID3D12Device* dev);
     void RecordDxgiPresentQueueWitness(ID3D12CommandQueue* queue, const void* callerRetAddr);
     void EndDxgiPresentWitness(IDXGISwapChain* swapChain, ID3D12Device* dev, UINT prePresentBbIdx, uint64_t expectedGeneration, HRESULT presentHr);
+    enum class QueueProofKind : uint8_t {
+        Unproven          = 0,
+        CreationHook      = 1,
+        ResizeBuffers1    = 2,
+        DxgiPresent       = 3,
+        CadenceSoleActive = 4,
+        Ambiguous         = 5,
+    };
+    static const char* QueueProofKindName(QueueProofKind k);
+    static bool IsPrewarmProvenQueueKind(QueueProofKind k) noexcept {
+        return k == QueueProofKind::CreationHook || k == QueueProofKind::ResizeBuffers1 ||
+               k == QueueProofKind::DxgiPresent  || k == QueueProofKind::CadenceSoleActive;
+    }
+    static bool IsSubmittableQueueProofKind(QueueProofKind k, bool allowUnprovenLateQueue) noexcept {
+        if (k == QueueProofKind::CreationHook || k == QueueProofKind::ResizeBuffers1) return true;
+        return allowUnprovenLateQueue && (k == QueueProofKind::DxgiPresent || k == QueueProofKind::CadenceSoleActive);
+    }
+
     void ObservePresentForQueueProof(IDXGISwapChain* swapChain, bool syncGlobalStatus = true);
+    QueueProofKind GetQueueProofKindByIdentity(IUnknown* scIdentity) const;
+    uint64_t GetSwapChainResizeGeneration(IUnknown* scIdentity) const;
+    bool QuerySwapChainStateByIdentity(IUnknown* scIdentity, uint64_t& outGen, DXGI_COLOR_SPACE_TYPE& outCs,
+                                       bool& outCsExplicit, bool& outIsResizing) const;
     std::string GetQueueProofMode(IDXGISwapChain* swapChain = nullptr) const;
     std::string GetQueueProofModeByIdentity(IUnknown* scIdentity) const;
     static Microsoft::WRL::ComPtr<IDXGISwapChain> UnwrapSwapChain(IDXGISwapChain* sc);
@@ -105,6 +149,8 @@ public:
     bool WarmupDevice(ID3D12Device* dev, D3D12ComputePrepass& staged);
     void PublishWarmup(ID3D12Device* dev, D3D12ComputePrepass& staged);
     bool BeginSession(const D3D12SessionOptions& opts, const PrewarmSwapChainHint* prewarmHint, HANDLE sessionStopEvt);
+    bool PrepareZeroCopyEncoder(const PrewarmSwapChainHint& prewarmHint);
+    void ResetPrewarmedZeroCopyIfIdle();
     bool EndSession(bool trimIdleVramPool = true);
 
     bool        IsUsingZeroCopy() const { return m_zeroCopyActive.load(std::memory_order_acquire); }
@@ -128,15 +174,17 @@ public:
     uint64_t    GetZeroCopyCompressedBytes() const { return m_nvZeroCopy.GetCompressedBytes(); }
 
     bool EnqueuePresentCopy(
-        IDXGISwapChain* swapChain,
-        uint64_t        frameIndex,
-        int64_t         captureQpcUs,
-        bool            strictNoDrop,
-        HANDLE          workerWakeEvt,
-        uint64_t&       outCopySubmitUs,
-        bool&           outWarmupPending,
-        char*           errBuf,
-        size_t          errCap);
+        IDXGISwapChain*           swapChain,
+        uint64_t                  frameIndex,
+        int64_t                   captureQpcUs,
+        bool                      strictNoDrop,
+        HANDLE                    workerWakeEvt,
+        uint64_t&                 outCopySubmitUs,
+        bool&                     outWarmupPending,
+        char*                     errBuf,
+        size_t                    errCap,
+        const PresentObservation* obs = nullptr,
+        EnqueueSourceFeedback*    outSourceFeedback = nullptr);
 
     bool HarvestCompletedFrames(
         bool                         flushAll,
@@ -156,10 +204,15 @@ public:
     bool HasCapabilities() const { return m_hasCaps.load(std::memory_order_acquire); }
     bool ProbeCapabilitiesFromSwapChain(IDXGISwapChain* sc);
     uint64_t GetRingSkips() const { return m_ringSkips.load(std::memory_order_relaxed); }
+    uint64_t GetRingWaitTotalUs() const { return m_ringWaitSumUs.load(std::memory_order_relaxed); }
+    uint64_t GetRingWaitMaxUs() const { return m_ringWaitMaxUs.load(std::memory_order_relaxed); }
+    uint32_t GetZeroCopyMuxQueueHighWatermark() const { return m_nvZeroCopy.GetMuxQueueHighWatermark(); }
     HRESULT  GetLastDeviceRemovedReason() const { return m_deviceRemovedHr.load(std::memory_order_relaxed); }
+    std::string GetLastHarvestError() const;
 
 private:
     bool m_harvestFailed = false;
+    std::string m_lastHarvestError;
     struct RetiredObject {
         IUnknown*    obj      = nullptr;
         ID3D12Fence* fence    = nullptr;
@@ -208,15 +261,6 @@ private:
         bool                       handedToEncoder    = false;
     };
 
-    enum class QueueProofKind : uint8_t {
-        Unproven          = 0,
-        CreationHook      = 1,
-        ResizeBuffers1    = 2,
-        DxgiPresent       = 3,
-        CadenceSoleActive = 4,
-        Ambiguous         = 5,
-    };
-
     struct SwapQueueEntry {
         IUnknown*             scIdentity          = nullptr;
         IUnknown*             devIdentity         = nullptr;
@@ -245,7 +289,6 @@ private:
 
     QueueProofKind EffectiveProofKindLocked(const SwapQueueEntry& e, bool disableDxgiWitness) const;
     void           SyncLastQueueProofMode(QueueProofKind k);
-    static const char* QueueProofKindName(QueueProofKind k);
 
     SwapQueueEntry* FindOrCreateEntryLocked(IDXGISwapChain* sc, IUnknown* deviceIdentity);
     uint64_t m_swapGeneration = 0;
@@ -339,6 +382,7 @@ private:
     std::string            m_zeroCopySummary;
     std::string            m_zeroCopyFallbackReason;
     std::string            m_lastQueueProofMode = "unproven";
+    std::atomic<uint8_t>   m_lastQueueProofKind{ 0 };
     std::atomic<uintptr_t> m_dxgiModBase{ 0 };
     std::atomic<uintptr_t> m_dxgiModEnd{ 0 };
     std::atomic<bool>      m_queueSignalHookActive{ false };
@@ -362,6 +406,7 @@ private:
     bool                   m_readbackCanvasLocked = false;
     bool                   m_readbackUseSemiPlanar= false;
     bool                   m_readbackSemiIs10Bit  = false;
+    bool                   m_readbackVramZeroMode = false;
     bool                   m_readbackHdr10Pq      = false;
     uint32_t               m_lockedReadbackW      = 0;
     uint32_t               m_lockedReadbackH      = 0;
@@ -376,6 +421,8 @@ private:
     bool                   m_zcHasPrev         = false;
 
     std::atomic<uint64_t>  m_ringSkips{ 0 };
+    std::atomic<uint64_t>  m_ringWaitSumUs{ 0 };
+    std::atomic<uint64_t>  m_ringWaitMaxUs{ 0 };
     std::atomic<HRESULT>   m_deviceRemovedHr{ S_OK };
 };
 

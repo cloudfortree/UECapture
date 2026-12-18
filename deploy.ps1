@@ -229,12 +229,45 @@ if (Test-Path -LiteralPath $TxnMarkerTmp)     { Remove-Item -LiteralPath $TxnMar
 #      - "committed": live directory & mods.txt already succeeded, interrupted only during post-commit cleanup ->
 #                     finish deleting stale backups FIRST and delete $TxnMarker VERY LAST!
 #    All recovery failures call Fail-Transaction (ALWAYS fatal, NEVER bypassed by -Force!).
-$HasTxn   = Test-Path -LiteralPath $TxnMarker
-$TxnState = ""
+function Get-FileSha256Hex {
+    param([string]$FilePath)
+    $shaAlg = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [System.IO.File]::OpenRead($FilePath)
+        try { return [System.BitConverter]::ToString($shaAlg.ComputeHash($fs)).Replace("-", "").ToUpperInvariant() }
+        finally { $fs.Dispose() }
+    } finally { $shaAlg.Dispose() }
+}
+
+$HasTxn          = Test-Path -LiteralPath $TxnMarker
+$TxnState        = ""
+$TxnPreExisted   = $null
+$TxnTargetDllSha = ""
+$TxnStagedFiles  = $null
 if ($HasTxn) {
     try {
         $rawTxn = Invoke-TransientFsRetry { [System.IO.File]::ReadAllText($TxnMarker, [System.Text.Encoding]::UTF8) }
-        $TxnState = if ($null -eq $rawTxn) { "" } else { $rawTxn.Trim() }
+        $trimmedTxn = if ($null -eq $rawTxn) { "" } else { $rawTxn.Trim() }
+        if ($trimmedTxn.StartsWith("{")) {
+            $parsedTxn = $trimmedTxn | ConvertFrom-Json -ErrorAction Stop
+            $TxnState = if ($null -ne $parsedTxn.stage) { ([string]$parsedTxn.stage).Trim() } else { "" }
+            if ($null -ne $parsedTxn.preExisted) {
+                $TxnPreExisted = [bool]$parsedTxn.preExisted
+            }
+            if ($null -ne $parsedTxn.targetDllSha) {
+                $TxnTargetDllSha = ([string]$parsedTxn.targetDllSha).Trim().ToUpperInvariant()
+            }
+            if ($null -ne $parsedTxn.stagedFiles) {
+                $TxnStagedFiles = @{}
+                foreach ($prop in $parsedTxn.stagedFiles.PSObject.Properties) {
+                    $normKey = ([string]$prop.Name).TrimStart('\', '/').Replace('/', '\').ToLowerInvariant()
+                    $TxnStagedFiles[$normKey] = ([string]$prop.Value).Trim().ToUpperInvariant()
+                }
+            }
+        } else {
+            # Legacy plain-text marker ("commit" / "committing" / "commit_v2" / "committed"): preExisted unknown ($null).
+            $TxnState = $trimmedTxn
+        }
     } catch {
         Fail-Transaction "unable to read existing transaction marker '$TxnMarker' ($($_.Exception.Message)); preserving backups"
     }
@@ -254,13 +287,45 @@ if ($IsCommittedCleanup) {
     $NeedDirRecovery     = $HasTxn -or ((-not (Test-Path -LiteralPath $DstMod)) -and (Test-Path -LiteralPath $BackupMod))
     $NeedModsTxtRecovery = ($HasTxn -and (Test-Path -LiteralPath $ModsTxtBackup)) -or ((-not (Test-Path -LiteralPath $ModsTxt)) -and (Test-Path -LiteralPath $ModsTxtBackup))
     if ($NeedDirRecovery -or $NeedModsTxtRecovery) {
-        Write-Warning "[UECapture] Detected interrupted previous deployment; recovering original backup before upgrading."
+        Write-Warning "[UECapture] Detected interrupted previous deployment; recovering original state before upgrading."
         try {
             if ($NeedDirRecovery -and (Test-Path -LiteralPath $BackupMod)) {
                 if (Test-Path -LiteralPath $DstMod) {
                     Remove-Item -LiteralPath $DstMod -Recurse -Force -ErrorAction Stop
                 }
                 [System.IO.Directory]::Move($BackupMod, $DstMod)
+            } elseif ($NeedDirRecovery -and ($TxnPreExisted -eq $false) -and ($TxnState -eq "committing") -and (Test-Path -LiteralPath $DstMod) -and (-not (Test-Path -LiteralPath $BackupMod))) {
+                # F-P2-25: Fresh install interrupted after promoting staging dir and before committing.
+                # NEVER recursively delete `$DstMod` unless EVERY file inside is cryptographically proven to belong
+                # to the interrupted transaction (`stagedFiles` / `targetDllSha`); preserve any externally added user
+                # files or replaced DLLs and fail closed on ownership conflict!
+                $ownedMap = @{}
+                if ($null -ne $TxnStagedFiles -and $TxnStagedFiles.Count -gt 0) {
+                    $ownedMap = $TxnStagedFiles
+                } elseif ($TxnTargetDllSha -match '^[0-9A-F]{64}$') {
+                    $ownedMap["dlls\main.dll"] = $TxnTargetDllSha
+                } else {
+                    throw "fresh-install recovery cannot prove directory ownership (missing stagedFiles/targetDllSha in transaction marker)"
+                }
+                $liveFiles = @(Get-ChildItem -LiteralPath $DstMod -Recurse -File -Force -ErrorAction Stop)
+                $conflicts = New-Object System.Collections.Generic.List[string]
+                foreach ($lf in $liveFiles) {
+                    $relPath = $lf.FullName.Substring($DstMod.Length).TrimStart('\', '/').Replace('/', '\')
+                    $relKey  = $relPath.ToLowerInvariant()
+                    if (-not $ownedMap.ContainsKey($relKey)) {
+                        $conflicts.Add("unowned:$relPath")
+                        continue
+                    }
+                    $expectedSha = $ownedMap[$relKey]
+                    $actualSha   = Get-FileSha256Hex $lf.FullName
+                    if (($expectedSha -notmatch '^[0-9A-F]{64}$') -or ($actualSha -ne $expectedSha)) {
+                        $conflicts.Add("modified:$relPath")
+                    }
+                }
+                if ($conflicts.Count -gt 0) {
+                    throw ("fresh-install recovery conflict: preserving '$DstMod' because directory contains external or modified files (" + ($conflicts -join ", ") + ")")
+                }
+                Remove-Item -LiteralPath $DstMod -Recurse -Force -ErrorAction Stop
             }
             if ($NeedModsTxtRecovery -and (Test-Path -LiteralPath $ModsTxtBackup)) {
                 if (Test-Path -LiteralPath $ModsTxt) {
@@ -299,7 +364,11 @@ try {
 
     # Preserve any unrelated user files from an existing UECapture directory while strictly excluding legacy Lua/bin artifacts.
     if (Test-Path -LiteralPath $DstMod) {
-        $existingFiles = Get-ChildItem -LiteralPath $DstMod -Recurse -File -Force -ErrorAction SilentlyContinue
+        try {
+            $existingFiles = Get-ChildItem -LiteralPath $DstMod -Recurse -File -Force -ErrorAction Stop
+        } catch {
+            Fail-Transaction "failed to enumerate existing user files in '$DstMod' ($($_.Exception.Message)); aborting deployment without replacing directory"
+        }
         foreach ($ef in $existingFiles) {
             $rel = $ef.FullName.Substring($DstMod.Length).TrimStart('\', '/')
             $skip = $false
@@ -354,10 +423,24 @@ try {
             [System.IO.File]::Move($ModsTxtBackupTmp, $ModsTxtBackup)
             $backedUpModsTxt = $true
         }
-        [System.IO.File]::WriteAllText($TxnMarkerTmp, "committing", [System.Text.UTF8Encoding]::new($false))
+        $dstPreExisted = Test-Path -LiteralPath $DstMod
+        $targetDllSha = Get-FileSha256Hex $SrcDll
+        $stagedManifest = @{}
+        foreach ($sf in (Get-ChildItem -LiteralPath $StagingMod -Recurse -File -Force -ErrorAction Stop)) {
+            $sRel = $sf.FullName.Substring($StagingMod.Length).TrimStart('\', '/').Replace('/', '\')
+            $stagedManifest[$sRel] = Get-FileSha256Hex $sf.FullName
+        }
+        $committingJson = (@{
+            stage        = "committing"
+            preExisted   = [bool]$dstPreExisted
+            targetDllSha = $targetDllSha
+            hadModsTxt   = [bool]$hasModsTxt
+            stagedFiles  = $stagedManifest
+        } | ConvertTo-Json -Compress -Depth 4)
+        [System.IO.File]::WriteAllText($TxnMarkerTmp, $committingJson, [System.Text.UTF8Encoding]::new($false))
         [System.IO.File]::Move($TxnMarkerTmp, $TxnMarker)
 
-        if (Test-Path -LiteralPath $DstMod) {
+        if ($dstPreExisted) {
             [System.IO.Directory]::Move($DstMod, $BackupMod)
             $movedOldToBackup = $true
         }
@@ -368,9 +451,16 @@ try {
             [System.IO.File]::Replace($ModsTxtStaging, $ModsTxt, [NullString]::Value, $true)
         }
 
+        $committedJson = (@{
+            stage        = "committed"
+            preExisted   = [bool]$dstPreExisted
+            targetDllSha = $targetDllSha
+            hadModsTxt   = [bool]$hasModsTxt
+            stagedFiles  = $stagedManifest
+        } | ConvertTo-Json -Compress -Depth 4)
         Invoke-TransientFsRetry {
             if (-not (Test-Path -LiteralPath $TxnMarkerTmp)) {
-                [System.IO.File]::WriteAllText($TxnMarkerTmp, "committed", [System.Text.UTF8Encoding]::new($false))
+                [System.IO.File]::WriteAllText($TxnMarkerTmp, $committedJson, [System.Text.UTF8Encoding]::new($false))
             }
             if (Test-Path -LiteralPath $TxnMarker) {
                 [System.IO.File]::Replace($TxnMarkerTmp, $TxnMarker, [NullString]::Value, $true)

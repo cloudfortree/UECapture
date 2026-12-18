@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <new>
 
 using Microsoft::WRL::ComPtr;
 
@@ -260,11 +261,42 @@ ID3D11ShaderResourceView* D3D11Backend::PrepareSourceSrvLocked(
     UINT            srcBindFlags)
 {
     if (!m_device || !m_ctx || !copySource) return nullptr;
+    D3D11_SHADER_RESOURCE_VIEW_DESC svd{};
+    svd.Format                    = cleanFmt;
+    svd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+    svd.Texture2D.MostDetailedMip = 0;
+    svd.Texture2D.MipLevels       = 1;
+
+    // Cached plugin-owned SRV fast paths (`PERF-04`): avoid per-frame CreateShaderResourceView on stable plugin textures
+    // while keeping host game BackBuffer SRVs strictly short-lived.
+    if (copySource == m_msaaResolve && m_msaaResolve && m_resolveFmt == cleanFmt) {
+        if (!m_msaaResolveSrv) {
+            if (FAILED(m_device->CreateShaderResourceView(m_msaaResolve, &svd, &m_msaaResolveSrv))) {
+                return nullptr;
+            }
+        }
+        m_msaaResolveSrv->AddRef();
+        return m_msaaResolveSrv;
+    }
+    for (uint32_t i = 0; i < NvEncD3D12ZeroCopy::kMaxZeroCopySlots; ++i) {
+        ZeroCopySlot11& zs = m_zcSlots[i];
+        if (copySource == zs.tex && zs.tex && zs.format == cleanFmt) {
+            if (!zs.srv) {
+                if (FAILED(m_device->CreateShaderResourceView(zs.tex, &svd, &zs.srv))) {
+                    return nullptr;
+                }
+            }
+            zs.srv->AddRef();
+            return zs.srv;
+        }
+    }
+
     ID3D11Resource* srvRes = copySource;
     if ((srcBindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) {
         if (!m_srcSrvScratch || m_srcSrvW != w || m_srcSrvH != h || m_srcSrvFmt != cleanFmt) {
             if (!CanAllocateCaptureTexture(m_caps.adapterLuid, uint64_t(w) * h * simd::BytesPerPixel(cleanFmt))) return nullptr;
-            if (m_srcSrvScratch) { m_srcSrvScratch->Release(); m_srcSrvScratch = nullptr; }
+            if (m_srcSrvScratchSrv) { m_srcSrvScratchSrv->Release(); m_srcSrvScratchSrv = nullptr; }
+            if (m_srcSrvScratch)    { m_srcSrvScratch->Release();    m_srcSrvScratch    = nullptr; }
             D3D11_TEXTURE2D_DESC sd{};
             sd.Width      = w;
             sd.Height     = h;
@@ -282,14 +314,15 @@ ID3D11ShaderResourceView* D3D11Backend::PrepareSourceSrvLocked(
             m_srcSrvFmt = cleanFmt;
         }
         m_ctx->CopyResource(m_srcSrvScratch, copySource);
-        srvRes = m_srcSrvScratch;
+        if (!m_srcSrvScratchSrv) {
+            if (FAILED(m_device->CreateShaderResourceView(m_srcSrvScratch, &svd, &m_srcSrvScratchSrv))) {
+                return nullptr;
+            }
+        }
+        m_srcSrvScratchSrv->AddRef();
+        return m_srcSrvScratchSrv;
     }
 
-    D3D11_SHADER_RESOURCE_VIEW_DESC svd{};
-    svd.Format                    = cleanFmt;
-    svd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
-    svd.Texture2D.MostDetailedMip = 0;
-    svd.Texture2D.MipLevels       = 1;
     ID3D11ShaderResourceView* srv = nullptr;
     if (FAILED(m_device->CreateShaderResourceView(srvRes, &svd, &srv))) {
         return nullptr;
@@ -488,11 +521,14 @@ bool D3D11Backend::BeginSession(
     m_sessOpts       = opts;
     m_sessionStopEvt = sessionStopEvt;
     m_harvestFailed = false;
+    m_lastHarvestError.clear();
     m_sessionArmed   = true;
     m_zeroCopyActive.store(false, std::memory_order_release);
     m_zcAttempted    = false;
     m_zcIsHdr10Pq    = false;
     m_zcHasPrev      = false;
+    m_ringWaitSumUs.store(0, std::memory_order_relaxed);
+    m_ringWaitMaxUs.store(0, std::memory_order_relaxed);
     m_zcWrite = m_zcRead = m_zcInFlight = 0;
     m_ringSkips.store(0, std::memory_order_relaxed);
     m_deviceRemovedHr.store(S_OK, std::memory_order_relaxed);
@@ -520,15 +556,22 @@ bool D3D11Backend::BeginSession(
     }
 
     AcquireSRWLockExclusive(&m_cpuLock);
-    for (uint32_t i = 0; i < kCpuQueueSlots; ++i) m_cpuRing[i].ready = false;
+    m_activeCpuSlots = opts.nvCfg.lowVram ? std::min<uint32_t>(kCpuQueueSlots, 4u) : kCpuQueueSlots;
+    for (uint32_t i = 0; i < kCpuQueueSlots; ++i) {
+        m_cpuRing[i].ready = false;
+        m_cpuRing[i].validBytes = 0;
+        if (i >= m_activeCpuSlots && !m_cpuRing[i].bytes.empty()) {
+            std::vector<uint8_t>().swap(m_cpuRing[i].bytes);
+        }
+    }
     m_cpuWrite = m_cpuRead = m_cpuReady = 0;
     ReleaseSRWLockExclusive(&m_cpuLock);
 
     // Safe pre-warm using refcounted `ID3D11Device` snapshot (`Safety #6` + `Perf #B`: eliminates Frame-0 Present stall!)
     if (prewarmHint && prewarmHint->dev11 && prewarmHint->width >= 64 && prewarmHint->height >= 64) {
-        m_colorSpace = (opts.sourceColorSpaceOverride != static_cast<DXGI_COLOR_SPACE_TYPE>(-1))
-                           ? opts.sourceColorSpaceOverride
-                           : prewarmHint->colorSpace;
+        m_colorSpace = ResolveEffectiveSourceColorSpace(
+            opts.sourceColorSpaceOverride, opts.engineDetectedColorSpace,
+            prewarmHint->colorSpace, prewarmHint->colorSpaceExplicit);
         if (EnsureDeviceLocked(prewarmHint->dev11.Get(), nullptr) &&
             opts.allowEagerPrewarm && prewarmHint->canPrewarmEncoder)
         {
@@ -549,6 +592,71 @@ bool D3D11Backend::BeginSession(
     return true;
 }
 
+bool D3D11Backend::PrepareZeroCopyEncoder(const PrewarmSwapChainHint& prewarmHint) {
+    if (!prewarmHint.dev11 || prewarmHint.width < 64 || prewarmHint.height < 64 ||
+        !prewarmHint.canPrewarmEncoder)
+    {
+        return false;
+    }
+    const DXGI_FORMAT cleanHintFmt = TypelessToUnorm11(prewarmHint.format);
+    if (!simd::IsSupportedBackBufferFormat(cleanHintFmt)) return false;
+
+    AcquireSRWLockExclusive(&m_d11Lock);
+    if (!m_sessionArmed || m_zcAttempted || !m_sessOpts.wantZeroCopy) {
+        const bool already = m_zeroCopyActive.load(std::memory_order_acquire);
+        ReleaseSRWLockExclusive(&m_d11Lock);
+        return already;
+    }
+    if (m_sessOpts.requiredSourceWidth > 0 && m_sessOpts.requiredSourceHeight > 0 &&
+        (prewarmHint.width != m_sessOpts.requiredSourceWidth || prewarmHint.height != m_sessOpts.requiredSourceHeight))
+    {
+        ReleaseSRWLockExclusive(&m_d11Lock);
+        return false;
+    }
+    m_colorSpace = ResolveEffectiveSourceColorSpace(
+        m_sessOpts.sourceColorSpaceOverride, m_sessOpts.engineDetectedColorSpace,
+        prewarmHint.colorSpace, prewarmHint.colorSpaceExplicit);
+    bool ok = false;
+    if (EnsureDeviceLocked(prewarmHint.dev11.Get(), nullptr)) {
+        RuntimeGpuCapabilities curCaps = GetCapabilities();
+        const size_t hintBytes = static_cast<size_t>(prewarmHint.width) * prewarmHint.height * simd::BytesPerPixel(cleanHintFmt);
+        m_activeStagingSlots = std::clamp<uint32_t>(
+            ComputeBudgetAwareRingSlots(curCaps, hintBytes, false, m_sessOpts.nvCfg.lowVram), 4u, kStagingSlots);
+        ok = EnsureZeroCopyStartedLocked(prewarmHint.width, prewarmHint.height, cleanHintFmt, m_colorSpace);
+    }
+    ReleaseSRWLockExclusive(&m_d11Lock);
+    return ok;
+}
+
+void D3D11Backend::ResetPrewarmedZeroCopyIfIdle() {
+    AcquireSRWLockExclusive(&m_d11Lock);
+    if (!m_sessionArmed || m_zcInFlight > 0) {
+        ReleaseSRWLockExclusive(&m_d11Lock);
+        return;
+    }
+    const bool wasZc = m_zeroCopyActive.exchange(false, std::memory_order_acq_rel);
+    m_zcAttempted = false;
+    m_zcIsHdr10Pq = false;
+    m_zcWidth     = 0;
+    m_zcHeight    = 0;
+    m_zcFormat    = DXGI_FORMAT_UNKNOWN;
+    ReleaseSRWLockExclusive(&m_d11Lock);
+    if (wasZc) {
+        m_nvZeroCopy.Stop(2000);
+    }
+    AcquireSRWLockExclusive(&m_metaLock);
+    m_zcSummary.clear();
+    m_zcFallbackReason.clear();
+    ReleaseSRWLockExclusive(&m_metaLock);
+}
+
+bool D3D11Backend::IsResizing() const {
+    AcquireSRWLockShared(&m_d11Lock);
+    const bool r = (m_resizeDepth > 0);
+    ReleaseSRWLockShared(&m_d11Lock);
+    return r;
+}
+
 void D3D11Backend::CompleteZeroCopySlot(uint32_t slotIdx, uint64_t expectedGen, uint64_t relFv, bool quarantine) {
     AcquireSRWLockExclusive(&m_d11Lock);
     if (slotIdx < NvEncD3D12ZeroCopy::kMaxZeroCopySlots) {
@@ -557,6 +665,10 @@ void D3D11Backend::CompleteZeroCopySlot(uint32_t slotIdx, uint64_t expectedGen, 
             if (quarantine) {
                 if (!s.quarantined) {
                     s.quarantined = true;
+                    if (s.srv) {
+                        s.srv->Release();
+                        s.srv = nullptr;
+                    }
                     if (s.tex) {
                         m_quarantinedLeaks.push_back(s.tex);
                         s.tex = nullptr;
@@ -628,7 +740,7 @@ bool D3D11Backend::EnsureZeroCopyStartedLocked(
         targetW = (targetW / 2u) & ~1u;
         targetH = (targetH / 2u) & ~1u;
     }
-    if (m_sessOpts.lockedWidth >= 128 && m_sessOpts.lockedHeight >= 128) {
+    if (m_sessOpts.lockedWidth >= 64 && m_sessOpts.lockedHeight >= 64) {
         targetW = m_sessOpts.lockedWidth & ~1u;
         targetH = m_sessOpts.lockedHeight & ~1u;
     }
@@ -692,6 +804,7 @@ bool D3D11Backend::EnsureZeroCopyStartedLocked(
         ZeroCopySlot11& zs = m_zcSlots[i];
         zs.quarantined = false;
         if (!zs.tex || zs.width != targetW || zs.height != targetH || zs.format != vramFmt) {
+            if (zs.srv) { zs.srv->Release(); zs.srv = nullptr; }
             if (zs.tex) {
                 if (CheckFence11Done(m_device, m_zcRelFence, zs.releaseTargetFv, m_deviceRemovedHr)) {
                     zs.tex->Release();
@@ -783,7 +896,8 @@ uint32_t D3D11Backend::HarvestStagingBatchLocked(bool drainReadyWithoutLag, uint
         }
 
         AcquireSRWLockExclusive(&m_cpuLock);
-        const bool cpuFull = (m_cpuReady >= kCpuQueueSlots);
+        const uint32_t cpuCap = m_activeCpuSlots ? m_activeCpuSlots : kCpuQueueSlots;
+        const bool cpuFull = (m_cpuReady >= cpuCap);
         ReleaseSRWLockExclusive(&m_cpuLock);
         if (cpuFull) {
             // NEVER wait on `m_cpuSpaceEvt` inside `HarvestStagingBatchLocked` — caller `ConsumeFrames` immediately
@@ -802,9 +916,58 @@ uint32_t D3D11Backend::HarvestStagingBatchLocked(bool drainReadyWithoutLag, uint
             const size_t   totalBytes = static_cast<size_t>(tightPitch) * rs.height;
 
             AcquireSRWLockExclusive(&m_cpuLock);
-            CpuFrameSlot& cs = m_cpuRing[m_cpuWrite];
-            if (cs.bytes.size() < totalBytes) cs.bytes.resize(totalBytes);
+            const uint32_t writeIdx = m_cpuWrite;
+            const uint32_t cpuCapNow = m_activeCpuSlots ? m_activeCpuSlots : kCpuQueueSlots;
+            CpuFrameSlot& cs = m_cpuRing[writeIdx];
+            const size_t curSize = cs.bytes.size();
+            const size_t curCap  = cs.bytes.capacity();
             ReleaseSRWLockExclusive(&m_cpuLock);
+
+            bool allocOk = true;
+            if (curSize < totalBytes) {
+                const uint64_t deltaBytes = (totalBytes > curCap) ? static_cast<uint64_t>(totalBytes - curCap) : 0ULL;
+                SystemMemorySnapshot memSnap{};
+                if (deltaBytes > 0 &&
+                    !CanAllocateReadbackBuffer(m_caps.adapterLuid, m_caps.isUmaArchitecture, deltaBytes, &memSnap))
+                {
+                    allocOk = false;
+                    char msg[256]{};
+                    const unsigned long long reqMib = static_cast<unsigned long long>((deltaBytes + (1024ULL * 1024ULL - 1ULL)) >> 20);
+                    if (m_caps.isUmaArchitecture || !memSnap.valid) {
+                        std::snprintf(msg, sizeof(msg), "D3D11 CPU readback buffer (%llu MiB) exceeds available %s budget",
+                                      reqMib, m_caps.isUmaArchitecture ? "UMA VRAM" : "system commit");
+                    } else {
+                        std::snprintf(msg, sizeof(msg),
+                                      "D3D11 CPU readback buffer (%llu MiB) exceeds available system commit budget (availPhys=%llu MiB, availCommit=%llu/%llu MiB)",
+                                      reqMib,
+                                      static_cast<unsigned long long>(memSnap.availPhysBytes >> 20),
+                                      static_cast<unsigned long long>(memSnap.availCommitBytes >> 20),
+                                      static_cast<unsigned long long>(memSnap.totalCommitBytes >> 20));
+                    }
+                    if (m_lastHarvestError.empty()) m_lastHarvestError = msg;
+                } else {
+                    try {
+                        cs.bytes.resize(totalBytes);
+                    } catch (const std::bad_alloc&) {
+                        allocOk = false;
+                        if (m_lastHarvestError.empty()) {
+                            const unsigned long long reqMib = static_cast<unsigned long long>((totalBytes + (1024ULL * 1024ULL - 1ULL)) >> 20);
+                            char msg[160]{};
+                            std::snprintf(msg, sizeof(msg), "D3D11 CPU readback buffer (%llu MiB) allocation failed (std::bad_alloc)", reqMib);
+                            m_lastHarvestError = msg;
+                        }
+                    }
+                }
+            }
+
+            if (!allocOk) {
+                m_ctx->Unmap(rs.tex, 0);
+                m_harvestFailed = true;
+                rs.queued = false;
+                m_stRead  = (m_stRead + 1) % m_activeStagingSlots;
+                --m_stQueued;
+                break;
+            }
 
             simd::StreamCopyRowsUSWC(
                 cs.bytes.data(),
@@ -826,7 +989,7 @@ uint32_t D3D11Backend::HarvestStagingBatchLocked(bool drainReadyWithoutLag, uint
             cs.frameIndex = rs.frameIndex;
             cs.captureQpcUs      = rs.captureQpcUs;
             cs.ready      = true;
-            m_cpuWrite    = (m_cpuWrite + 1) % kCpuQueueSlots;
+            m_cpuWrite    = (writeIdx + 1) % cpuCapNow;
             ++m_cpuReady;
             ReleaseSRWLockExclusive(&m_cpuLock);
             ++harvested;
@@ -841,16 +1004,25 @@ uint32_t D3D11Backend::HarvestStagingBatchLocked(bool drainReadyWithoutLag, uint
     return harvested;
 }
 
+uint64_t D3D11Backend::GetResizeGeneration() const {
+    AcquireSRWLockShared(&m_d11Lock);
+    const uint64_t gen = m_resizeGen;
+    ReleaseSRWLockShared(&m_d11Lock);
+    return gen;
+}
+
 bool D3D11Backend::EnqueuePresentAndHarvestLagged(
-    IDXGISwapChain* swapChain,
-    uint64_t        frameIndex,
-    int64_t         captureQpcUs,
-    bool            strictNoDrop,
-    HANDLE          workerWakeEvt,
-    uint64_t&       outPresentWorkUs,
-    char*           errBuf,
-    size_t          errCap)
+    IDXGISwapChain*        swapChain,
+    uint64_t               frameIndex,
+    int64_t                captureQpcUs,
+    bool                   strictNoDrop,
+    HANDLE                 workerWakeEvt,
+    uint64_t&              outPresentWorkUs,
+    char*                  errBuf,
+    size_t                 errCap,
+    EnqueueSourceFeedback* outSourceFeedback)
 {
+    if (outSourceFeedback) *outSourceFeedback = EnqueueSourceFeedback{};
     uint64_t t0 = QpcUs11();
     ComPtr<ID3D11Device> dev;
     if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(dev.GetAddressOf()))) || !dev) {
@@ -875,13 +1047,11 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
     DXGI_COLOR_SPACE_TYPE explicitCs = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     UINT csBytes = sizeof(explicitCs);
     const bool hasExplicitCs = SUCCEEDED(swapChain->GetPrivateData(captureColorSpaceId, &csBytes, &explicitCs)) && csBytes == sizeof(explicitCs);
-    m_colorSpace = (m_sessOpts.sourceColorSpaceOverride != static_cast<DXGI_COLOR_SPACE_TYPE>(-1))
-                       ? m_sessOpts.sourceColorSpaceOverride
-                       : (hasExplicitCs
-                           ? explicitCs
-                           : (m_sessOpts.engineDetectedColorSpace != static_cast<DXGI_COLOR_SPACE_TYPE>(-1)
-                               ? m_sessOpts.engineDetectedColorSpace
-                               : GetSwapChainColorSpace(swapChain)));
+    m_colorSpace = ResolveEffectiveSourceColorSpace(
+        m_sessOpts.sourceColorSpaceOverride,
+        m_sessOpts.engineDetectedColorSpace,
+        hasExplicitCs ? explicitCs : GetSwapChainColorSpace(swapChain),
+        hasExplicitCs);
     const uint64_t startResizeGen = m_resizeGen;
 
     // ComPtr-managed `backBuffer` (`Safety #2`: `backBuffer.Reset()` guarantees zero double-Release on wait/abort!)
@@ -900,6 +1070,33 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
         backBuffer.Reset();
         ReleaseSRWLockExclusive(&m_d11Lock);
         if (errBuf && errCap) std::snprintf(errBuf, errCap, "Unsupported D3D11 BackBuffer format %d", static_cast<int>(bbDesc.Format));
+        return false;
+    }
+
+    // Strict source-size contract (`PERF-29`): reuse already-read `bbDesc` & locked `m_resizeGen` (zero extra GetDesc/lock),
+    // failing closed BEFORE Zero-Copy CS scaling or Staging readback!
+    auto checkStrictSourceSizeLocked = [&](uint32_t actualW, uint32_t actualH) -> bool {
+        if (outSourceFeedback) {
+            outSourceFeedback->srcW = actualW;
+            outSourceFeedback->srcH = actualH;
+            outSourceFeedback->resizeGeneration = m_resizeGen;
+            outSourceFeedback->sourceSizeMismatch = false;
+        }
+        if (m_sessOpts.requiredSourceWidth > 0 && m_sessOpts.requiredSourceHeight > 0 &&
+            (actualW != m_sessOpts.requiredSourceWidth || actualH != m_sessOpts.requiredSourceHeight))
+        {
+            if (outSourceFeedback) outSourceFeedback->sourceSizeMismatch = true;
+            if (errBuf && errCap) {
+                std::snprintf(errBuf, errCap, "source_size_mismatch: expected %ux%u, got %ux%u",
+                    m_sessOpts.requiredSourceWidth, m_sessOpts.requiredSourceHeight, actualW, actualH);
+            }
+            return false;
+        }
+        return true;
+    };
+    if (!checkStrictSourceSizeLocked(bbDesc.Width, bbDesc.Height)) {
+        backBuffer.Reset();
+        ReleaseSRWLockExclusive(&m_d11Lock);
         return false;
     }
 
@@ -922,6 +1119,7 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
                 return false;
             }
             const uint64_t savedGen = m_sessionGen;
+            const uint64_t ringWaitStartUs = QpcUs11();
             const auto spaceDeadline = GetTickCount64() + 15000;
             while (GetTickCount64() < spaceDeadline && m_sessionArmed && m_sessionGen == savedGen && targetSlotBusyLocked()) {
                 if (m_sessionStopEvt && WaitForSingleObject(m_sessionStopEvt, 0) == WAIT_OBJECT_0) {
@@ -938,6 +1136,13 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
                     WaitForSingleObject(m_slotFreeEvt, 10);
                 }
                 AcquireSRWLockExclusive(&m_d11Lock);
+            }
+            {
+                const uint64_t waitEndUs = QpcUs11();
+                const uint64_t waitedUs = (waitEndUs >= ringWaitStartUs) ? (waitEndUs - ringWaitStartUs) : 0;
+                m_ringWaitSumUs.fetch_add(waitedUs, std::memory_order_relaxed);
+                uint64_t prevMax = m_ringWaitMaxUs.load(std::memory_order_relaxed);
+                while (waitedUs > prevMax && !m_ringWaitMaxUs.compare_exchange_weak(prevMax, waitedUs, std::memory_order_relaxed)) {}
             }
             const bool stoppedZcWait = !m_sessionArmed || m_sessionGen != savedGen ||
                                        (m_sessionStopEvt && WaitForSingleObject(m_sessionStopEvt, 0) == WAIT_OBJECT_0);
@@ -958,7 +1163,9 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
             }
             backBuffer->GetDesc(&bbDesc);
             cleanFmt = TypelessToUnorm11(bbDesc.Format);
-            if (!simd::IsSupportedBackBufferFormat(cleanFmt) || bbDesc.Width < 2 || bbDesc.Height < 2) {
+            if (!simd::IsSupportedBackBufferFormat(cleanFmt) || bbDesc.Width < 2 || bbDesc.Height < 2 ||
+                !checkStrictSourceSizeLocked(bbDesc.Width, bbDesc.Height))
+            {
                 backBuffer.Reset();
                 ReleaseSRWLockExclusive(&m_d11Lock);
                 return false;
@@ -976,7 +1183,8 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
                     if (errBuf && errCap) std::snprintf(errBuf, errCap, "D3D11 MSAA resolve texture exceeds VRAM budget");
                     return false;
                 }
-                if (m_msaaResolve) { m_msaaResolve->Release(); m_msaaResolve = nullptr; }
+                if (m_msaaResolveSrv) { m_msaaResolveSrv->Release(); m_msaaResolveSrv = nullptr; }
+                if (m_msaaResolve)    { m_msaaResolve->Release();    m_msaaResolve    = nullptr; }
                 D3D11_TEXTURE2D_DESC resDesc{};
                 resDesc.Width      = bbDesc.Width;
                 resDesc.Height     = bbDesc.Height;
@@ -1095,6 +1303,7 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
                 if (errBuf && errCap) std::snprintf(errBuf, errCap, "D3D11 MSAA resolve texture exceeds VRAM budget");
                 return false;
             }
+            if (m_msaaResolveSrv) { m_msaaResolveSrv->Release(); m_msaaResolveSrv = nullptr; }
             if (m_msaaResolve) { m_msaaResolve->Release(); m_msaaResolve = nullptr; }
             D3D11_TEXTURE2D_DESC resDesc{};
             resDesc.Width      = bbDesc.Width;
@@ -1121,6 +1330,14 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
     }
 
     HarvestStagingBatchLocked(false, kCpuQueueSlots);
+    if (m_harvestFailed) {
+        if (errBuf && errCap && !m_lastHarvestError.empty()) {
+            std::snprintf(errBuf, errCap, "%s", m_lastHarvestError.c_str());
+        }
+        backBuffer.Reset();
+        ReleaseSRWLockExclusive(&m_d11Lock);
+        return false;
+    }
 
     if (m_stQueued >= m_activeStagingSlots) {
         backBuffer.Reset();
@@ -1130,9 +1347,11 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
             return false;
         }
         const uint64_t savedGen = m_sessionGen;
-        const auto spaceDeadline = GetTickCount64() + 15000;
+        const uint64_t waitStartUs = QpcUs11();
+        const auto spaceDeadline = GetTickCount64() + 20000;
         while (GetTickCount64() < spaceDeadline && m_sessionArmed && m_sessionGen == savedGen && m_stQueued >= m_activeStagingSlots) {
             HarvestStagingBatchLocked(true, kCpuQueueSlots);
+            if (m_harvestFailed) break;
             if (m_stQueued < m_activeStagingSlots) break;
             ReleaseSRWLockExclusive(&m_d11Lock);
             if (workerWakeEvt) SetEvent(workerWakeEvt);
@@ -1147,11 +1366,26 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
             }
             AcquireSRWLockExclusive(&m_d11Lock);
         }
+        const uint64_t waitEndUs = QpcUs11();
+        if (waitEndUs > waitStartUs) {
+            const uint64_t waitedUs = waitEndUs - waitStartUs;
+            m_ringWaitSumUs.fetch_add(waitedUs, std::memory_order_relaxed);
+            uint64_t prevMax = m_ringWaitMaxUs.load(std::memory_order_relaxed);
+            while (waitedUs > prevMax && !m_ringWaitMaxUs.compare_exchange_weak(prevMax, waitedUs, std::memory_order_relaxed)) {}
+        }
         const bool stoppedStWait = !m_sessionArmed || m_sessionGen != savedGen ||
                                    (m_sessionStopEvt && WaitForSingleObject(m_sessionStopEvt, 0) == WAIT_OBJECT_0);
         if (stoppedStWait) {
             backBuffer.Reset();
             if (errBuf && errCap) std::snprintf(errBuf, errCap, "session_stopping");
+            ReleaseSRWLockExclusive(&m_d11Lock);
+            return false;
+        }
+        if (m_harvestFailed) {
+            backBuffer.Reset();
+            if (errBuf && errCap && !m_lastHarvestError.empty()) {
+                std::snprintf(errBuf, errCap, "%s", m_lastHarvestError.c_str());
+            }
             ReleaseSRWLockExclusive(&m_d11Lock);
             return false;
         }
@@ -1166,6 +1400,11 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
         }
         backBuffer->GetDesc(&bbDesc);
         cleanFmt = TypelessToUnorm11(bbDesc.Format);
+        if (!checkStrictSourceSizeLocked(bbDesc.Width, bbDesc.Height)) {
+            backBuffer.Reset();
+            ReleaseSRWLockExclusive(&m_d11Lock);
+            return false;
+        }
         if (bbDesc.SampleDesc.Count > 1) {
             m_ctx->ResolveSubresource(m_msaaResolve, 0, backBuffer.Get(), 0, cleanFmt);
             copySource = m_msaaResolve;
@@ -1176,10 +1415,25 @@ bool D3D11Backend::EnqueuePresentAndHarvestLagged(
 
     StagingSlot& ws = m_staging[m_stWrite];
     if (!ws.tex || ws.width != bbDesc.Width || ws.height != bbDesc.Height || ws.format != cleanFmt) {
-        if (!CanAllocateCaptureTexture(m_caps.adapterLuid, uint64_t(bbDesc.Width) * bbDesc.Height * simd::BytesPerPixel(cleanFmt))) {
+        const uint64_t stagingBytes = uint64_t(bbDesc.Width) * bbDesc.Height * simd::BytesPerPixel(cleanFmt);
+        SystemMemorySnapshot memSnap{};
+        if (!CanAllocateReadbackBuffer(m_caps.adapterLuid, m_caps.isUmaArchitecture, stagingBytes, &memSnap)) {
             backBuffer.Reset();
             ReleaseSRWLockExclusive(&m_d11Lock);
-            if (errBuf && errCap) std::snprintf(errBuf, errCap, "D3D11 staging allocation exceeds VRAM budget");
+            if (errBuf && errCap) {
+                const unsigned long long reqMib = static_cast<unsigned long long>((stagingBytes + (1024ULL * 1024ULL - 1ULL)) >> 20);
+                if (m_caps.isUmaArchitecture || !memSnap.valid) {
+                    std::snprintf(errBuf, errCap, "D3D11 staging buffer (%llu MiB) exceeds available %s budget",
+                                  reqMib, m_caps.isUmaArchitecture ? "UMA VRAM" : "system commit");
+                } else {
+                    std::snprintf(errBuf, errCap,
+                                  "D3D11 staging buffer (%llu MiB) exceeds available system commit budget (availPhys=%llu MiB, availCommit=%llu/%llu MiB)",
+                                  reqMib,
+                                  static_cast<unsigned long long>(memSnap.availPhysBytes >> 20),
+                                  static_cast<unsigned long long>(memSnap.availCommitBytes >> 20),
+                                  static_cast<unsigned long long>(memSnap.totalCommitBytes >> 20));
+                }
+            }
             return false;
         }
         if (ws.tex) { ws.tex->Release(); ws.tex = nullptr; }
@@ -1386,8 +1640,9 @@ bool D3D11Backend::ConsumeFrames(
             if (readbackCb) readbackCb(frame);
 
             AcquireSRWLockExclusive(&m_cpuLock);
+            const uint32_t cpuCapNow = m_activeCpuSlots ? m_activeCpuSlots : kCpuQueueSlots;
             cs.ready  = false;
-            m_cpuRead = (m_cpuRead + 1) % kCpuQueueSlots;
+            m_cpuRead = (m_cpuRead + 1) % cpuCapNow;
             if (m_cpuReady > 0) --m_cpuReady;
             ReleaseSRWLockExclusive(&m_cpuLock);
             if (m_cpuSpaceEvt) SetEvent(m_cpuSpaceEvt);
@@ -1466,6 +1721,7 @@ void D3D11Backend::ReleaseStagingResourcesLocked(bool releaseDevice) {
     }
     for (uint32_t i = 0; i < NvEncD3D12ZeroCopy::kMaxZeroCopySlots; ++i) {
         ZeroCopySlot11& zs = m_zcSlots[i];
+        if (zs.srv) { zs.srv->Release(); zs.srv = nullptr; }
         if (zs.tex) {
             if (CheckFence11Done(m_device, m_zcRelFence, zs.releaseTargetFv, m_deviceRemovedHr) && !zs.quarantined) {
                 zs.tex->Release();
@@ -1477,12 +1733,23 @@ void D3D11Backend::ReleaseStagingResourcesLocked(bool releaseDevice) {
         if (zs.telStagingBuf) { zs.telStagingBuf->Release(); zs.telStagingBuf = nullptr; }
         zs.inFlight = zs.handedToEncoder = zs.hasGpuTelemetry = false;
     }
-    if (m_msaaResolve)  { m_msaaResolve->Release();  m_msaaResolve  = nullptr; }
-    if (m_srcSrvScratch){ m_srcSrvScratch->Release();m_srcSrvScratch= nullptr; }
+    if (m_msaaResolveSrv)   { m_msaaResolveSrv->Release();   m_msaaResolveSrv   = nullptr; }
+    if (m_msaaResolve)      { m_msaaResolve->Release();      m_msaaResolve      = nullptr; }
+    if (m_srcSrvScratchSrv) { m_srcSrvScratchSrv->Release(); m_srcSrvScratchSrv = nullptr; }
+    if (m_srcSrvScratch)    { m_srcSrvScratch->Release();    m_srcSrvScratch    = nullptr; }
     if (m_csUavOutView) { m_csUavOutView->Release(); m_csUavOutView = nullptr; }
     if (m_csUavOutTex)  { m_csUavOutTex->Release();  m_csUavOutTex  = nullptr; }
     m_stWrite = m_stRead = m_stQueued = 0;
     m_zcWrite = m_zcRead = m_zcInFlight = 0;
+
+    AcquireSRWLockExclusive(&m_cpuLock);
+    for (uint32_t i = 0; i < kCpuQueueSlots; ++i) {
+        std::vector<uint8_t>().swap(m_cpuRing[i].bytes);
+        m_cpuRing[i].validBytes = 0;
+        m_cpuRing[i].ready      = false;
+    }
+    m_cpuWrite = m_cpuRead = m_cpuReady = 0;
+    ReleaseSRWLockExclusive(&m_cpuLock);
 
     if (releaseDevice) {
         SetContextMultithreadProtectionLocked(false);
@@ -1509,6 +1776,13 @@ void D3D11Backend::Shutdown() {
     m_zeroCopyActive.store(false, std::memory_order_release);
     ReleaseStagingResourcesLocked(true);
     ReleaseSRWLockExclusive(&m_d11Lock);
+}
+
+std::string D3D11Backend::GetLastHarvestError() const {
+    AcquireSRWLockShared(&m_d11Lock);
+    std::string copy = m_lastHarvestError;
+    ReleaseSRWLockShared(&m_d11Lock);
+    return copy;
 }
 
 } // namespace uecap

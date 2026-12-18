@@ -167,6 +167,11 @@ D3D12Backend::QueueProofKind D3D12Backend::EffectiveProofKindLocked(const SwapQu
 }
 
 void D3D12Backend::SyncLastQueueProofMode(QueueProofKind k) {
+    // Fast path (`PERF-07`): avoid exclusive lock + std::string assignment when proof state is unchanged.
+    const uint8_t code = static_cast<uint8_t>(k);
+    if (m_lastQueueProofKind.exchange(code, std::memory_order_acq_rel) == code) {
+        return;
+    }
     const char* name = QueueProofKindName(k);
     AcquireSRWLockExclusive(&m_metaLock);
     m_lastQueueProofMode = name;
@@ -721,7 +726,7 @@ void D3D12Backend::ObservePresentForQueueProof(IDXGISwapChain* swapChain, bool s
     if (syncGlobalStatus && hasEff) SyncLastQueueProofMode(effKind);
 }
 
-std::string D3D12Backend::GetQueueProofModeByIdentity(IUnknown* scId) const {
+D3D12Backend::QueueProofKind D3D12Backend::GetQueueProofKindByIdentity(IUnknown* scId) const {
     if (scId) {
         const bool disableWitness = m_disableDxgiWitness.load(std::memory_order_acquire);
         AcquireSRWLockShared(&m_mapLock);
@@ -729,11 +734,51 @@ std::string D3D12Backend::GetQueueProofModeByIdentity(IUnknown* scId) const {
             if (m_scMap[i].scIdentity == scId) {
                 const QueueProofKind k = EffectiveProofKindLocked(m_scMap[i], disableWitness);
                 ReleaseSRWLockShared(&m_mapLock);
-                return QueueProofKindName(k);
+                return k;
             }
         }
         ReleaseSRWLockShared(&m_mapLock);
-        return QueueProofKindName(QueueProofKind::Unproven);
+        return QueueProofKind::Unproven;
+    }
+    return static_cast<QueueProofKind>(m_lastQueueProofKind.load(std::memory_order_acquire));
+}
+
+uint64_t D3D12Backend::GetSwapChainResizeGeneration(IUnknown* scId) const {
+    if (!scId) return 0;
+    AcquireSRWLockShared(&m_mapLock);
+    for (int i = 0; i < 16; ++i) {
+        if (m_scMap[i].scIdentity == scId) {
+            const uint64_t gen = m_scMap[i].generation;
+            ReleaseSRWLockShared(&m_mapLock);
+            return gen;
+        }
+    }
+    ReleaseSRWLockShared(&m_mapLock);
+    return 0;
+}
+
+bool D3D12Backend::QuerySwapChainStateByIdentity(
+    IUnknown* scId, uint64_t& outGen, DXGI_COLOR_SPACE_TYPE& outCs, bool& outCsExplicit, bool& outIsResizing) const
+{
+    if (!scId) return false;
+    AcquireSRWLockShared(&m_mapLock);
+    for (int i = 0; i < 16; ++i) {
+        if (m_scMap[i].scIdentity == scId) {
+            outGen        = m_scMap[i].generation;
+            outCs         = m_scMap[i].colorSpace;
+            outCsExplicit = m_scMap[i].colorSpaceExplicit;
+            outIsResizing = (m_scMap[i].resizeDepth > 0);
+            ReleaseSRWLockShared(&m_mapLock);
+            return true;
+        }
+    }
+    ReleaseSRWLockShared(&m_mapLock);
+    return false;
+}
+
+std::string D3D12Backend::GetQueueProofModeByIdentity(IUnknown* scId) const {
+    if (scId) {
+        return QueueProofKindName(GetQueueProofKindByIdentity(scId));
     }
     return GetQueueProofMode(nullptr);
 }
@@ -791,11 +836,11 @@ ID3D12CommandQueue* D3D12Backend::ResolveQueueForSwapChain(
         if (m_scMap[i].scIdentity == scId && m_scMap[i].devIdentity == devId) {
             outIsResizing = (m_scMap[i].resizeDepth > 0);
             outScGen      = m_scMap[i].generation;
-            outCs         = (m_sessOpts.sourceColorSpaceOverride != static_cast<DXGI_COLOR_SPACE_TYPE>(-1))
-                                ? m_sessOpts.sourceColorSpaceOverride
-                                : ((!m_scMap[i].colorSpaceExplicit && m_sessOpts.engineDetectedColorSpace != static_cast<DXGI_COLOR_SPACE_TYPE>(-1))
-                                    ? m_sessOpts.engineDetectedColorSpace
-                                    : m_scMap[i].colorSpace);
+            outCs         = ResolveEffectiveSourceColorSpace(
+                                m_sessOpts.sourceColorSpaceOverride,
+                                m_sessOpts.engineDetectedColorSpace,
+                                m_scMap[i].colorSpace,
+                                m_scMap[i].colorSpaceExplicit);
             const auto& e = m_scMap[i];
             const QueueProofKind effProof = EffectiveProofKindLocked(e, m_sessOpts.disableDxgiWitness);
             if (proof) *proof = effProof;
@@ -863,6 +908,13 @@ std::string D3D12Backend::GetZeroCopyFallbackReason() const {
     return s;
 }
 
+std::string D3D12Backend::GetLastHarvestError() const {
+    AcquireSRWLockShared(&m_ringLock);
+    std::string s = m_lastHarvestError;
+    ReleaseSRWLockShared(&m_ringLock);
+    return s;
+}
+
 bool D3D12Backend::ProbeCapabilitiesFromSwapChain(IDXGISwapChain* rawSc) {
     ComPtr<IDXGISwapChain> sc = UnwrapSwapChain(rawSc);
     ComPtr<ID3D12Device> dev  = UnwrapSwapChainD3D12Device(sc.Get());
@@ -909,6 +961,7 @@ bool D3D12Backend::BeginSession(const D3D12SessionOptions& opts, const PrewarmSw
     m_disableDxgiWitness.store(opts.disableDxgiWitness, std::memory_order_release);
     m_sessionStopEvt       = sessionStopEvt;
     m_harvestFailed = false;
+    m_lastHarvestError.clear();
     m_sessionArmed         = true;
     m_deviceRemovedHr.store(S_OK);
     m_zeroCopyActive.store(false, std::memory_order_release);
@@ -918,6 +971,7 @@ bool D3D12Backend::BeginSession(const D3D12SessionOptions& opts, const PrewarmSw
     m_readbackCanvasLocked = false;
     m_readbackUseSemiPlanar= false;
     m_readbackSemiIs10Bit  = false;
+    m_readbackVramZeroMode = false;
     m_readbackHdr10Pq      = false;
     m_lockedReadbackW      = 0;
     m_lockedReadbackH      = 0;
@@ -925,6 +979,8 @@ bool D3D12Backend::BeginSession(const D3D12SessionOptions& opts, const PrewarmSw
     m_usedCopyQueueInSession.store(false, std::memory_order_relaxed);
     m_usedSemiPlanarInSession.store(false, std::memory_order_relaxed);
     m_ringSkips.store(0, std::memory_order_relaxed);
+    m_ringWaitSumUs.store(0, std::memory_order_relaxed);
+    m_ringWaitMaxUs.store(0, std::memory_order_relaxed);
     m_zcHasPrev         = false;
     m_writeIdx = m_readIdx = m_inFlightCount = 0;
 
@@ -949,10 +1005,9 @@ bool D3D12Backend::BeginSession(const D3D12SessionOptions& opts, const PrewarmSw
             opts.allowEagerPrewarm && prewarmHint->canPrewarmEncoder &&
             simd::IsSupportedBackBufferFormat(prewarmHint->format))
         {
-            const DXGI_COLOR_SPACE_TYPE effCs =
-                (opts.sourceColorSpaceOverride != static_cast<DXGI_COLOR_SPACE_TYPE>(-1))
-                    ? opts.sourceColorSpaceOverride
-                    : prewarmHint->colorSpace;
+            const DXGI_COLOR_SPACE_TYPE effCs = ResolveEffectiveSourceColorSpace(
+                opts.sourceColorSpaceOverride, opts.engineDetectedColorSpace,
+                prewarmHint->colorSpace, prewarmHint->colorSpaceExplicit);
             std::string zcErr;
             if (!EnsureZeroCopyEncoderStartedLocked(prewarmHint->width, prewarmHint->height, prewarmHint->format, effCs, zcErr) && !zcErr.empty()) {
                 AcquireSRWLockExclusive(&m_metaLock);
@@ -964,6 +1019,65 @@ bool D3D12Backend::BeginSession(const D3D12SessionOptions& opts, const PrewarmSw
 
     ReleaseSRWLockExclusive(&m_ringLock);
     return true;
+}
+
+bool D3D12Backend::PrepareZeroCopyEncoder(const PrewarmSwapChainHint& prewarmHint) {
+    if (!prewarmHint.dev12 || prewarmHint.width < 64 || prewarmHint.height < 64 ||
+        !prewarmHint.canPrewarmEncoder || !simd::IsSupportedBackBufferFormat(prewarmHint.format))
+    {
+        return false;
+    }
+    AcquireSRWLockExclusive(&m_ringLock);
+    if (!m_sessionArmed || m_zeroCopyAttempted || !m_sessOpts.wantZeroCopy) {
+        const bool already = m_zeroCopyActive.load(std::memory_order_acquire);
+        ReleaseSRWLockExclusive(&m_ringLock);
+        return already;
+    }
+    if (m_sessOpts.requiredSourceWidth > 0 && m_sessOpts.requiredSourceHeight > 0 &&
+        (prewarmHint.width != m_sessOpts.requiredSourceWidth || prewarmHint.height != m_sessOpts.requiredSourceHeight))
+    {
+        ReleaseSRWLockExclusive(&m_ringLock);
+        return false;
+    }
+    char initErr[256]{};
+    bool ok = false;
+    if (EnsureInitializedLocked(prewarmHint.dev12.Get(), nullptr, initErr, sizeof(initErr)) && !m_gpuPoisoned) {
+        const DXGI_COLOR_SPACE_TYPE effCs = ResolveEffectiveSourceColorSpace(
+            m_sessOpts.sourceColorSpaceOverride, m_sessOpts.engineDetectedColorSpace,
+            prewarmHint.colorSpace, prewarmHint.colorSpaceExplicit);
+        std::string zcErr;
+        ok = EnsureZeroCopyEncoderStartedLocked(prewarmHint.width, prewarmHint.height, prewarmHint.format, effCs, zcErr);
+        if (!ok && !zcErr.empty()) {
+            AcquireSRWLockExclusive(&m_metaLock);
+            m_zeroCopyFallbackReason = zcErr;
+            ReleaseSRWLockExclusive(&m_metaLock);
+        }
+    }
+    ReleaseSRWLockExclusive(&m_ringLock);
+    return ok;
+}
+
+void D3D12Backend::ResetPrewarmedZeroCopyIfIdle() {
+    AcquireSRWLockExclusive(&m_ringLock);
+    if (!m_sessionArmed || m_inFlightCount > 0) {
+        ReleaseSRWLockExclusive(&m_ringLock);
+        return;
+    }
+    const bool wasZc = m_zeroCopyActive.exchange(false, std::memory_order_acq_rel);
+    m_zeroCopyAttempted = false;
+    m_zeroCopyUsesCs    = false;
+    m_zcIsHdr10Pq       = false;
+    m_zcWidth           = 0;
+    m_zcHeight          = 0;
+    m_zcFormat          = DXGI_FORMAT_B8G8R8A8_UNORM;
+    ReleaseSRWLockExclusive(&m_ringLock);
+    if (wasZc) {
+        m_nvZeroCopy.Stop(2000);
+    }
+    AcquireSRWLockExclusive(&m_metaLock);
+    m_zeroCopySummary.clear();
+    m_zeroCopyFallbackReason.clear();
+    ReleaseSRWLockExclusive(&m_metaLock);
 }
 
 std::vector<IUnknown*>& D3D12Backend::IsolationObjectsLocked() {
@@ -1214,6 +1328,7 @@ bool D3D12Backend::EnsureSharedTextureLocked(RingSlot& slot, uint32_t w, uint32_
     if (slot.sharedTex) {
         RetireResourceLocked(slot.sharedTex, m_zcReleaseFence, slot.zcReleaseTargetFv);
         slot.sharedTex = nullptr;
+        m_compute.InvalidateDescriptorCache();
     }
 
     D3D12_HEAP_PROPERTIES defHeap{};
@@ -1263,6 +1378,7 @@ bool D3D12Backend::EnsureLocalTextureLocked(
     if (tex) {
         RetireResourceLocked(tex, m_directFence, retireFv);
         tex = nullptr;
+        m_compute.InvalidateDescriptorCache();
     }
 
     if (!CanAllocateCaptureTexture(m_caps.adapterLuid, uint64_t(w) * h * simd::BytesPerPixel(fmt))) return false;
@@ -1302,6 +1418,7 @@ bool D3D12Backend::EnsureSemiPlanarUavBufferLocked(RingSlot& slot, size_t bytesN
         RetireResourceLocked(slot.semiUavBuf, slot.usedCopyQueue ? m_copyFence : m_directFence, slot.readyFenceVal);
         slot.semiUavBuf = nullptr;
         slot.semiUavCap = 0;
+        m_compute.InvalidateDescriptorCache();
     }
 
     D3D12_HEAP_PROPERTIES defHeap{};
@@ -1525,21 +1642,33 @@ bool D3D12Backend::SubmitBackbufferLocked(IDXGISwapChain* sc, ID3D12Device* dev,
 }
 
 bool D3D12Backend::EnqueuePresentCopy(
-    IDXGISwapChain* rawSwapChain,
-    uint64_t        frameIndex,
-    int64_t         captureQpcUs,
-    bool            strictNoDrop,
-    HANDLE          workerWakeEvt,
-    uint64_t&       outCopySubmitUs,
-    bool&           outWarmupPending,
-    char*           errBuf,
-    size_t          errCap)
+    IDXGISwapChain*           rawSwapChain,
+    uint64_t                  frameIndex,
+    int64_t                   captureQpcUs,
+    bool                      strictNoDrop,
+    HANDLE                    workerWakeEvt,
+    uint64_t&                 outCopySubmitUs,
+    bool&                     outWarmupPending,
+    char*                     errBuf,
+    size_t                    errCap,
+    const PresentObservation* obs,
+    EnqueueSourceFeedback*    outSourceFeedback)
 {
     outWarmupPending = false;
+    if (outSourceFeedback) *outSourceFeedback = EnqueueSourceFeedback{};
     uint64_t t0 = QpcUs();
-    ComPtr<IDXGISwapChain> unwrappedSc = UnwrapSwapChain(rawSwapChain);
-    IDXGISwapChain* swapChain = unwrappedSc.Get();
-    ComPtr<ID3D12Device> dev = UnwrapSwapChainD3D12Device(swapChain);
+    ComPtr<IDXGISwapChain> unwrappedSc;
+    IDXGISwapChain* swapChain = nullptr;
+    ComPtr<ID3D12Device> dev;
+    // Reuse call-stack PresentObservation (`PERF-12`) to avoid duplicate COM unwrap & GetDevice roundtrips.
+    if (obs && obs->unwrappedSwapChain && obs->device12) {
+        swapChain = obs->unwrappedSwapChain;
+        dev = obs->device12;
+    } else {
+        unwrappedSc = UnwrapSwapChain(rawSwapChain);
+        swapChain = unwrappedSc.Get();
+        dev = UnwrapSwapChainD3D12Device(swapChain);
+    }
     if (!swapChain || !dev) {
         return false;
     }
@@ -1594,6 +1723,33 @@ bool D3D12Backend::EnqueuePresentCopy(
         return false;
     }
 
+    // Strict source-size contract (`PERF-29`): reuse already-read `bbDesc` & locked `scGen` (zero extra GetDesc/lock),
+    // failing closed BEFORE Zero-Copy or Readback canvas locking so mid-session snap-backs can NEVER be silently scaled.
+    auto checkStrictSourceSizeLocked = [&](uint32_t actualW, uint32_t actualH, uint64_t gen) -> bool {
+        if (outSourceFeedback) {
+            outSourceFeedback->srcW = actualW;
+            outSourceFeedback->srcH = actualH;
+            outSourceFeedback->resizeGeneration = gen;
+            outSourceFeedback->sourceSizeMismatch = false;
+        }
+        if (m_sessOpts.requiredSourceWidth > 0 && m_sessOpts.requiredSourceHeight > 0 &&
+            (actualW != m_sessOpts.requiredSourceWidth || actualH != m_sessOpts.requiredSourceHeight))
+        {
+            if (outSourceFeedback) outSourceFeedback->sourceSizeMismatch = true;
+            if (errBuf && errCap) {
+                std::snprintf(errBuf, errCap, "source_size_mismatch: expected %ux%u, got %ux%u",
+                    m_sessOpts.requiredSourceWidth, m_sessOpts.requiredSourceHeight, actualW, actualH);
+            }
+            return false;
+        }
+        return true;
+    };
+    if (!checkStrictSourceSizeLocked(static_cast<uint32_t>(bbDesc.Width), bbDesc.Height, scGen)) {
+        backBuffer.Reset();
+        ReleaseSRWLockExclusive(&m_ringLock);
+        return false;
+    }
+
     if (m_sessionArmed && !m_zeroCopyAttempted) {
         std::string zcErr;
         if (!EnsureZeroCopyEncoderStartedLocked(static_cast<uint32_t>(bbDesc.Width), bbDesc.Height, bbDesc.Format, colorSpace, zcErr) && !zcErr.empty()) {
@@ -1618,9 +1774,11 @@ bool D3D12Backend::EnqueuePresentCopy(
             return false;
         }
 
-        // Bounded wait in strictNoDrop mode (covers cold ffmpeg.exe process spawn & async Lookahead while aborting in <1ms on stop)!
+        // Bounded wait in strictNoDrop mode (covers cold ffmpeg.exe process spawn, P010->NV12 fallback & async Lookahead while aborting in <1ms on stop)!
         const uint64_t savedGen = m_sessionGen;
-        const auto spaceDeadline = GetTickCount64() + 15000;
+        const uint64_t ringWaitStartUs = QpcMicroseconds();
+        const ULONGLONG waitBudgetMs = m_zeroCopyActive.load(std::memory_order_relaxed) ? 15000ULL : 20000ULL;
+        const auto spaceDeadline = GetTickCount64() + waitBudgetMs;
         while (GetTickCount64() < spaceDeadline && m_sessionArmed && m_sessionGen == savedGen && targetSlotBusyLocked()) {
             if (m_sessionStopEvt && WaitForSingleObject(m_sessionStopEvt, 0) == WAIT_OBJECT_0) {
                 break;
@@ -1636,6 +1794,13 @@ bool D3D12Backend::EnqueuePresentCopy(
                 WaitForSingleObject(m_slotFreeEvt, 10);
             }
             AcquireSRWLockExclusive(&m_ringLock);
+        }
+        {
+            const uint64_t waitEndUs = QpcMicroseconds();
+            const uint64_t waitedUs = (waitEndUs >= ringWaitStartUs) ? (waitEndUs - ringWaitStartUs) : 0;
+            m_ringWaitSumUs.fetch_add(waitedUs, std::memory_order_relaxed);
+            uint64_t prevMax = m_ringWaitMaxUs.load(std::memory_order_relaxed);
+            while (waitedUs > prevMax && !m_ringWaitMaxUs.compare_exchange_weak(prevMax, waitedUs, std::memory_order_relaxed)) {}
         }
 
         const bool stoppedDuringWait = !m_sessionArmed || m_sessionGen != savedGen ||
@@ -1667,6 +1832,11 @@ bool D3D12Backend::EnqueuePresentCopy(
         }
         colorSpace = nowCs;
         bbDesc     = backBuffer->GetDesc();
+        if (!checkStrictSourceSizeLocked(static_cast<uint32_t>(bbDesc.Width), bbDesc.Height, nowScGen)) {
+            backBuffer.Reset();
+            ReleaseSRWLockExclusive(&m_ringLock);
+            return false;
+        }
     }
 
     RingSlot& slot = m_slots[m_writeIdx];
@@ -1893,10 +2063,13 @@ bool D3D12Backend::EnqueuePresentCopy(
         const bool allow10 = m_sessOpts.nvCfg.allow10Bit && (m_sessOpts.nvCfg.codec != "h264");
         const simd::ColorPipelinePlan cplan = simd::NegotiateColorPlan(bbDesc.Format, colorSpace, allow10, m_sessOpts.preserveHdr10Pq);
 
-        if (m_sessOpts.preferGpuSemiPlanarReadback && m_compute.HasSemiPlanarPso() && initW >= 64 && initH >= 64) {
-            // Align locked semi-planar canvas to 4x2 so ANY mid-session ResizeBuffers (even odd or 1918x1078!)
-            // resamples cleanly inside `CS_ConvertSemiPlanar` without EVER switching to 4-bpp RGB readback (`Safety #1`)!
-            m_lockedReadbackW       = cplan.output10Bit ? (initW & ~1u) : (initW & ~3u);
+        const bool widthAlignedForSemi = cplan.output10Bit ? ((initW & 1u) == 0u) : ((initW & 3u) == 0u);
+        if (m_sessOpts.preferGpuSemiPlanarReadback && m_compute.HasSemiPlanarPso() &&
+            widthAlignedForSemi && initW >= 64 && initH >= 64)
+        {
+            // Keep exact requested positive-even canvas: 8-bit NV12 compute requires 4-pixel alignment,
+            // so 2-pixel-only widths (e.g. 1366x768) fall through to exact raw readback + CPU pack.
+            m_lockedReadbackW       = initW;
             m_lockedReadbackH       = initH & ~1u;
             m_readbackUseSemiPlanar = (m_lockedReadbackW >= 64 && m_lockedReadbackH >= 64);
             m_readbackSemiIs10Bit   = cplan.output10Bit;
@@ -1924,22 +2097,24 @@ bool D3D12Backend::EnqueuePresentCopy(
             EnsureSemiPlanarUavBufferLocked(slot, semiBytes))
         {
             if (!slot.readbackBuf || slot.bufCapacity < semiBytes) {
-                if (slot.readbackBuf) {
-                    RetireResourceLocked(slot.readbackBuf, slot.usedCopyQueue ? m_copyFence : m_directFence, slot.readyFenceVal);
-                    slot.readbackBuf = nullptr;
-                    slot.bufCapacity = 0;
+                if (CanAllocateReadbackBuffer(m_caps.adapterLuid, m_caps.isUmaArchitecture, semiBytes)) {
+                    if (slot.readbackBuf) {
+                        RetireResourceLocked(slot.readbackBuf, slot.usedCopyQueue ? m_copyFence : m_directFence, slot.readyFenceVal);
+                        slot.readbackBuf = nullptr;
+                        slot.bufCapacity = 0;
+                    }
+                    D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK };
+                    D3D12_RESOURCE_DESC bufDesc{};
+                    bufDesc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    bufDesc.Width            = (semiBytes + 255ULL) & ~255ULL;
+                    bufDesc.Height           = 1;
+                    bufDesc.DepthOrArraySize = 1;
+                    bufDesc.MipLevels        = 1;
+                    bufDesc.SampleDesc.Count = 1;
+                    bufDesc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    m_device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&slot.readbackBuf));
+                    if (slot.readbackBuf) slot.bufCapacity = static_cast<size_t>(bufDesc.Width);
                 }
-                D3D12_HEAP_PROPERTIES rbHeap{ D3D12_HEAP_TYPE_READBACK };
-                D3D12_RESOURCE_DESC bufDesc{};
-                bufDesc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-                bufDesc.Width            = (semiBytes + 255ULL) & ~255ULL;
-                bufDesc.Height           = 1;
-                bufDesc.DepthOrArraySize = 1;
-                bufDesc.MipLevels        = 1;
-                bufDesc.SampleDesc.Count = 1;
-                bufDesc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                m_device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&slot.readbackBuf));
-                if (slot.readbackBuf) slot.bufCapacity = static_cast<size_t>(bufDesc.Width);
             }
 
             if (slot.readbackBuf &&
@@ -2100,10 +2275,16 @@ bool D3D12Backend::EnqueuePresentCopy(
                 outCopySubmitUs = QpcUs() - t0;
                 return true;
             }
+        } else if (!m_usedSemiPlanarInSession.load(std::memory_order_relaxed)) {
+            // Dedicated VRAM is saturated before the first semi-planar frame: latch onto zero-VRAM raw
+            // system-RAM readback for the rest of this session to avoid repeated per-frame DXGI budget queries.
+            m_readbackUseSemiPlanar = false;
+            m_readbackVramZeroMode  = true;
         }
     }
 
-    // Sub-path B2: Universal Raw Texture Readback (for systems where CS_ConvertSemiPlanar is disabled/unavailable)
+    // Sub-path B2: Universal Raw Texture Readback (for systems where CS_ConvertSemiPlanar is disabled/unavailable
+    // or dedicated VRAM is saturated). Uses `D3D12_HEAP_TYPE_READBACK` (system RAM on discrete GPUs).
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT   numRows    = 0;
     UINT64 rowBytes   = 0;
@@ -2111,7 +2292,22 @@ bool D3D12Backend::EnqueuePresentCopy(
     dev->GetCopyableFootprints(&bbDesc, 0, 1, 0, &footprint, &numRows, &rowBytes, &totalBytes);
 
     if (!slot.readbackBuf || slot.bufCapacity < static_cast<size_t>(totalBytes)) {
-        if (!CanAllocateCaptureTexture(m_caps.adapterLuid, totalBytes)) {
+        SystemMemorySnapshot memSnap{};
+        if (!CanAllocateReadbackBuffer(m_caps.adapterLuid, m_caps.isUmaArchitecture, totalBytes, &memSnap)) {
+            if (errBuf && errCap) {
+                const unsigned long long reqMib = static_cast<unsigned long long>((totalBytes + (1024ULL * 1024ULL - 1ULL)) >> 20);
+                if (m_caps.isUmaArchitecture || !memSnap.valid) {
+                    std::snprintf(errBuf, errCap, "D3D12 readback buffer (%llu MiB) exceeds available %s budget",
+                                  reqMib, m_caps.isUmaArchitecture ? "UMA VRAM" : "system commit");
+                } else {
+                    std::snprintf(errBuf, errCap,
+                                  "D3D12 readback buffer (%llu MiB) exceeds available system commit budget (availPhys=%llu MiB, availCommit=%llu/%llu MiB)",
+                                  reqMib,
+                                  static_cast<unsigned long long>(memSnap.availPhysBytes >> 20),
+                                  static_cast<unsigned long long>(memSnap.availCommitBytes >> 20),
+                                  static_cast<unsigned long long>(memSnap.totalCommitBytes >> 20));
+                }
+            }
             backBuffer.Reset();
             ReleaseSRWLockExclusive(&m_ringLock);
             return false;
@@ -2130,7 +2326,15 @@ bool D3D12Backend::EnqueuePresentCopy(
         bufDesc.MipLevels        = 1;
         bufDesc.SampleDesc.Count = 1;
         bufDesc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(dev->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&slot.readbackBuf)))) {
+        const HRESULT rbHr = dev->CreateCommittedResource(
+            &rbHeap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&slot.readbackBuf));
+        if (FAILED(rbHr) || !slot.readbackBuf) {
+            if (errBuf && errCap) {
+                std::snprintf(errBuf, errCap, "D3D12 CreateCommittedResource(READBACK %llu MiB) failed (0x%08X)",
+                              static_cast<unsigned long long>((totalBytes + (1024ULL * 1024ULL - 1ULL)) >> 20),
+                              static_cast<unsigned>(rbHr));
+            }
             backBuffer.Reset();
             ReleaseSRWLockExclusive(&m_ringLock);
             return false;
@@ -2138,10 +2342,17 @@ bool D3D12Backend::EnqueuePresentCopy(
         slot.bufCapacity = static_cast<size_t>(totalBytes);
     }
 
-    const bool useAsyncDmaQueue = (m_copyQueue != nullptr && slot.copyAlloc != nullptr && slot.copyList != nullptr) &&
-                                  EnsureLocalTextureLocked(slot.localTex, slot.localW, slot.localH, slot.localFmt,
-                                                           static_cast<uint32_t>(bbDesc.Width), bbDesc.Height, bbDesc.Format,
-                                                           D3D12_RESOURCE_FLAG_NONE, slot.readyFenceVal);
+    bool useAsyncDmaQueue = false;
+    if (!m_readbackVramZeroMode && m_copyQueue != nullptr && slot.copyAlloc != nullptr && slot.copyList != nullptr) {
+        if (EnsureLocalTextureLocked(slot.localTex, slot.localW, slot.localH, slot.localFmt,
+                                     static_cast<uint32_t>(bbDesc.Width), bbDesc.Height, bbDesc.Format,
+                                     D3D12_RESOURCE_FLAG_NONE, slot.readyFenceVal))
+        {
+            useAsyncDmaQueue = true;
+        } else {
+            m_readbackVramZeroMode = true;
+        }
+    }
 
     if (FAILED(slot.directAlloc->Reset()) || FAILED(slot.directList->Reset(slot.directAlloc, nullptr))) {
         backBuffer.Reset();
@@ -2318,7 +2529,13 @@ bool D3D12Backend::HarvestCompletedFrames(
         if (completed == UINT64_MAX) {
             m_harvestFailed = true;
             HRESULT r = m_device ? m_device->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
-            m_deviceRemovedHr.store(FAILED(r) ? r : DXGI_ERROR_DEVICE_REMOVED, std::memory_order_relaxed);
+            const HRESULT effR = FAILED(r) ? r : DXGI_ERROR_DEVICE_REMOVED;
+            m_deviceRemovedHr.store(effR, std::memory_order_relaxed);
+            if (m_lastHarvestError.empty()) {
+                char ebuf[96]{};
+                std::snprintf(ebuf, sizeof(ebuf), "D3D12 GPU fence device removed (0x%08X)", static_cast<unsigned>(effR));
+                m_lastHarvestError = ebuf;
+            }
             slot.inFlight = false;
             m_readIdx = (m_readIdx + 1) % m_activeSlotCount;
             if (m_inFlightCount > 0) --m_inFlightCount;
@@ -2352,7 +2569,13 @@ bool D3D12Backend::HarvestCompletedFrames(
                 if (recheck == UINT64_MAX) {
                     m_harvestFailed = true;
                     HRESULT r = m_device ? m_device->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
-                    m_deviceRemovedHr.store(FAILED(r) ? r : DXGI_ERROR_DEVICE_REMOVED, std::memory_order_relaxed);
+                    const HRESULT effR = FAILED(r) ? r : DXGI_ERROR_DEVICE_REMOVED;
+                    m_deviceRemovedHr.store(effR, std::memory_order_relaxed);
+                    if (m_lastHarvestError.empty()) {
+                        char ebuf[96]{};
+                        std::snprintf(ebuf, sizeof(ebuf), "D3D12 GPU fence wait device removed (0x%08X)", static_cast<unsigned>(effR));
+                        m_lastHarvestError = ebuf;
+                    }
                     break;
                 }
                 if (!m_slots[curReadIdx].inFlight ||
@@ -2400,6 +2623,7 @@ bool D3D12Backend::HarvestCompletedFrames(
         const size_t    rbCap  = m_slots[curReadIdx].bufCapacity;
         if (!rb) {
             m_harvestFailed = true;
+            if (m_lastHarvestError.empty()) m_lastHarvestError = "D3D12 readback buffer missing during harvest";
             m_slots[curReadIdx].inFlight = false;
             m_readIdx = (m_readIdx + 1) % m_activeSlotCount;
             if (m_inFlightCount > 0) --m_inFlightCount;
@@ -2431,7 +2655,8 @@ bool D3D12Backend::HarvestCompletedFrames(
 
         D3D12_RANGE readRange{ 0, mapBytes };
         void* mappedPtr = nullptr;
-        const bool mapped = mapBytes > 0 && SUCCEEDED(rb->Map(0, &readRange, &mappedPtr)) && mappedPtr;
+        const HRESULT mapHr = (mapBytes > 0) ? rb->Map(0, &readRange, &mappedPtr) : E_INVALIDARG;
+        const bool mapped = (mapBytes > 0) && SUCCEEDED(mapHr) && mappedPtr;
         if (mapped) {
             frame.data = static_cast<const uint8_t*>(mappedPtr);
             if (readbackCb) readbackCb(frame);
@@ -2441,7 +2666,14 @@ bool D3D12Backend::HarvestCompletedFrames(
         rb->Release();
 
         AcquireSRWLockExclusive(&m_ringLock);
-        if (!mapped) m_harvestFailed = true;
+        if (!mapped) {
+            m_harvestFailed = true;
+            if (m_lastHarvestError.empty()) {
+                char ebuf[96]{};
+                std::snprintf(ebuf, sizeof(ebuf), "D3D12 readback buffer Map failed (0x%08X)", static_cast<unsigned>(mapHr));
+                m_lastHarvestError = ebuf;
+            }
+        }
         if (m_slots[curReadIdx].sessionGen == expectedGen) {
             m_slots[curReadIdx].inFlight = false;
             m_readIdx = (m_readIdx + 1) % m_activeSlotCount;
@@ -2671,6 +2903,7 @@ void D3D12Backend::ReleaseSlotPayloadsLocked(bool keepCommandObjects) {
 
     if (m_srcScratchTex) { RetireResourceLocked(m_srcScratchTex, m_directFence, m_nextDirectFv); m_srcScratchTex = nullptr; m_srcScratchW = m_srcScratchH = 0; }
     if (m_csUavOutTex)   { RetireResourceLocked(m_csUavOutTex,   m_directFence, m_nextDirectFv); m_csUavOutTex   = nullptr; m_csUavOutW   = m_csUavOutH   = 0; }
+    m_compute.InvalidateDescriptorCache();
 }
 
 void D3D12Backend::ReleaseDeviceResourcesLocked(bool processShuttingDown) {
@@ -2702,6 +2935,7 @@ void D3D12Backend::ReleaseDeviceResourcesLocked(bool processShuttingDown) {
     m_zeroCopyUsesCs       = false;
     m_zcIsHdr10Pq          = false;
     m_readbackCanvasLocked = false;
+    m_readbackVramZeroMode = false;
     m_inFlightCount = m_writeIdx = m_readIdx = 0;
 }
 

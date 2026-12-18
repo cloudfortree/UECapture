@@ -321,9 +321,26 @@ bool NvEncD3D12ZeroCopy::StartCommonFromSharedHandles(
         return "";
     };
 
+    // Explicit codec dimension precheck (`Stage B2` / §5.1): fail fast with actionable diagnostics
+    // when caller explicitly requests `h264` beyond NVENC H.264 hardware ceiling (e.g. >4096x4096).
+    if (cfg.codec == "h264") {
+        const NvCodecCaps& h264Cc = GetCodecCapsForName(caps, "h264");
+        if (!h264Cc.supported || cfg.width > h264Cc.maxWidth || cfg.height > h264Cc.maxHeight) {
+            outError = "nvenc_codec_resolution_exceeded: explicit h264 " +
+                       std::to_string(cfg.width) + "x" + std::to_string(cfg.height) +
+                       " exceeds NVENC H.264 limit " +
+                       std::to_string(h264Cc.maxWidth) + "x" + std::to_string(h264Cc.maxHeight) +
+                       " (use hevc or av1)";
+            return false;
+        }
+    }
+
     m_codec = pickWorkingCodec(cfg.codec);
     if (m_codec.empty()) {
-        outError = "Requested dimensions/format exceed per-codec NVENC hardware capabilities";
+        outError = "nvenc_codec_resolution_exceeded: requested " +
+                   std::to_string(cfg.width) + "x" + std::to_string(cfg.height) +
+                   " (" + (cfg.codec.empty() ? "auto" : cfg.codec) +
+                   ") exceeds per-codec NVENC hardware capabilities";
         return false;
     }
     const NvCodecCaps& cc = GetCodecCapsForName(caps, m_codec);
@@ -688,8 +705,13 @@ bool NvEncD3D12ZeroCopy::StartCommonFromSharedHandles(
     initParams.encodeHeight      = cfg.height;
     initParams.darWidth          = cfg.width;
     initParams.darHeight         = cfg.height;
-    initParams.frameRateNum      = static_cast<uint32_t>(std::llround(m_fps * 1000.0));
-    initParams.frameRateDen      = 1000u;
+    uint32_t fpsNum = cfg.fpsNum;
+    uint32_t fpsDen = cfg.fpsDen;
+    if (fpsNum == 0u || fpsDen == 0u) {
+        NormalizeFpsToRational(m_fps, fpsNum, fpsDen);
+    }
+    initParams.frameRateNum      = fpsNum;
+    initParams.frameRateDen      = fpsDen;
     initParams.enableEncodeAsync = m_asyncMode ? 1u : 0u;
     initParams.enablePTD         = 1u;
     initParams.splitEncodeMode   = static_cast<uint32_t>(splitMode);
@@ -788,7 +810,24 @@ bool NvEncD3D12ZeroCopy::StartCommonFromSharedHandles(
     }
 
     m_muxWriteIdx = m_muxReadIdx = m_muxReadyCount = 0;
-    for (uint32_t i = 0; i < kMuxQueueCap; ++i) m_muxRing[i].ready = false;
+    m_muxQueueHighWatermark.store(0, std::memory_order_relaxed);
+    if (m_completionScratchPkt.capacity() > (4u << 20)) {
+        std::vector<uint8_t>().swap(m_completionScratchPkt);
+    } else {
+        m_completionScratchPkt.clear();
+    }
+    AcquireSRWLockExclusive(&m_muxLock);
+    for (uint32_t i = 0; i < kMuxQueueCap; ++i) {
+        if (m_muxRing[i].bytes.capacity() > (4u << 20)) {
+            std::vector<uint8_t>().swap(m_muxRing[i].bytes);
+        } else {
+            m_muxRing[i].bytes.clear();
+        }
+        m_muxRing[i].len   = 0;
+        m_muxRing[i].ready = false;
+    }
+    m_muxWriteIdx = m_muxReadIdx = m_muxReadyCount = 0;
+    ReleaseSRWLockExclusive(&m_muxLock);
     m_muxStop.store(false, std::memory_order_release);
     m_muxFailed.store(false, std::memory_order_release);
     m_eosRequested.store(false, std::memory_order_release);
@@ -869,7 +908,15 @@ bool NvEncD3D12ZeroCopy::SpawnCopyMuxer(
                L"\\,if(gt(PTS-PREV_INPTS\\,1)\\,min(PTS-PREV_INPTS\\,1000000)\\," + defUsW + L")))\" ";
         cmd += L"-video_track_timescale 1000000 ";
     } else {
-        cmd += L"-video_track_timescale 60000 ";
+        uint32_t fpsNum = cfg.fpsNum;
+        uint32_t fpsDen = cfg.fpsDen;
+        if (fpsNum == 0u || fpsDen == 0u) {
+            NormalizeFpsToRational(m_fps, fpsNum, fpsDen);
+        }
+        const uint32_t cfrTs = (fpsDen == 1u && fpsNum > 0u && (60000u % fpsNum) == 0u)
+            ? 60000u
+            : (fpsNum >= 1000u ? fpsNum : (fpsNum > 0u ? fpsNum * 1000u : 60000u));
+        cmd += L"-video_track_timescale " + std::to_wstring(cfrTs) + L" ";
     }
 
     if (cfg.isHdr10Pq) {
@@ -946,7 +993,15 @@ bool NvEncD3D12ZeroCopy::EnqueueMuxChunk(const void* data, size_t len, int64_t p
         AcquireSRWLockExclusive(&m_muxLock);
         if (m_muxReadyCount < kMuxQueueCap) {
             MuxChunk& c = m_muxRing[m_muxWriteIdx];
-            if (c.bytes.size() < len) c.bytes.resize(len);
+            if (c.bytes.size() < len) {
+                try {
+                    c.bytes.resize(len);
+                } catch (const std::bad_alloc&) {
+                    m_muxFailed.store(true, std::memory_order_release);
+                    ReleaseSRWLockExclusive(&m_muxLock);
+                    return false;
+                }
+            }
             std::memcpy(c.bytes.data(), data, len);
             c.len           = len;
             c.ptsUs         = ptsUs;
@@ -954,6 +1009,8 @@ bool NvEncD3D12ZeroCopy::EnqueueMuxChunk(const void* data, size_t len, int64_t p
             c.ready         = true;
             m_muxWriteIdx   = (m_muxWriteIdx + 1) % kMuxQueueCap;
             ++m_muxReadyCount;
+            uint32_t prevHw = m_muxQueueHighWatermark.load(std::memory_order_relaxed);
+            if (m_muxReadyCount > prevHw) m_muxQueueHighWatermark.store(m_muxReadyCount, std::memory_order_relaxed);
             ReleaseSRWLockExclusive(&m_muxLock);
             if (m_muxWakeEvt) SetEvent(m_muxWakeEvt);
             return true;
@@ -972,10 +1029,53 @@ bool NvEncD3D12ZeroCopy::EnqueueMuxChunk(const void* data, size_t len, int64_t p
     return false;
 }
 
-bool NvEncD3D12ZeroCopy::WriteMuxPipeRaw(const void* data, size_t len) {
+bool NvEncD3D12ZeroCopy::EnqueueMuxChunkMove(std::vector<uint8_t>& buf, size_t len, int64_t ptsUs, bool isFramePacket) {
+    if (len == 0 || len > buf.size() || m_muxFailed.load(std::memory_order_acquire)) return false;
+
+    // Bounded wait (`<= 3000 ms` total) so a stalled child FFmpeg can NEVER deadlock completion/stop (`Safety #7`)!
+    for (int waitIter = 0; waitIter < 300; ++waitIter) {
+        if (m_muxStop.load(std::memory_order_acquire) || m_muxFailed.load(std::memory_order_acquire)) {
+            return false;
+        }
+        AcquireSRWLockExclusive(&m_muxLock);
+        if (m_muxReadyCount < kMuxQueueCap) {
+            MuxChunk& c = m_muxRing[m_muxWriteIdx];
+            // O(1) ownership swap (`PERF-02`): eliminates second memcpy & recycles slot's existing vector capacity!
+            c.bytes.swap(buf);
+            c.len           = len;
+            c.ptsUs         = ptsUs;
+            c.isFramePacket = isFramePacket;
+            c.ready         = true;
+            m_muxWriteIdx   = (m_muxWriteIdx + 1) % kMuxQueueCap;
+            ++m_muxReadyCount;
+            uint32_t prevHw = m_muxQueueHighWatermark.load(std::memory_order_relaxed);
+            if (m_muxReadyCount > prevHw) m_muxQueueHighWatermark.store(m_muxReadyCount, std::memory_order_relaxed);
+            ReleaseSRWLockExclusive(&m_muxLock);
+            if (m_muxWakeEvt) SetEvent(m_muxWakeEvt);
+            return true;
+        }
+        ReleaseSRWLockExclusive(&m_muxLock);
+
+        HANDLE waits[2] = { m_muxSpaceEvt, m_stopAbortEvt };
+        if (WaitForMultipleObjects(2, waits, FALSE, 10) == WAIT_OBJECT_0 + 1) {
+            return false;
+        }
+    }
+
+    m_muxFailed.store(true, std::memory_order_release);
+    ForceTerminateMuxChild();
+    return false;
+}
+
+bool NvEncD3D12ZeroCopy::WriteMuxPipeRaw(const void* data, size_t len, HANDLE reusableOvEvt) {
     if (!m_muxStdin || len == 0) return false;
-    HANDLE ovEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ovEvt) return false;
+    bool ownsEvt = false;
+    HANDLE ovEvt = reusableOvEvt;
+    if (!ovEvt) {
+        ovEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ovEvt) return false;
+        ownsEvt = true;
+    }
     const uint8_t* p = static_cast<const uint8_t*>(data);
     size_t off = 0;
     bool ok = true;
@@ -1008,13 +1108,14 @@ bool NvEncD3D12ZeroCopy::WriteMuxPipeRaw(const void* data, size_t len) {
         }
         off += wr;
     }
-    CloseHandle(ovEvt);
+    if (ownsEvt) CloseHandle(ovEvt);
     return ok;
 }
 
 DWORD WINAPI NvEncD3D12ZeroCopy::MuxThreadProc(LPVOID param) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     auto* self = static_cast<NvEncD3D12ZeroCopy*>(param);
+    HANDLE muxWriteOvEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
     while (true) {
         AcquireSRWLockExclusive(&self->m_muxLock);
@@ -1033,7 +1134,7 @@ DWORD WINAPI NvEncD3D12ZeroCopy::MuxThreadProc(LPVOID param) {
         ReleaseSRWLockExclusive(&self->m_muxLock);
 
         if (!self->m_muxFailed.load(std::memory_order_relaxed)) {
-            if (!self->WriteMuxPipeRaw(ptr, len)) {
+            if (!self->WriteMuxPipeRaw(ptr, len, muxWriteOvEvt)) {
                 self->m_muxFailed.store(true, std::memory_order_release);
             } else if (isPkt) {
                 self->m_packetsMuxed.fetch_add(1, std::memory_order_relaxed);
@@ -1047,6 +1148,7 @@ DWORD WINAPI NvEncD3D12ZeroCopy::MuxThreadProc(LPVOID param) {
         ReleaseSRWLockExclusive(&self->m_muxLock);
         if (self->m_muxSpaceEvt) SetEvent(self->m_muxSpaceEvt);
     }
+    if (muxWriteOvEvt) CloseHandle(muxWriteOvEvt);
     return 0;
 }
 
@@ -1073,10 +1175,11 @@ bool NvEncD3D12ZeroCopy::ProcessSingleCompletedPacket(PendingPacket& pkt) {
         return false;
     }
 
-    // Copy compressed packet into local buffer FIRST so we can unlock/unmap & release the GPU VRAM slot IMMEDIATELY
-    // BEFORE touching the mux queue (`Perf #1`: disk backpressure never holds NVENC bitstream or VRAM input slots!)
-    std::vector<uint8_t> framedPkt;
+    // Copy compressed packet into CompletionThread-owned reusable buffer FIRST so we can unlock/unmap & release the
+    // GPU VRAM slot IMMEDIATELY BEFORE touching the mux queue (`Perf #1` + `PERF-02`: single copy + O(1) swap into MuxRing!)
+    size_t framedLen = 0;
     uint64_t pktIdx = 0;
+    bool scratchAllocOk = true;
     if (lockBs.bitstreamBufferPtr && lockBs.bitstreamSizeInBytes > 0) {
         pktIdx = m_packetsLocked.fetch_add(1, std::memory_order_relaxed);
         m_compressedBytes.fetch_add(lockBs.bitstreamSizeInBytes, std::memory_order_relaxed);
@@ -1085,10 +1188,16 @@ bool NvEncD3D12ZeroCopy::ProcessSingleCompletedPacket(PendingPacket& pkt) {
         const uint64_t ivfPts = m_realtimeTimeline
             ? static_cast<uint64_t>(std::max<int64_t>(0, static_cast<int64_t>(lockBs.outputTimeStamp)))
             : pktIdx;
-        framedPkt.resize(12 + sz32);
-        std::memcpy(framedPkt.data() + 0, &sz32, 4);
-        std::memcpy(framedPkt.data() + 4, &ivfPts, 8);
-        std::memcpy(framedPkt.data() + 12, lockBs.bitstreamBufferPtr, sz32);
+        framedLen = 12u + sz32;
+        try {
+            if (m_completionScratchPkt.size() < framedLen) m_completionScratchPkt.resize(framedLen);
+            std::memcpy(m_completionScratchPkt.data() + 0, &sz32, 4);
+            std::memcpy(m_completionScratchPkt.data() + 4, &ivfPts, 8);
+            std::memcpy(m_completionScratchPkt.data() + 12, lockBs.bitstreamBufferPtr, sz32);
+        } catch (const std::bad_alloc&) {
+            scratchAllocOk = false;
+            framedLen = 0;
+        }
     }
 
     const NVENCSTATUS unlSt = m_fn.nvEncUnlockBitstream(m_encoder, m_bitstreamBufs[pkt.ioIdx]);
@@ -1110,8 +1219,8 @@ bool NvEncD3D12ZeroCopy::ProcessSingleCompletedPacket(PendingPacket& pkt) {
         ReleaseSRWLockExclusive(&m_ctx11Lock);
     }
 
-    // Closed Bidirectional Fence Proof (`Safety #4`): ONLY release slot for reuse when unlock + unmap + Signal ALL succeeded!
-    if (unlSt != NV_ENC_SUCCESS || unmapSt != NV_ENC_SUCCESS || FAILED(sigHr)) {
+    // Closed Bidirectional Fence Proof (`Safety #4`): ONLY release slot for reuse when alloc + unlock + unmap + Signal ALL succeeded!
+    if (!scratchAllocOk || unlSt != NV_ENC_SUCCESS || unmapSt != NV_ENC_SUCCESS || FAILED(sigHr)) {
         m_completionFailed.store(true, std::memory_order_release);
         m_anySlotQuarantined.store(true, std::memory_order_release);
         if (m_onSlotReleased) m_onSlotReleased(pkt.ringSlot, 0, true);
@@ -1122,8 +1231,8 @@ bool NvEncD3D12ZeroCopy::ProcessSingleCompletedPacket(PendingPacket& pkt) {
         m_onSlotReleased(pkt.ringSlot, pkt.releaseSignalVal, false);
     }
 
-    if (!framedPkt.empty()) {
-        if (!EnqueueMuxChunk(framedPkt.data(), framedPkt.size(), pkt.ptsUs, true)) {
+    if (framedLen > 0) {
+        if (!EnqueueMuxChunkMove(m_completionScratchPkt, framedLen, pkt.ptsUs, true)) {
             m_completionFailed.store(true, std::memory_order_release);
             return false;
         }
@@ -1402,6 +1511,23 @@ bool NvEncD3D12ZeroCopy::Stop(uint32_t timeoutMs) {
     if (m_stopAbortEvt)    { CloseHandle(m_stopAbortEvt);    m_stopAbortEvt    = nullptr; }
     if (m_muxWakeEvt)      { CloseHandle(m_muxWakeEvt);      m_muxWakeEvt      = nullptr; }
     if (m_muxSpaceEvt)     { CloseHandle(m_muxSpaceEvt);     m_muxSpaceEvt     = nullptr; }
+    if (m_completionScratchPkt.capacity() > (4u << 20)) {
+        std::vector<uint8_t>().swap(m_completionScratchPkt);
+    } else {
+        m_completionScratchPkt.clear();
+    }
+    AcquireSRWLockExclusive(&m_muxLock);
+    for (uint32_t i = 0; i < kMuxQueueCap; ++i) {
+        if (m_muxRing[i].bytes.capacity() > (4u << 20)) {
+            std::vector<uint8_t>().swap(m_muxRing[i].bytes);
+        } else {
+            m_muxRing[i].bytes.clear();
+        }
+        m_muxRing[i].len   = 0;
+        m_muxRing[i].ready = false;
+    }
+    m_muxWriteIdx = m_muxReadIdx = m_muxReadyCount = 0;
+    ReleaseSRWLockExclusive(&m_muxLock);
 
     AcquireSRWLockExclusive(&m_procLock);
     HANDLE stdinToClose = m_muxStdin;

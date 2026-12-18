@@ -15,11 +15,13 @@ public:
 private:
     HWINEVENTHOOK m_watch = nullptr;
     bool m_pending = false;
+    bool m_pendingUnfocused = false;
 };
 
 struct WindowStatus {
     bool        found         = false;
     bool        actionOk      = true;
+    bool        modifiedAny   = false;
     bool        zorderApplied = false;
     bool        stickyBottom  = false;
     bool        cloaked       = false;
@@ -54,6 +56,9 @@ public:
         bool disarmStickyOnKeep = false);
 
     bool IsStickyBottomActive() const { return m_stickyBottomActive.load(std::memory_order_acquire); }
+    bool HasSavedState() const { return m_hasSavedStateAtomic.load(std::memory_order_acquire); }
+    bool HasChangedZOrder() const { return m_changedZOrderAtomic.load(std::memory_order_acquire); }
+    WindowStatus RollbackSessionOverlay(bool disarmSticky, bool undoZOrderIfAdded);
     void Initialize();
     void UpdateEventHookOnWorker(bool shutdown = false);
     bool DisarmStickyBottom();
@@ -68,11 +73,13 @@ private:
     std::mutex            m_operations;
     HWND                  m_savedHwnd             = nullptr;
     bool                  m_hasSavedState         = false;
+    std::atomic<bool>     m_hasSavedStateAtomic{ false };
     bool                  m_savedFromBackground   = false;
     bool                  m_launchedInBackground  = false;
     HWND                  m_precedingWindow       = nullptr;
     bool                  m_wasTopmost            = false;
     bool                  m_changedZOrder         = false;
+    std::atomic<bool>     m_changedZOrderAtomic{ false };
     bool                  m_wasIconic             = false;
     bool                  m_wasVisible            = true;
 

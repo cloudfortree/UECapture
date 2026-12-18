@@ -3800,8 +3800,7 @@ void CameraSequencerController::OnGameThreadTick(uint64_t worldGen, bool authori
 
 std::string CameraSequencerController::HandleRpcCommand(const std::string& op, const std::string& jsonReq) {
     if (op == "camera_status") {
-        std::lock_guard lock(m_statusMu);
-        return m_publishedStatusJson + m_publishedReadbacksJson;
+        return GetPublishedStatusJson();
     }
 
     GtCommand cmd{};
@@ -3812,8 +3811,7 @@ std::string CameraSequencerController::HandleRpcCommand(const std::string& op, c
             return std::string("{\"ok\":false,\"error\":\"") + MiniJsonEscape(err) + "\"}";
         }
         if (parsed.mode == CameraMode::Keep) {
-            std::lock_guard lock(m_statusMu);
-            return m_publishedStatusJson + m_publishedReadbacksJson;
+            return GetPublishedStatusJson();
         }
         cmd.kind        = GtCommand::Kind::ApplyCamera;
         cmd.scope       = UndoScope::Persistent;
@@ -3958,31 +3956,65 @@ void CameraSequencerController::AppendReadback(AppliedRangeReadback rb) {
     m_readbacksDirty = true;
 }
 
-std::string CameraSequencerController::BuildStatusJsonLocked(bool includeReadbacks) const {
-    const CameraLayerState* lay = ActiveCamLayer();
-    const bool seqActive = !ActiveSeqRules().empty();
+std::string CameraSequencerController::FormatPublishedStatusPrefix(const PublishedStatusData& s) {
     std::ostringstream oss;
     oss << "{\"ok\":true"
-        << ",\"armed\":" << ((lay && lay->active) ? "true" : "false")
-        << ",\"session_camera_active\":" << (m_sessionCam.active ? "true" : "false")
-        << ",\"persistent_camera_active\":" << (m_persistentCam.active ? "true" : "false")
-        << ",\"anti_cut_active\":" << ((lay && lay->antiCutActive) ? "true" : "false")
-        << ",\"sequence_ranges_active\":" << (seqActive ? "true" : "false")
-        << ",\"timeline_triggered\":" << ((lay && lay->timelineTriggered) ? "true" : "false")
-        << ",\"timeline_elapsed_sec\":" << (lay ? lay->timelineElapsedSec : 0.0)
-        << ",\"trigger_fired_count\":" << m_triggerFiredCount
-        << ",\"anti_cut_suppressed_count\":" << m_antiCutSuppressedCount
-        << ",\"undo_stack_depth\":" << m_undoStack.size()
-        << ",\"deferred_undo_depth\":" << m_deferredUndo.size()
-        << ",\"pe_hook_mask\":" << m_activeMask.load(std::memory_order_acquire)
-        << ",\"want_pe_hooks\":" << (m_wantPeHooks.load(std::memory_order_acquire) ? "true" : "false")
-        << ",\"vec_size_bytes\":" << m_layouts.vec.totalSize
-        << ",\"set_frame_range_arg_count\":" << m_cached.setRangeArgCount
-        << ",\"has_process_event_post_hook\":" << (m_refl && m_refl->HasProcessEventPostHookSupport() ? "true" : "false")
-        << ",\"last_error\":\"" << MiniJsonEscape(m_lastError) << "\""
+        << ",\"armed\":" << (s.armed ? "true" : "false")
+        << ",\"session_camera_active\":" << (s.sessionCamActive ? "true" : "false")
+        << ",\"persistent_camera_active\":" << (s.persistentCamActive ? "true" : "false")
+        << ",\"anti_cut_active\":" << (s.antiCutActive ? "true" : "false")
+        << ",\"sequence_ranges_active\":" << (s.seqRangesActive ? "true" : "false")
+        << ",\"timeline_triggered\":" << (s.timelineTriggered ? "true" : "false")
+        << ",\"timeline_elapsed_sec\":" << s.timelineElapsedSec
+        << ",\"trigger_fired_count\":" << s.triggerFiredCount
+        << ",\"anti_cut_suppressed_count\":" << s.antiCutSuppressedCount
+        << ",\"undo_stack_depth\":" << s.undoStackDepth
+        << ",\"deferred_undo_depth\":" << s.deferredUndoDepth
+        << ",\"pe_hook_mask\":" << s.peHookMask
+        << ",\"want_pe_hooks\":" << (s.wantPeHooks ? "true" : "false")
+        << ",\"vec_size_bytes\":" << s.vecSizeBytes
+        << ",\"set_frame_range_arg_count\":" << s.setRangeArgCount
+        << ",\"has_process_event_post_hook\":" << (s.hasPePostHook ? "true" : "false")
+        << ",\"last_error\":\"" << MiniJsonEscape(s.lastError) << "\""
         << ",\"sequence_readbacks\":[";
-    if (includeReadbacks) oss << BuildReadbacksJson();
     return oss.str();
+}
+
+std::string CameraSequencerController::BuildStatusJsonLocked(bool includeReadbacks) const {
+    const CameraLayerState* lay = ActiveCamLayer();
+    PublishedStatusData s{};
+    s.armed                  = (lay && lay->active);
+    s.sessionCamActive       = m_sessionCam.active;
+    s.persistentCamActive    = m_persistentCam.active;
+    s.antiCutActive          = (lay && lay->antiCutActive);
+    s.seqRangesActive        = !ActiveSeqRules().empty();
+    s.timelineTriggered      = (lay && lay->timelineTriggered);
+    s.timelineElapsedSec     = lay ? lay->timelineElapsedSec : 0.0;
+    s.triggerFiredCount      = m_triggerFiredCount;
+    s.antiCutSuppressedCount = m_antiCutSuppressedCount;
+    s.undoStackDepth         = m_undoStack.size();
+    s.deferredUndoDepth      = m_deferredUndo.size();
+    s.peHookMask             = m_activeMask.load(std::memory_order_acquire);
+    s.wantPeHooks            = m_wantPeHooks.load(std::memory_order_acquire);
+    s.vecSizeBytes           = m_layouts.vec.totalSize;
+    s.setRangeArgCount       = m_cached.setRangeArgCount;
+    s.hasPePostHook          = (m_refl && m_refl->HasProcessEventPostHookSupport());
+    s.lastError              = m_lastError;
+    std::string out = FormatPublishedStatusPrefix(s);
+    if (includeReadbacks) out += BuildReadbacksJson();
+    return out;
+}
+
+std::string CameraSequencerController::GetPublishedStatusJson() const {
+    std::lock_guard lock(m_statusMu);
+    if (!m_hasPublishedSnapshot) {
+        return m_publishedStatusJson + m_publishedReadbacksJson;
+    }
+    if (m_cachedStatusSeq != m_publishedStatusSeq) {
+        m_publishedStatusJson = FormatPublishedStatusPrefix(m_publishedStatusData);
+        m_cachedStatusSeq     = m_publishedStatusSeq;
+    }
+    return m_publishedStatusJson + m_publishedReadbacksJson;
 }
 
 std::string CameraSequencerController::BuildReadbacksJson() const {
@@ -4006,15 +4038,37 @@ std::string CameraSequencerController::BuildReadbacksJson() const {
 }
 
 void CameraSequencerController::UpdatePublishedStatusSnapshot() {
-    std::string json = BuildStatusJsonLocked(false);
+    // Lazy JSON serialization (`PERF-08`): publish POD snapshot on GT ticks; serialize only on RPC read.
+    const CameraLayerState* lay = ActiveCamLayer();
     std::string ranges;
-    if (m_readbacksDirty) ranges = BuildReadbacksJson();
+    const bool needRanges = m_readbacksDirty;
+    if (needRanges) ranges = BuildReadbacksJson();
     std::lock_guard lock(m_statusMu);
-    if (m_readbacksDirty) {
+    m_publishedStatusData.armed                  = (lay && lay->active);
+    m_publishedStatusData.sessionCamActive       = m_sessionCam.active;
+    m_publishedStatusData.persistentCamActive    = m_persistentCam.active;
+    m_publishedStatusData.antiCutActive          = (lay && lay->antiCutActive);
+    m_publishedStatusData.seqRangesActive        = !ActiveSeqRules().empty();
+    m_publishedStatusData.timelineTriggered      = (lay && lay->timelineTriggered);
+    m_publishedStatusData.timelineElapsedSec     = lay ? lay->timelineElapsedSec : 0.0;
+    m_publishedStatusData.triggerFiredCount      = m_triggerFiredCount;
+    m_publishedStatusData.antiCutSuppressedCount = m_antiCutSuppressedCount;
+    m_publishedStatusData.undoStackDepth         = m_undoStack.size();
+    m_publishedStatusData.deferredUndoDepth      = m_deferredUndo.size();
+    m_publishedStatusData.peHookMask             = m_activeMask.load(std::memory_order_acquire);
+    m_publishedStatusData.wantPeHooks            = m_wantPeHooks.load(std::memory_order_acquire);
+    m_publishedStatusData.vecSizeBytes           = m_layouts.vec.totalSize;
+    m_publishedStatusData.setRangeArgCount       = m_cached.setRangeArgCount;
+    m_publishedStatusData.hasPePostHook          = (m_refl && m_refl->HasProcessEventPostHookSupport());
+    if (m_publishedStatusData.lastError != m_lastError) {
+        m_publishedStatusData.lastError = m_lastError;
+    }
+    if (needRanges) {
         m_publishedReadbacksJson = std::move(ranges);
         m_readbacksDirty = false;
     }
-    m_publishedStatusJson = std::move(json);
+    m_hasPublishedSnapshot = true;
+    ++m_publishedStatusSeq;
 }
 
 } // namespace uecap

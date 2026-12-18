@@ -1,4 +1,5 @@
 #include "deterministic_audio.h"
+#include "simd_pack.h"
 #include "early_observer.h"
 #include "minhook_lite.h"
 #include "qpc_clock.h"
@@ -259,7 +260,7 @@ void FoldChannelsFloat(
                 else { gainR[c] = kInvSqrt2; }
             }
         } else if (outCh > 2) {
-            if (b != 0u) {
+            if (b != 0u && effOutMask != 0u) {
                 for (uint16_t oc = 0; oc < outCh && oc < 16u; ++oc) {
                     if (outBits[oc] == b) {
                         directSlot[c] = static_cast<int>(oc);
@@ -458,37 +459,7 @@ uint64_t ComputeRationalSampleTarget(uint64_t stepK, uint32_t sampleRate, uint32
 }
 
 void FpsDoubleToRational(double fps, uint32_t& outNum, uint32_t& outDen) {
-    if (!(fps > 0.0)) {
-        outNum = 60;
-        outDen = 1;
-        return;
-    }
-    struct KnownRate { double approx; uint32_t num; uint32_t den; };
-    static constexpr KnownRate kKnown[] = {
-        { 23.976023976, 24000u, 1001u },
-        { 29.970029970, 30000u, 1001u },
-        { 47.952047952, 48000u, 1001u },
-        { 59.940059940, 60000u, 1001u },
-        { 119.88011988, 120000u, 1001u },
-    };
-    for (const auto& kr : kKnown) {
-        if (std::fabs(fps - kr.approx) < 0.002) {
-            outNum = kr.num;
-            outDen = kr.den;
-            return;
-        }
-    }
-    const double roundedInt = std::round(fps);
-    if (std::fabs(fps - roundedInt) < 1e-4 && roundedInt >= 1.0 && roundedInt <= 1000.0) {
-        outNum = static_cast<uint32_t>(roundedInt);
-        outDen = 1u;
-        return;
-    }
-    uint32_t n = static_cast<uint32_t>(std::max(1.0, std::round(fps * 1000.0)));
-    uint32_t d = 1000u;
-    const uint32_t g = std::gcd(n, d);
-    outNum = n / g;
-    outDen = d / g;
+    NormalizeFpsToRational(fps, outNum, outDen);
 }
 
 struct TrackedRenderStream {
@@ -626,9 +597,11 @@ struct DeterministicAudioManager::ProviderEntry {
 struct DeterministicAudioManager::ActiveSessionTrack {
     struct PreRollChunk {
         std::vector<uint8_t> data;
-        uint32_t             frames   = 0;
-        bool                 isSilent = false;
-        uint64_t             qpcUs    = 0;
+        uint32_t             frames        = 0;
+        bool                 isSilent      = false;
+        uint64_t             qpcUs         = 0;
+        bool                 discontinuity = false;
+        uint64_t             stepIndex     = UINT64_MAX;
     };
 
     uint64_t                             streamId            = 0;
@@ -678,8 +651,12 @@ struct DeterministicAudioManager::ActiveSessionTrack {
     uint64_t             upstreamPackets       = 0;
     uint64_t             upstreamNonZeroFrames = 0;
     uint64_t             speakerSuppressed     = 0;
-    bool                 discontinuityFlagged  = false;
-    bool                 upstreamMutedFlagged  = false;
+    bool                 discontinuityFlagged     = false;
+    bool                 firstDiscontinuityOrderedRecorded = false;
+    uint64_t             discontinuityCount       = 0;
+    uint64_t             firstDiscontinuityStep   = UINT64_MAX;
+    uint64_t             firstDiscontinuitySample = 0;
+    bool                 upstreamMutedFlagged     = false;
 
     // Pre-roll trim: how many initial sample frames correspond to discarded pre-roll steps before delivered frame 0
     uint64_t             trimHeadFrames        = 0;
@@ -2132,6 +2109,11 @@ bool DeterministicAudioManager::FlushTrackPreRollToDiskLocked(ActiveSessionState
         auto& front = tr.preRollQueue.front();
         const uint64_t needDrop = tr.trimHeadFrames - tr.discardedPreRollFrames;
         if (front.frames <= needDrop) {
+            if (front.discontinuity && !tr.firstDiscontinuityOrderedRecorded) {
+                tr.firstDiscontinuityOrderedRecorded = true;
+                tr.firstDiscontinuityStep            = front.stepIndex;
+                tr.firstDiscontinuitySample          = 0;
+            }
             tr.discardedPreRollFrames += front.frames;
             tr.queuedPreRollFrames = (tr.queuedPreRollFrames >= front.frames) ? (tr.queuedPreRollFrames - front.frames) : 0;
             tr.preRollQueue.pop_front();
@@ -2157,7 +2139,21 @@ bool DeterministicAudioManager::FlushTrackPreRollToDiskLocked(ActiveSessionState
         return true;
     }
 
-    // 2. Open streaming WAV file lazily once real post-pre-roll frames arrive
+    // 2. Drain any leading zero-frame discontinuity markers before opening the WAV lazily
+    while (!tr.preRollQueue.empty() && tr.preRollQueue.front().frames == 0) {
+        auto chunk = std::move(tr.preRollQueue.front());
+        tr.preRollQueue.pop_front();
+        if (chunk.discontinuity && !tr.firstDiscontinuityOrderedRecorded) {
+            tr.firstDiscontinuityOrderedRecorded = true;
+            tr.firstDiscontinuityStep            = chunk.stepIndex;
+            tr.firstDiscontinuitySample          = tr.writer.GetMetrics().framesWritten;
+        }
+    }
+    if (tr.preRollQueue.empty()) {
+        return true;
+    }
+
+    // 3. Open streaming WAV file lazily once real post-pre-roll frames arrive
     if (!tr.writerOpened) {
         if (!tr.writer.Open(tr.streamingWavPath, tr.format, tr.writerErr)) {
             tr.writerFailed = true;
@@ -2168,11 +2164,16 @@ bool DeterministicAudioManager::FlushTrackPreRollToDiskLocked(ActiveSessionState
         tr.writerOpened = true;
     }
 
-    // 3. Stream all post-pre-roll chunks directly to disk and free memory immediately
+    // 4. Stream all post-pre-roll chunks directly to disk and free memory immediately
     while (!tr.preRollQueue.empty()) {
         auto chunk = std::move(tr.preRollQueue.front());
         tr.preRollQueue.pop_front();
         tr.queuedPreRollFrames = (tr.queuedPreRollFrames >= chunk.frames) ? (tr.queuedPreRollFrames - chunk.frames) : 0;
+        if (chunk.discontinuity && !tr.firstDiscontinuityOrderedRecorded) {
+            tr.firstDiscontinuityOrderedRecorded = true;
+            tr.firstDiscontinuityStep            = chunk.stepIndex;
+            tr.firstDiscontinuitySample          = tr.writer.GetMetrics().framesWritten;
+        }
         if (chunk.frames == 0) continue;
         const void* ptr = (!chunk.isSilent && !chunk.data.empty()) ? chunk.data.data() : nullptr;
         if (!tr.writer.WriteFrames(ptr, chunk.frames, chunk.isSilent || !ptr, chunk.qpcUs, tr.writerErr)) {
@@ -2191,9 +2192,12 @@ bool DeterministicAudioManager::AppendOrderedTrackPcmLocked(
     const uint8_t*      data,
     uint32_t            frames,
     bool                isSilent,
-    uint64_t            qpcUs)
+    uint64_t            qpcUs,
+    bool                discontinuity,
+    uint64_t            stepIndex)
 {
-    if (frames == 0 || tr.writerFailed) return !tr.writerFailed;
+    if (tr.writerFailed) return false;
+    if (frames == 0 && !discontinuity) return true;
 
     if (!tr.headTrimLocked) {
         // Bounded pre-roll eviction: discard frames already proven to belong to skipped/excluded pre-roll steps!
@@ -2205,6 +2209,11 @@ bool DeterministicAudioManager::AppendOrderedTrackPcmLocked(
             auto& front = tr.preRollQueue.front();
             const uint64_t needDrop = confirmedTrim - tr.discardedPreRollFrames;
             if (front.frames <= needDrop) {
+                if (front.discontinuity && !tr.firstDiscontinuityOrderedRecorded) {
+                    tr.firstDiscontinuityOrderedRecorded = true;
+                    tr.firstDiscontinuityStep            = front.stepIndex;
+                    tr.firstDiscontinuitySample          = 0;
+                }
                 tr.discardedPreRollFrames += front.frames;
                 tr.queuedPreRollFrames = (tr.queuedPreRollFrames >= front.frames) ? (tr.queuedPreRollFrames - front.frames) : 0;
                 tr.preRollQueue.pop_front();
@@ -2230,15 +2239,22 @@ bool DeterministicAudioManager::AppendOrderedTrackPcmLocked(
         const uint64_t maxPreRollFrames = static_cast<uint64_t>(std::max<uint32_t>(tr.format.sampleRate, 48000u)) * 5ull;
         while (tr.queuedPreRollFrames + frames > maxPreRollFrames && !tr.preRollQueue.empty()) {
             auto& front = tr.preRollQueue.front();
+            if (front.discontinuity && !tr.firstDiscontinuityOrderedRecorded) {
+                tr.firstDiscontinuityOrderedRecorded = true;
+                tr.firstDiscontinuityStep            = front.stepIndex;
+                tr.firstDiscontinuitySample          = 0;
+            }
             tr.discardedPreRollFrames += front.frames;
             tr.queuedPreRollFrames = (tr.queuedPreRollFrames >= front.frames) ? (tr.queuedPreRollFrames - front.frames) : 0;
             tr.preRollQueue.pop_front();
         }
 
         ActiveSessionTrack::PreRollChunk chunk{};
-        chunk.frames   = frames;
-        chunk.isSilent = isSilent || !data;
-        chunk.qpcUs    = qpcUs;
+        chunk.frames        = frames;
+        chunk.isSilent      = isSilent || !data;
+        chunk.qpcUs         = qpcUs;
+        chunk.discontinuity = discontinuity;
+        chunk.stepIndex     = stepIndex;
         if (!chunk.isSilent) {
             const size_t bytes = static_cast<size_t>(frames) * tr.format.blockAlign;
             chunk.data.assign(data, data + bytes);
@@ -2257,6 +2273,11 @@ bool DeterministicAudioManager::AppendOrderedTrackPcmLocked(
     if (tr.discardedPreRollFrames < tr.trimHeadFrames) {
         const uint64_t remTrim = tr.trimHeadFrames - tr.discardedPreRollFrames;
         if (frames <= remTrim) {
+            if (discontinuity && !tr.firstDiscontinuityOrderedRecorded) {
+                tr.firstDiscontinuityOrderedRecorded = true;
+                tr.firstDiscontinuityStep            = stepIndex;
+                tr.firstDiscontinuitySample          = 0;
+            }
             tr.discardedPreRollFrames += frames;
             return true;
         }
@@ -2265,7 +2286,14 @@ bool DeterministicAudioManager::AppendOrderedTrackPcmLocked(
     }
 
     const uint32_t writeFrames = frames - offsetFrames;
-    if (writeFrames == 0) return true;
+    if (writeFrames == 0) {
+        if (discontinuity && !tr.firstDiscontinuityOrderedRecorded) {
+            tr.firstDiscontinuityOrderedRecorded = true;
+            tr.firstDiscontinuityStep            = stepIndex;
+            tr.firstDiscontinuitySample          = tr.writer.GetMetrics().framesWritten;
+        }
+        return true;
+    }
 
     if (!tr.writerOpened) {
         if (!tr.writer.Open(tr.streamingWavPath, tr.format, tr.writerErr)) {
@@ -2273,6 +2301,11 @@ bool DeterministicAudioManager::AppendOrderedTrackPcmLocked(
             return false;
         }
         tr.writerOpened = true;
+    }
+    if (discontinuity && !tr.firstDiscontinuityOrderedRecorded) {
+        tr.firstDiscontinuityOrderedRecorded = true;
+        tr.firstDiscontinuityStep            = stepIndex;
+        tr.firstDiscontinuitySample          = tr.writer.GetMetrics().framesWritten;
     }
     const uint8_t* ptr = (!isSilent && data) ? (data + static_cast<size_t>(offsetFrames) * tr.format.blockAlign) : nullptr;
     if (!tr.writer.WriteFrames(ptr, writeFrames, isSilent || !ptr, qpcUs, tr.writerErr)) {
@@ -2306,7 +2339,7 @@ void DeterministicAudioManager::FlushProviderReorderWindowLocked(
             }
             for (const auto& chunk : it->second) {
                 const uint8_t* ptr = (!chunk.isSilent && !chunk.data.empty()) ? chunk.data.data() : nullptr;
-                (void)AppendOrderedTrackPcmLocked(sess, tr, ptr, chunk.frames, chunk.isSilent, chunk.qpcUs);
+                (void)AppendOrderedTrackPcmLocked(sess, tr, ptr, chunk.frames, chunk.isSilent, chunk.qpcUs, chunk.discontinuity, chunk.stepIndex);
             }
             tr.stepReorderMap.erase(it);
             ++tr.minOpenStep;
@@ -2324,7 +2357,7 @@ void DeterministicAudioManager::FlushProviderReorderWindowLocked(
         }
         for (const auto& chunk : it->second) {
             const uint8_t* ptr = (!chunk.isSilent && !chunk.data.empty()) ? chunk.data.data() : nullptr;
-            (void)AppendOrderedTrackPcmLocked(sess, tr, ptr, chunk.frames, chunk.isSilent, chunk.qpcUs);
+            (void)AppendOrderedTrackPcmLocked(sess, tr, ptr, chunk.frames, chunk.isSilent, chunk.qpcUs, chunk.discontinuity, chunk.stepIndex);
         }
         tr.minOpenStep = it->first + 1;
     }
@@ -2592,7 +2625,7 @@ int32_t DeterministicAudioManager::SubmitProviderPcm(uint64_t providerId, const 
 
     const size_t expectedBytes = static_cast<size_t>(pkt->frame_count) * tr->format.blockAlign;
     const bool isSilent = (pkt->packet_flags & UECAP_AUDIO_PKT_FLAG_SILENT) != 0;
-    if (!isSilent && (!pkt->pcm_data || pkt->byte_size < expectedBytes)) {
+    if (!isSilent && expectedBytes > 0 && (!pkt->pcm_data || pkt->byte_size < expectedBytes)) {
         return UECAP_AUDIO_ERR_INVALID_ARG;
     }
 
@@ -2608,6 +2641,7 @@ int32_t DeterministicAudioManager::SubmitProviderPcm(uint64_t providerId, const 
         }
         if (tr->firstPacketQpcUs == 0) tr->firstPacketQpcUs = qpc;
 
+        const bool pktDiscont = (pkt->packet_flags & UECAP_AUDIO_PKT_FLAG_DISCONTINUITY) != 0;
         if (pkt->step_index != UINT64_MAX) {
             constexpr uint64_t kMaxReorderWindowSteps = 64ull;
             if (pkt->step_index < tr->minOpenStep ||
@@ -2617,9 +2651,11 @@ int32_t DeterministicAudioManager::SubmitProviderPcm(uint64_t providerId, const 
                 return UECAP_AUDIO_ERR_STATE_CONFLICT;
             }
             ActiveSessionTrack::PreRollChunk chunk{};
-            chunk.frames   = pkt->frame_count;
-            chunk.isSilent = isSilent || !pkt->pcm_data;
-            chunk.qpcUs    = qpc;
+            chunk.frames        = pkt->frame_count;
+            chunk.isSilent      = isSilent || !pkt->pcm_data;
+            chunk.qpcUs         = qpc;
+            chunk.discontinuity = pktDiscont;
+            chunk.stepIndex     = pkt->step_index;
             if (!chunk.isSilent && expectedBytes > 0) {
                 const auto* p = static_cast<const uint8_t*>(pkt->pcm_data);
                 chunk.data.assign(p, p + expectedBytes);
@@ -2628,14 +2664,17 @@ int32_t DeterministicAudioManager::SubmitProviderPcm(uint64_t providerId, const 
             FlushProviderReorderWindowLocked(*sess, *tr, pkt->step_index, false);
         } else {
             const uint8_t* ptr = (!isSilent && pkt->pcm_data) ? static_cast<const uint8_t*>(pkt->pcm_data) : nullptr;
-            (void)AppendOrderedTrackPcmLocked(*sess, *tr, ptr, pkt->frame_count, isSilent || !ptr, qpc);
+            (void)AppendOrderedTrackPcmLocked(*sess, *tr, ptr, pkt->frame_count, isSilent || !ptr, qpc, pktDiscont, UINT64_MAX);
         }
 
         tr->totalFramesReceived += pkt->frame_count;
         tr->upstreamPackets += 1;
         if (hadNonZero) tr->upstreamNonZeroFrames += pkt->frame_count;
         if (sess->providerSpeakerSuppressed) tr->speakerSuppressed += pkt->frame_count;
-        if ((pkt->packet_flags & UECAP_AUDIO_PKT_FLAG_DISCONTINUITY) != 0) tr->discontinuityFlagged = true;
+        if (pktDiscont) {
+            tr->discontinuityFlagged = true;
+            tr->discontinuityCount += 1;
+        }
         if ((pkt->packet_flags & UECAP_AUDIO_PKT_FLAG_UPSTREAM_MUTED) != 0) tr->upstreamMutedFlagged = true;
     }
 
@@ -2691,10 +2730,19 @@ bool DeterministicAudioManager::BeginSession(const DetAudioSessionConfig& cfg, s
         outErr = "deterministic_audio_session_already_active";
         return false;
     }
+    if (!IsSupportedExplicitMixChannels(cfg.mixChannels)) {
+        outErr = "unsupported_audio_mix_channels: supported layouts are 1, 2, 4, 6, 8 (or 0 for default 2)";
+        return false;
+    }
 
     auto sess = std::make_shared<ActiveSessionState>();
     sess->cfg = cfg;
-    FpsDoubleToRational(cfg.fps, sess->fpsNum, sess->fpsDen);
+    if (cfg.fpsNum > 0u && cfg.fpsDen > 0u) {
+        sess->fpsNum = cfg.fpsNum;
+        sess->fpsDen = cfg.fpsDen;
+    } else {
+        FpsDoubleToRational(cfg.fps, sess->fpsNum, sess->fpsDen);
+    }
     sess->startQpcUs        = NowQpcUs();
     sess->effectiveLookahead = std::clamp(cfg.maxStepLookahead, 1u, 32u);
 
@@ -3367,7 +3415,11 @@ bool DeterministicAudioManager::GenerateExplicitAntiAliasedMix(
             }
         }
     }
-    const uint16_t effCh = (targetChannels >= 1 && targetChannels <= 8) ? targetChannels : 2u;
+    if (!IsSupportedExplicitMixChannels(targetChannels)) {
+        outErr = "unsupported_audio_mix_channels: supported layouts are 1, 2, 4, 6, 8 (or 0 for default 2)";
+        return false;
+    }
+    const uint16_t effCh = (targetChannels == 0u) ? 2u : targetChannels;
 
     const uint64_t totalOutFrames = ComputeRationalSampleTarget(effectiveDeliveredSteps, effRate, sess.fpsNum, sess.fpsDen);
     if (totalOutFrames == 0) {
@@ -3582,7 +3634,10 @@ DetAudioSessionSummary DeterministicAudioManager::FinalizeSession(
     sum.tickDeltaMismatches           = sess->tickDeltaMismatches.load(std::memory_order_acquire);
     sum.oneFrameThreadLagZeroVerified = sess->oneFrameThreadLagZeroVerified.load(std::memory_order_acquire);
     sum.deviceSwitchDetected          = sess->deviceSwitchDetected.load(std::memory_order_acquire);
-    sum.speakerSuppressionActive      = sess->cfg.suppressSpeakers;
+    sum.speakerSuppressionRequested   = sess->cfg.suppressSpeakers;
+    sum.speakerSuppressionActive      = (sess->backend == "c_abi_provider")
+        ? sess->providerSpeakerSuppressed
+        : sess->cfg.suppressSpeakers;
     sum.audioDelivery                 = sess->cfg.audioDelivery;
     sum.audioCodec                    = sess->cfg.audioCodec;
     sum.sidecarJsonPath               = sess->cfg.sidecarJsonPath;
@@ -3904,9 +3959,28 @@ DetAudioSessionSummary DeterministicAudioManager::FinalizeSession(
         std::string wErr;
         {
             std::lock_guard pl(tr->pcmMu);
-            rep.upstreamPackets     = tr->upstreamPackets;
-            rep.upstreamNonZeroFrms = tr->upstreamNonZeroFrames;
-            rep.speakerSuppressed   = tr->speakerSuppressed;
+            rep.upstreamPackets      = tr->upstreamPackets;
+            rep.upstreamNonZeroFrms  = tr->upstreamNonZeroFrames;
+            rep.speakerSuppressed    = tr->speakerSuppressed;
+            rep.discontinuityFlagged     = tr->discontinuityFlagged;
+            rep.discontinuityCount       = tr->discontinuityCount;
+            rep.firstDiscontinuityStep   = tr->firstDiscontinuityStep;
+            rep.firstDiscontinuitySample = tr->firstDiscontinuitySample;
+            if (tr->discontinuityCount > 0) {
+                const bool isEarlier =
+                    (sum.discontinuityCount == 0) ||
+                    (tr->firstDiscontinuityStep != UINT64_MAX && sum.firstDiscontinuityStep != UINT64_MAX
+                        ? (tr->firstDiscontinuityStep < sum.firstDiscontinuityStep ||
+                           (tr->firstDiscontinuityStep == sum.firstDiscontinuityStep &&
+                            tr->firstDiscontinuitySample < sum.firstDiscontinuitySample))
+                        : (tr->firstDiscontinuitySample < sum.firstDiscontinuitySample));
+                if (isEarlier) {
+                    sum.firstDiscontinuityStreamId = tr->streamId;
+                    sum.firstDiscontinuityStep     = tr->firstDiscontinuityStep;
+                    sum.firstDiscontinuitySample   = tr->firstDiscontinuitySample;
+                }
+                sum.discontinuityCount += tr->discontinuityCount;
+            }
 
             const uint64_t availFrames = tr->writer.GetMetrics().framesWritten;
             const uint64_t quantumTol  = tr->wasapiStream ? static_cast<uint64_t>(tr->wasapiStream->periodFrames) : 512ull;
@@ -4098,6 +4172,10 @@ DetAudioSessionSummary DeterministicAudioManager::FinalizeSession(
                 sess->providerStepTimeoutHit = false;
             }
         }
+        const bool hasDiscontinuity = (sum.discontinuityCount > 0);
+        if (hasDiscontinuity) {
+            allStepsMatched = false;
+        }
         if (allStepsMatched && !sess->providerStepTimeoutHit && !sess->providerStepReadinessFailed && !providerFinalizeFailed) {
             stepBindingVerified = true;
             sum.stepBindingMode = "c_abi_explicit_step_tag";
@@ -4106,11 +4184,12 @@ DetAudioSessionSummary DeterministicAudioManager::FinalizeSession(
             capReason = providerFinalizeFailed ? ("provider_finalize_failed_" + std::to_string(providerFinalizeRc))
                       : (sess->providerStepTimeoutHit ? "provider_step_progress_timeout"
                       : (sess->providerStepReadinessFailed ? "provider_pre_step_readiness_failed"
+                      : (hasDiscontinuity ? "provider_packet_discontinuity"
                       : (anyStepOrderError ? "provider_step_order_or_gap_violation"
                       : (anyUntaggedTrack ? "provider_untagged_companion_stream_present"
                       : (anyBudgetMismatch ? "provider_step_sample_budget_mismatch"
                       : (anyProofMismatch ? "provider_step_frame_binding_mismatch"
-                                          : "provider_missing_explicit_step_frame_binding"))))));
+                                          : "provider_missing_explicit_step_frame_binding")))))));
         }
     } else if (sess->backend == "virtual_wasapi") {
         const bool asyncLagDegraded    = sess->virtualWasapiAsyncLagDetected.load(std::memory_order_acquire);
@@ -4309,7 +4388,10 @@ DetAudioSessionSummary DeterministicAudioManager::GetSummarySnapshot() const {
             std::lock_guard stl(m_activeSession->stepMu);
             live.firstTickMismatch = m_activeSession->firstTickMismatch;
         }
-        live.speakerSuppressionActive= m_activeSession->cfg.suppressSpeakers;
+        live.speakerSuppressionRequested = m_activeSession->cfg.suppressSpeakers;
+        live.speakerSuppressionActive    = (m_activeSession->backend == "c_abi_provider")
+            ? m_activeSession->providerSpeakerSuppressed
+            : m_activeSession->cfg.suppressSpeakers;
         live.audioDelivery           = m_activeSession->cfg.audioDelivery;
         live.audioCodec              = m_activeSession->cfg.audioCodec;
         live.masterWavPath           = m_activeSession->cfg.audioWavPath;
@@ -4345,8 +4427,17 @@ std::string DeterministicAudioManager::BuildEvidenceJson(const DetAudioSessionSu
         << ",\"one_frame_thread_lag_zero_verified\":" << (s.oneFrameThreadLagZeroVerified ? "true" : "false")
         << ",\"device_switch_detected\":" << (s.deviceSwitchDetected ? "true" : "false")
         << ",\"silent_due_to_session_mute\":" << (s.silentDueToSessionMute ? "true" : "false")
+        << ",\"speaker_suppression_requested\":" << (s.speakerSuppressionRequested ? "true" : "false")
         << ",\"speaker_suppression_active\":" << (s.speakerSuppressionActive ? "true" : "false")
-        << ",\"explicit_mix_generated\":" << (s.explicitMixGenerated ? "true" : "false")
+        << ",\"discontinuity_count\":" << s.discontinuityCount;
+    if (s.discontinuityCount > 0) {
+        oss << ",\"first_discontinuity\":{"
+            << "\"stream_id\":" << s.firstDiscontinuityStreamId
+            << ",\"step_index\":" << (s.firstDiscontinuityStep == UINT64_MAX ? -1LL : static_cast<long long>(s.firstDiscontinuityStep))
+            << ",\"sample_frame\":" << s.firstDiscontinuitySample
+            << "}";
+    }
+    oss << ",\"explicit_mix_generated\":" << (s.explicitMixGenerated ? "true" : "false")
         << ",\"fps_num\":" << s.fpsNum
         << ",\"fps_den\":" << s.fpsDen
         << ",\"delivered_video_frames\":" << s.deliveredVideoFrames
@@ -4414,6 +4505,10 @@ std::string DeterministicAudioManager::BuildEvidenceJson(const DetAudioSessionSu
             << ",\"upstream_packets\":" << t.upstreamPackets
             << ",\"upstream_nonzero_frames\":" << t.upstreamNonZeroFrms
             << ",\"speaker_suppressed_frames\":" << t.speakerSuppressed
+            << ",\"discontinuity_flagged\":" << (t.discontinuityFlagged ? "true" : "false")
+            << ",\"discontinuity_count\":" << t.discontinuityCount
+            << ",\"first_discontinuity_step\":" << (t.firstDiscontinuityStep == UINT64_MAX ? -1LL : static_cast<long long>(t.firstDiscontinuityStep))
+            << ",\"first_discontinuity_sample\":" << t.firstDiscontinuitySample
             << "}";
     }
     oss << "]}";

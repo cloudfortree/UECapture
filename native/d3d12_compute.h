@@ -86,7 +86,18 @@ public:
         bool                  hasPrev,
         simd::FrameTelemetry& outTel);
 
+    // Invalidate cached SRV/UAV descriptor entries whenever plugin-owned resources are recreated or retired (`PERF-05`).
+    void InvalidateDescriptorCache();
+
 private:
+    struct CachedDescriptorEntry {
+        ID3D12Resource* resource = nullptr;
+        DXGI_FORMAT     format   = DXGI_FORMAT_UNKNOWN;
+        UINT            numElems = 0;
+        bool            isBuffer = false;
+        bool            valid    = false;
+    };
+
     ID3D12Device*              m_device         = nullptr;
     ID3D12RootSignature*       m_rootSig        = nullptr;
     ID3D12PipelineState*       m_psoConvert     = nullptr;
@@ -96,6 +107,7 @@ private:
     UINT                       m_descStep       = 0;
     ID3D12Resource*            m_telemetryUav[kTelemetrySlots]{};
     ID3D12Resource*            m_telemetryRb[kTelemetrySlots]{};
+    CachedDescriptorEntry      m_descCache[kTelemetrySlots * 4]{};
     std::string                m_initDiag;
 };
 

@@ -1,5 +1,6 @@
 #include "qpc_clock.h"
 #include "capture_manager.h"
+#include "background_input_guard.h"
 #include "mini_json.h"
 #include "ue4ss_bridge.h"
 
@@ -393,6 +394,17 @@ bool CaptureManager::InitializeCommon(const wchar_t* modRootDir, bool runLateFal
         m_modUnloading.store(false, std::memory_order_release);
         ReleaseSRWLockExclusive(&m_ctrlLock);
     }
+    ReapExitedThreadsLocked();
+    if (m_deferredShutdownCleanupPending.load(std::memory_order_acquire) &&
+        !HasActiveLifecycleWorkLocked())
+    {
+        m_deferredShutdownCleanupPending.store(false, std::memory_order_release);
+        FinalizeShutdownResourcesLocked();
+    }
+    if (m_shuttingDown.load(std::memory_order_acquire) && m_initialized.load(std::memory_order_acquire)) {
+        // Prior shutdown is still draining an active thread/provider; refuse re-entry until cleanup completes.
+        return false;
+    }
     bool expected = false;
     if (!m_initialized.compare_exchange_strong(expected, true)) {
         if (runLateFallbackImmediately && !EarlyObserver::Instance().HasSwapChainHooks()) {
@@ -478,6 +490,7 @@ bool CaptureManager::InitializeCommon(const wchar_t* modRootDir, bool runLateFal
     m_encWakeEvt     = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     m_encSpaceEvt    = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     m_gtRestoreQueuedEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    m_activateDoneEvt = CreateEventW(nullptr, TRUE, TRUE, nullptr);
     m_doneEvt        = CreateEventW(nullptr, TRUE, TRUE, nullptr);
     m_hooksBypass.store(false, std::memory_order_release);
 
@@ -513,13 +526,19 @@ bool CaptureManager::InitializeCommon(const wchar_t* modRootDir, bool runLateFal
         m_workerRunning.store(true, std::memory_order_release);
     }
     m_encThread    = CreateThread(nullptr, 0, EncoderWriteThreadProc, this, 0, nullptr);
+    if (m_encThread) {
+        m_encThreadRunning.store(true, std::memory_order_release);
+    }
     m_pipeThread   = CreateThread(nullptr, 0, PipeServerThreadProc, this, 0, nullptr);
+    if (m_pipeThread) {
+        m_pipeThreadRunning.store(true, std::memory_order_release);
+    }
 
     WriteStatusSnapshotFile();
     return m_hooksInstalled.load(std::memory_order_acquire);
 }
 
-void CaptureManager::OnModUninstalling(bool insideCallback) {
+void CaptureManager::OnModUninstalling(bool insideCallback, bool deferWindowRestore) {
     AcquireSRWLockExclusive(&m_ctrlLock);
     ++m_lifecycleGen;
     m_modUnloading.store(true, std::memory_order_seq_cst);
@@ -530,22 +549,68 @@ void CaptureManager::OnModUninstalling(bool insideCallback) {
         m_gtDeadline.store(0, std::memory_order_release);
         m_abortDrain.store(true, std::memory_order_release);
     }
+    const HWND observedHwnd = m_lastObservedHwnd;
     ReleaseSRWLockExclusive(&m_ctrlLock);
     if (m_presentTickAckEvt) SetEvent(m_presentTickAckEvt);
 
-    if (st == SessionState::Starting || st == SessionState::Recording) {
-        RequestStopInternal("mod_uninstall");
+    auto isObservedOwner = [&]() -> bool {
+        if (!observedHwnd || !IsWindow(observedHwnd)) return false;
+        DWORD pid = 0;
+        const DWORD liveTid = GetWindowThreadProcessId(observedHwnd, &pid);
+        return pid == GetCurrentProcessId() && liveTid == GetCurrentThreadId();
+    };
+    const bool onWinOwner = !insideCallback && (m_windowSession.IsWindowOwnerCurrentThread() || isObservedOwner());
+    const bool shouldDeferWin = !insideCallback && (deferWindowRestore || onWinOwner);
+    if (st == SessionState::Starting || st == SessionState::Recording || st == SessionState::Draining) {
+        if (st == SessionState::Starting || st == SessionState::Recording) {
+            RequestStopInternal("mod_uninstall");
+        }
         if (insideCallback) {
             // Do not block inside an active UE4SS callback stack; worker finalizes asynchronously
             // and `DeferredTeardownThreadProc` calls `WaitUnloadSessionDrain` after unwinding.
             return;
         }
+        if (shouldDeferWin) {
+            m_windowSession.DisarmSizeLock();
+            m_windowSession.SetDeferCrossThreadEndSession(true);
+        }
         if (m_doneEvt) WaitForSingleObject(m_doneEvt, 5000);
+        if (onWinOwner && !deferWindowRestore) {
+            FinishModUninstallingWindowRestore();
+        }
+    } else if (deferWindowRestore && !insideCallback) {
+        m_windowSession.DisarmSizeLock();
+        m_windowSession.SetDeferCrossThreadEndSession(true);
     }
     m_camSeqController.CancelPendingSession(m_sessionId.load(std::memory_order_acquire));
     if (!insideCallback) {
         m_audioRecorder.Stop(3000);
     }
+}
+
+void CaptureManager::FinishModUninstallingWindowRestore() {
+    const bool onOwnerNow = m_windowSession.IsWindowOwnerCurrentThread();
+    if (!onOwnerNow) {
+        // Allow cross-thread restore when GT != window owner, AFTER GT has already recorded any third-resolution takeover.
+        m_windowSession.SetDeferCrossThreadEndSession(false);
+    }
+    bool usedTakeover = false;
+    const bool ownerRestored = RestoreWindowSessionWithTakeover(
+        m_sessionId.load(std::memory_order_acquire), &usedTakeover);
+    if (onOwnerNow) {
+        m_windowSession.SetDeferCrossThreadEndSession(false);
+    }
+    AcquireSRWLockExclusive(&m_ctrlLock);
+    if (m_hasLatchedWinSessionSnap) {
+        m_latchedWinSessionSnap.restorePending = !ownerRestored;
+        if (ownerRestored) {
+            m_latchedWinSessionSnap.active    = false;
+            m_latchedWinSessionSnap.lockArmed = false;
+            if (usedTakeover) m_sourcePhase = "user_takeover";
+            else if (m_sourcePhase == "locked") m_sourcePhase = "restored";
+        }
+    }
+    ReleaseSRWLockExclusive(&m_ctrlLock);
 }
 
 void CaptureManager::WakeWorker() {
@@ -558,9 +623,28 @@ void CaptureManager::WaitUnloadSessionDrain(uint32_t timeoutMs) {
     SessionState st = m_state.load(std::memory_order_acquire);
     if (st == SessionState::Starting || st == SessionState::Recording || st == SessionState::Draining) {
         if (GetCurrentThreadId() == m_workerThreadId.load(std::memory_order_acquire)) {
-            // Already running on `WorkerThreadProc`: finalize directly instead of self-waiting on `m_doneEvt`!
-            while (m_publishing.load(std::memory_order_acquire)) Sleep(1);
-            FinalizeRecordingOnWorker("mod_uninstall");
+            // Already running on `WorkerThreadProc`: wait for any active start/publish transaction,
+            // then finalize ONLY if it finished and the session is still in an active non-finalized state.
+            const ULONGLONG actWaitEnd = GetTickCount64() + std::min<uint32_t>(timeoutMs, 10000u);
+            while (m_publishing.load(std::memory_order_acquire) ||
+                   m_sessionActivateInFlight.load(std::memory_order_acquire) ||
+                   m_detAudioBeginInFlight.load(std::memory_order_acquire))
+            {
+                const ULONGLONG now = GetTickCount64();
+                if (now >= actWaitEnd) break;
+                if (m_activateDoneEvt && (m_sessionActivateInFlight.load(std::memory_order_acquire) ||
+                                          m_detAudioBeginInFlight.load(std::memory_order_acquire))) {
+                    WaitForSingleObject(m_activateDoneEvt, static_cast<DWORD>(std::min<ULONGLONG>(10u, actWaitEnd - now)));
+                } else {
+                    Sleep(1);
+                }
+            }
+            if (!m_publishing.load(std::memory_order_acquire) &&
+                !m_sessionActivateInFlight.load(std::memory_order_acquire) &&
+                !m_detAudioBeginInFlight.load(std::memory_order_acquire))
+            {
+                FinalizeRecordingOnWorker("mod_uninstall");
+            }
         } else if (m_doneEvt) {
             WaitForSingleObject(m_doneEvt, timeoutMs);
         }
@@ -648,9 +732,11 @@ bool CaptureManager::HostSinkAdapter::SubmitEngineAck(
     } else if (!finalApplied) {
         m_owner->m_camSeqController.CancelPendingSession(sid);
     }
-    const bool ackAccepted = m_owner->ApplyEngineAckInternal(sid, finalApplied, finalErr, detCs);
+    const bool ackAccepted = m_owner->ApplyEngineAckInternal(sid, finalApplied, finalErr, detCs, false);
     if (ackAccepted && finalApplied) {
-        m_owner->m_camSeqController.NotifyCaptureStartedOnGameThread(sid);
+        if (m_owner->m_state.load(std::memory_order_acquire) == SessionState::Recording) {
+            m_owner->m_camSeqController.NotifyCaptureStartedOnGameThread(sid);
+        }
     } else if (!ackAccepted && finalApplied) {
         m_owner->m_camSeqController.RequestRestoreScopeOnGameThread(
             CameraSequencerController::UndoScope::Session, sid);
@@ -689,6 +775,27 @@ bool CaptureManager::HostSinkAdapter::BeforeEngineRestoreOnGameThread(uint64_t s
     const bool ok = m_owner->m_camSeqController.RequestRestoreScopeOnGameThread(
         CameraSequencerController::UndoScope::Session, sessionId);
     return ok && !m_owner->m_camSeqController.HasActiveOrPendingSessionUndo(sessionId);
+}
+
+bool CaptureManager::HostSinkAdapter::HasPendingWindowResize(uint64_t sessionId) const {
+    return m_owner->m_sessionId.load(std::memory_order_acquire) == sessionId &&
+           m_owner->m_windowSession.HasPendingResize();
+}
+
+bool CaptureManager::HostSinkAdapter::GetPendingWindowResizeSize(uint64_t sessionId, uint32_t& outW, uint32_t& outH) const {
+    outW = 0;
+    outH = 0;
+    if (m_owner->m_sessionId.load(std::memory_order_acquire) != sessionId) return false;
+    const WindowSessionSnapshot snap = m_owner->m_windowSession.GetSnapshot();
+    if (!snap.active || snap.targetW == 0u || snap.targetH == 0u) return false;
+    outW = snap.targetW;
+    outH = snap.targetH;
+    return true;
+}
+
+bool CaptureManager::HostSinkAdapter::ApplyPendingWindowResizeOnGameThread(uint64_t sessionId, std::string& outErr) {
+    if (m_owner->m_sessionId.load(std::memory_order_acquire) != sessionId) return true;
+    return m_owner->m_windowSession.ApplyPendingResize(outErr);
 }
 
 bool CaptureManager::HostSinkAdapter::TryHandoffCameraCutToNewerLayer(
@@ -736,7 +843,6 @@ void CaptureManager::Shutdown() {
     ++m_lifecycleGen;
     m_startSealed = true;
     ReleaseSRWLockExclusive(&m_ctrlLock);
-    m_windowGuard.DisarmStickyBottom();
     RequestStopInternal("shutdown");
     const uint32_t gtDrainMs = std::min<uint32_t>(m_shutdownProbeDrainTimeoutMs.load(std::memory_order_acquire), 3000u);
     const bool gtCallbacksDrained = Ue4ssBridge::Instance().PrepareForDirectCaptureShutdown(gtDrainMs);
@@ -756,10 +862,20 @@ void CaptureManager::Shutdown() {
     m_encoder.ForceTerminateChild();
     if (m_workerWakeEvt)  SetEvent(m_workerWakeEvt);
 
+    auto disarmHostGuardsOnEarlyExit = [&]() {
+        (void)RestoreWindowSessionWithTakeover(m_sessionId.load(std::memory_order_acquire));
+        m_windowSession.SetDeferCrossThreadEndSession(false);
+        m_windowGuard.DisarmStickyBottom();
+        BackgroundInputGuard::Instance().SetSessionUnfocusedGuard(false);
+        BackgroundInputGuard::Instance().SetUnfocusedGuard(false);
+        BackgroundInputGuard::Instance().SetActive(false);
+    };
+
     if (!gtCallbacksDrained) {
         // Active/re-entrant UE4SS GT callback or host `UnregisterCallback()` did not drain within budget:
         // fail closed BEFORE signaling `m_shutdownEvt`, resetting `EngineGtController`, or destroying backends
         // so live host callbacks/executors and fallback worker drains remain 100% protected!
+        disarmHostGuardsOnEarlyExit();
         return;
     }
 
@@ -774,48 +890,144 @@ void CaptureManager::Shutdown() {
     if (m_encWakeEvt)     SetEvent(m_encWakeEvt);
     if (m_encSpaceEvt)    SetEvent(m_encSpaceEvt);
 
+    bool onWinOwnerAtShut = m_windowSession.IsWindowOwnerCurrentThread();
+    if (!onWinOwnerAtShut) {
+        HWND obsHwnd = nullptr;
+        AcquireSRWLockShared(&m_ctrlLock);
+        obsHwnd = m_lastObservedHwnd;
+        ReleaseSRWLockShared(&m_ctrlLock);
+        if (obsHwnd && IsWindow(obsHwnd)) {
+            DWORD pid = 0;
+            onWinOwnerAtShut = (GetWindowThreadProcessId(obsHwnd, &pid) == GetCurrentThreadId() && pid == GetCurrentProcessId());
+        }
+    }
+    if (onWinOwnerAtShut) {
+        m_windowSession.DisarmSizeLock();
+        m_windowSession.SetDeferCrossThreadEndSession(true);
+    }
     bool allThreadsExited = true;
     if (m_pipeThread) {
         if (WaitForSingleObject(m_pipeThread, 3000) == WAIT_OBJECT_0) {
             CloseHandle(m_pipeThread);
             m_pipeThread = nullptr;
+            m_pipeThreadRunning.store(false, std::memory_order_release);
         } else {
             allThreadsExited = false;
         }
     }
     if (m_workerThread) {
-        if (WaitForSingleObject(m_workerThread, 8000) != WAIT_OBJECT_0) {
+        bool workerDone = (WaitForSingleObject(m_workerThread, 8000) == WAIT_OBJECT_0);
+        if (!workerDone) {
             m_encoder.ForceTerminateChild();
-            if (WaitForSingleObject(m_workerThread, 3000) != WAIT_OBJECT_0) allThreadsExited = false;
+            workerDone = (WaitForSingleObject(m_workerThread, 3000) == WAIT_OBJECT_0);
         }
-        if (allThreadsExited) {
+        if (workerDone) {
             CloseHandle(m_workerThread);
             m_workerThread = nullptr;
+            m_workerRunning.store(false, std::memory_order_release);
+        } else {
+            allThreadsExited = false;
         }
     }
     if (m_encThread) {
-        if (WaitForSingleObject(m_encThread, 5000) != WAIT_OBJECT_0) {
+        bool encDone = (WaitForSingleObject(m_encThread, 5000) == WAIT_OBJECT_0);
+        if (!encDone) {
             m_encoder.ForceTerminateChild();
-            if (WaitForSingleObject(m_encThread, 3000) != WAIT_OBJECT_0) allThreadsExited = false;
+            encDone = (WaitForSingleObject(m_encThread, 3000) == WAIT_OBJECT_0);
         }
-        if (allThreadsExited) {
+        if (encDone) {
             CloseHandle(m_encThread);
             m_encThread = nullptr;
+            m_encThreadRunning.store(false, std::memory_order_release);
+        } else {
+            allThreadsExited = false;
         }
     }
     if (!m_audioRecorder.Stop(3000)) {
         allThreadsExited = false;
     }
 
-    if (!allThreadsExited) {
+    if (!allThreadsExited ||
+        m_sessionActivateInFlight.load(std::memory_order_seq_cst) ||
+        m_detAudioBeginInFlight.load(std::memory_order_seq_cst))
+    {
+        m_deferredShutdownCleanupPending.store(true, std::memory_order_seq_cst);
+        ReapExitedThreadsLocked();
+        if (HasActiveLifecycleWorkLocked() || m_audioRecorder.IsActive()) {
+            disarmHostGuardsOnEarlyExit();
+            return;
+        }
+        m_deferredShutdownCleanupPending.store(false, std::memory_order_seq_cst);
+    }
+    FinalizeShutdownResourcesLocked();
+}
+
+void CaptureManager::ReapExitedThreadsLocked() {
+    const DWORD curTid = GetCurrentThreadId();
+    auto reap = [&](HANDLE& h, std::atomic<bool>& running, std::atomic<DWORD>& tidAtomic) {
+        if (!h) return;
+        const DWORD tid = tidAtomic.load(std::memory_order_acquire);
+        if (tid != 0 && tid == curTid) return;
+        if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+            CloseHandle(h);
+            h = nullptr;
+            running.store(false, std::memory_order_release);
+            tidAtomic.store(0, std::memory_order_release);
+        }
+    };
+    reap(m_pipeThread, m_pipeThreadRunning, m_pipeThreadId);
+    reap(m_workerThread, m_workerRunning, m_workerThreadId);
+    reap(m_encThread, m_encThreadRunning, m_encThreadId);
+}
+
+bool CaptureManager::HasActiveLifecycleWorkLocked() const {
+    return m_sessionActivateInFlight.load(std::memory_order_seq_cst) ||
+           m_detAudioBeginInFlight.load(std::memory_order_seq_cst) ||
+           m_workerRunning.load(std::memory_order_seq_cst) ||
+           m_encThreadRunning.load(std::memory_order_seq_cst) ||
+           m_pipeThreadRunning.load(std::memory_order_seq_cst);
+}
+
+bool CaptureManager::RestoreWindowSessionWithTakeover(uint64_t sid, bool* outUsedTakeover) {
+    const auto ut = m_gtController.ConsumeUserDisplayTakeover(sid);
+    const WindowRestoreOverride ovr{ ut.active, ut.resX, ut.resY, ut.mode };
+    const bool ok = m_windowSession.EndSession(ut.active ? &ovr : nullptr);
+    if (outUsedTakeover) {
+        *outUsedTakeover = ut.active || m_windowSession.GetSnapshot().usedUserTakeover;
+    }
+    return ok;
+}
+
+void CaptureManager::CompleteDeferredShutdown() {
+    std::lock_guard lock(m_lifecycle);
+    if (!m_shuttingDown.load(std::memory_order_acquire) ||
+        !m_deferredShutdownCleanupPending.load(std::memory_order_acquire))
+    {
         return;
     }
+    ReapExitedThreadsLocked();
+    if (HasActiveLifecycleWorkLocked()) {
+        return;
+    }
+    if (m_audioRecorder.IsActive() && !m_audioRecorder.Stop(3000)) {
+        return;
+    }
+    m_deferredShutdownCleanupPending.store(false, std::memory_order_release);
+    FinalizeShutdownResourcesLocked();
+}
 
+void CaptureManager::FinalizeShutdownResourcesLocked() {
     // 2. Wait for all active hook callbacks to exit (`m_activeHookCalls == 0`) BEFORE touching backends (`Safety #5`)!
     for (int i = 0; i < 400 && m_activeHookCalls.load(std::memory_order_seq_cst) != 0; ++i) {
         Sleep(5);
     }
     if (m_activeHookCalls.load(std::memory_order_seq_cst) != 0) {
+        m_windowSession.DisarmSizeLock();
+        m_windowSession.SetDeferCrossThreadEndSession(false);
+        m_windowGuard.DisarmStickyBottom();
+        BackgroundInputGuard::Instance().SetSessionUnfocusedGuard(false);
+        BackgroundInputGuard::Instance().SetUnfocusedGuard(false);
+        BackgroundInputGuard::Instance().SetActive(false);
         return;
     }
 
@@ -839,8 +1051,10 @@ void CaptureManager::Shutdown() {
 
     AcquireSRWLockExclusive(&m_ctrlLock);
     m_prewarmHint = PrewarmSwapChainHint{};
+    ResetSourceStabilityLocked();
     m_lastObservedScIdentity = nullptr;
     m_lastObservedHwnd = nullptr;
+    m_deferredActivationCleanupSid = 0;
     m_liveRhi.store(0);
     m_liveWidth.store(0);
     m_liveHeight.store(0);
@@ -852,8 +1066,13 @@ void CaptureManager::Shutdown() {
     m_lastPrimaryPresentTid.store(0);
     ReleaseSRWLockExclusive(&m_ctrlLock);
 
+    (void)RestoreWindowSessionWithTakeover(m_sessionId.load(std::memory_order_acquire));
+    m_windowSession.SetDeferCrossThreadEndSession(false);
+    m_windowGuard.DisarmStickyBottom();
+    BackgroundInputGuard::Instance().Shutdown();
     m_d3d12.Shutdown();
     m_d3d11.Shutdown();
+    InvalidateCachedVramAdapter();
     {
         std::lock_guard budgetLock(m_statusBudgetMu);
         m_statusBudgetUntil = 0;
@@ -870,8 +1089,16 @@ void CaptureManager::Shutdown() {
     if (m_encWakeEvt)    { CloseHandle(m_encWakeEvt);    m_encWakeEvt    = nullptr; }
     if (m_encSpaceEvt)   { CloseHandle(m_encSpaceEvt);   m_encSpaceEvt   = nullptr; }
     if (m_gtRestoreQueuedEvt) { CloseHandle(m_gtRestoreQueuedEvt); m_gtRestoreQueuedEvt = nullptr; }
+    if (m_activateDoneEvt)    { CloseHandle(m_activateDoneEvt);    m_activateDoneEvt    = nullptr; }
     if (m_doneEvt)       { CloseHandle(m_doneEvt);       m_doneEvt       = nullptr; }
+    if (m_pipeThread)   { CloseHandle(m_pipeThread);   m_pipeThread   = nullptr; }
+    if (m_workerThread) { CloseHandle(m_workerThread); m_workerThread = nullptr; }
+    if (m_encThread)    { CloseHandle(m_encThread);    m_encThread    = nullptr; }
+    m_pipeThreadId.store(0, std::memory_order_release);
+    m_workerThreadId.store(0, std::memory_order_release);
+    m_encThreadId.store(0, std::memory_order_release);
     m_modUnloading.store(false, std::memory_order_release);
+    m_shuttingDown.store(false, std::memory_order_release);
     m_initialized.store(false);
 }
 
@@ -883,6 +1110,9 @@ void CaptureManager::OnSwapChainCreated(IDXGISwapChain* sc, IUnknown* pDevice) {
         CanonicalUnk(D3D12Backend::UnwrapSwapChain(sc).Get()) == bound) {
         m_lastObservedScIdentity = nullptr; // Recycled COM address.
         m_liveColorSpaceExplicit.store(false, std::memory_order_release);
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        ResetSourceStabilityLocked();
+        ReleaseSRWLockExclusive(&m_ctrlLock);
     }
     m_d3d12.RegisterSwapChainQueue(sc, pDevice);
 }
@@ -915,6 +1145,10 @@ HRESULT CaptureManager::OnSetColorSpace1(IDXGISwapChain3* sc, DXGI_COLOR_SPACE_T
             m_liveColorSpace.store(static_cast<int>(colorSpace), std::memory_order_relaxed);
             m_liveColorSpaceExplicit.store(true, std::memory_order_release);
             m_prewarmHint.colorSpace = colorSpace;
+            m_prewarmHint.colorSpaceExplicit = true;
+        }
+        if (id && id == m_sourceStableScId && (m_sourceStableCs != colorSpace || !m_sourceStableCsExplicit)) {
+            ResetSourceStabilityLocked();
         }
         ReleaseSRWLockExclusive(&m_ctrlLock);
     }
@@ -932,6 +1166,15 @@ HRESULT CaptureManager::OnResizeBuffers(
     HRESULT hr = origResize ? origResize(sc, bufCount, w, h, fmt, flags) : E_FAIL;
     m_d3d12.OnAfterResizeBuffers(sc, hr);
     m_d3d11.OnAfterResizeBuffers();
+    if (SUCCEEDED(hr) && sc) {
+        auto nativeSc = D3D12Backend::UnwrapSwapChain(sc);
+        IUnknown* id = CanonicalUnk(nativeSc.Get());
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        if (id && (id == m_sourceStableScId || m_sourceStableScId == nullptr)) {
+            ResetSourceStabilityLocked();
+        }
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+    }
     if (m_windowGuard.IsStickyBottomActive()) {
         m_stickyWindowCheckPending.store(true, std::memory_order_release);
         WakeWorker();
@@ -954,6 +1197,15 @@ HRESULT CaptureManager::OnResizeBuffers1(
     }
     m_d3d12.OnAfterResizeBuffers(sc, hr, ppQueues != nullptr);
     m_d3d11.OnAfterResizeBuffers();
+    if (SUCCEEDED(hr) && sc) {
+        auto nativeSc = D3D12Backend::UnwrapSwapChain(sc);
+        IUnknown* id = CanonicalUnk(nativeSc.Get());
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        if (id && (id == m_sourceStableScId || m_sourceStableScId == nullptr)) {
+            ResetSourceStabilityLocked();
+        }
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+    }
     if (m_windowGuard.IsStickyBottomActive()) {
         m_stickyWindowCheckPending.store(true, std::memory_order_release);
         WakeWorker();
@@ -1057,6 +1309,7 @@ LiveCaptureStatusSnapshot CaptureManager::QueryLiveStatusSnapshot() {
     snap.swapchainHeight     = m_liveHeight.load(std::memory_order_relaxed);
     snap.swapchainFormat     = DxgiFormatName(static_cast<DXGI_FORMAT>(m_liveFormat.load(std::memory_order_relaxed)));
     snap.swapchainColorSpace = m_liveColorSpace.load(std::memory_order_relaxed);
+    snap.swapchainColorSpaceExplicit = m_liveColorSpaceExplicit.load(std::memory_order_acquire);
 
     const int rhi = m_liveRhi.load(std::memory_order_acquire);
     RuntimeGpuCapabilities caps{};
@@ -1083,11 +1336,72 @@ LiveCaptureStatusSnapshot CaptureManager::QueryLiveStatusSnapshot() {
     return snap;
 }
 
+void CaptureManager::RecordPresentCostSample(uint64_t costUs) noexcept {
+    uint32_t bin = 0;
+    if (costUs >= 16u) {
+        uint32_t exp = 4;
+        uint64_t v = costUs >> 4;
+        while (v > 1u && exp < 34u) {
+            v >>= 1;
+            ++exp;
+        }
+        const uint32_t sub = static_cast<uint32_t>((costUs >> (exp - 1u)) & 1u);
+        bin = 1u + (exp - 4u) * 2u + sub;
+        if (bin >= kPresentCostHistogramBins) bin = kPresentCostHistogramBins - 1u;
+    }
+    m_presentCostBins[bin].fetch_add(1u, std::memory_order_relaxed);
+}
+
+uint64_t CaptureManager::ComputePresentCostPercentileUs(uint32_t pct) const noexcept {
+    uint64_t total = 0;
+    uint32_t counts[kPresentCostHistogramBins]{};
+#pragma loop(no_vector)
+    for (uint32_t i = 0; i < kPresentCostHistogramBins; ++i) {
+        counts[i] = m_presentCostBins[i].load(std::memory_order_relaxed);
+        total += counts[i];
+    }
+    if (total == 0) return 0;
+    const uint64_t target = std::max<uint64_t>(1u, (total * pct + 99u) / 100u);
+    uint64_t accum = 0;
+#pragma loop(no_vector)
+    for (uint32_t i = 0; i < kPresentCostHistogramBins; ++i) {
+        accum += counts[i];
+        if (accum >= target) {
+            if (i == 0) return 15u;
+            const uint32_t exp = 4u + (i - 1u) / 2u;
+            const uint32_t sub = (i - 1u) & 1u;
+            return ((uint64_t(3u + sub) << (exp - 1u)) - 1u);
+        }
+    }
+    return m_submitCostMaxUs.load(std::memory_order_relaxed);
+}
+
+void CaptureManager::MarkRecordingArmedLocked() noexcept {
+    m_enteredRecordingThisSession = true;
+    m_recordingGen.fetch_add(1u, std::memory_order_acq_rel);
+    uint64_t expected = 0;
+    m_recordingArmedQpcUs.compare_exchange_strong(expected, NowQpcUs(), std::memory_order_release);
+}
+
+void CaptureManager::ResetSourceStabilityLocked() noexcept {
+    m_sourceStablePresents   = 0;
+    m_sourceStableScId       = nullptr;
+    m_sourceStableDev        = nullptr;
+    m_sourceStableCsExplicit = false;
+}
+
 bool CaptureManager::ApplyEngineAckInternal(
-    uint64_t sessionId, bool applied, const std::string& error, const std::string& detectedCs)
+    uint64_t sessionId, bool applied, const std::string& error,
+    const std::string& detectedCs, bool allowInlinePrewarm)
 {
     bool needActivateDetAudio = false;
     bool lagVerifiedForAudio  = false;
+    bool needInlinePrewarm    = false;
+    bool needInlineRbProbe    = false;
+    int  prewarmRhi           = 0;
+    PrewarmSwapChainHint prewarmHintCopy{};
+    SessionRequest inlineProbeReq{};
+    DXGI_COLOR_SPACE_TYPE inlineEngineCs = static_cast<DXGI_COLOR_SPACE_TYPE>(-1);
     bool current              = false;
 
     AcquireSRWLockExclusive(&m_ctrlLock);
@@ -1096,10 +1410,15 @@ bool CaptureManager::ApplyEngineAckInternal(
               m_gtDeadline.load(std::memory_order_acquire) &&
               GetTickCount64() < m_gtDeadline.load(std::memory_order_acquire);
     if (current) {
-        m_gtDeadline.store(0, std::memory_order_release);
-        m_hdrProbeOnly.store(false, std::memory_order_release);
+        const bool wasHdrProbeOnly = m_hdrProbeOnly.exchange(false, std::memory_order_acq_rel);
         m_gtController.ClearPendingWorkForSession(sessionId);
         if (applied) {
+            if (wasHdrProbeOnly && m_needSourceSizeGate) {
+                const uint32_t remMs = (m_req.engineAckTimeoutMs > 1000u)
+                    ? (m_req.engineAckTimeoutMs - 1000u)
+                    : m_req.engineAckTimeoutMs;
+                m_gtDeadline.store(GetTickCount64() + remMs, std::memory_order_release);
+            }
             if (!detectedCs.empty() && m_req.sourceColorSpaceOverride == static_cast<DXGI_COLOR_SPACE_TYPE>(-1)) {
                 DXGI_COLOR_SPACE_TYPE autoCs = static_cast<DXGI_COLOR_SPACE_TYPE>(-1);
                 if (detectedCs == "hdr10_pq" || detectedCs == "hdr10" || detectedCs == "pq") {
@@ -1108,25 +1427,72 @@ bool CaptureManager::ApplyEngineAckInternal(
                     autoCs = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
                 }
                 if (autoCs != static_cast<DXGI_COLOR_SPACE_TYPE>(-1)) {
+                    m_sessionEngineDetectedCs = autoCs;
                     m_d3d12.SetSessionEngineColorSpace(autoCs);
                     m_d3d11.SetSessionEngineColorSpace(autoCs);
                 }
             }
-            if (m_sessionDetAudioUsed) {
-                lagVerifiedForAudio = m_gtController.IsOneFrameThreadLagZeroVerified(sessionId) ||
-                                      m_testOneFrameLagVerified.load(std::memory_order_acquire);
-                needActivateDetAudio = true;
+            m_engineHandshakeDone = true;
+            const int ackRhi = (m_liveRhi.load(std::memory_order_acquire) != 0)
+                ? m_liveRhi.load(std::memory_order_acquire)
+                : m_sessionRhi.load(std::memory_order_relaxed);
+            const bool ackAlreadyZc = (ackRhi == 12) ? m_d3d12.IsUsingZeroCopy()
+                : (ackRhi == 11 ? m_d3d11.IsUsingZeroCopy() : false);
+            const bool wantOffLockZcPrewarm =
+                m_req.enableZeroCopy &&
+                (m_req.encoder == "auto" || m_req.encoder == "nvenc" || m_req.encoder == "zerocopy") &&
+                m_req.skipInitialFrames == 0 && !m_req.triggerOnMotion &&
+                m_prewarmHint.canPrewarmEncoder && m_prewarmHint.width >= 64 && m_prewarmHint.height >= 64 &&
+                !ackAlreadyZc;
+            const bool wantReadbackProbeWarmup =
+                !wantOffLockZcPrewarm &&
+                (ackRhi == 11 || ackRhi == 12) &&
+                m_prewarmHint.width >= 64 && m_prewarmHint.height >= 64 &&
+                !ackAlreadyZc;
+
+            if (m_needSourceSizeGate || ((wantOffLockZcPrewarm || wantReadbackProbeWarmup) && !allowInlinePrewarm)) {
+                // Two-stage activation (`PERF-11` + `Stage B3`): hand off to WorkerThreadProc to verify
+                // source-size stability and/or run off-Present NVENC or readback probe prewarm OUTSIDE `m_ctrlLock`!
+                m_pendingOffLockPrewarm      = wantOffLockZcPrewarm;
+                m_pendingReadbackProbeWarmup = wantReadbackProbeWarmup;
+                if (m_sessionDetAudioUsed) {
+                    m_pendingDetAudioLagVer = m_gtController.IsOneFrameThreadLagZeroVerified(sessionId) ||
+                                              m_testOneFrameLagVerified.load(std::memory_order_acquire);
+                    m_pendingDetAudioArm    = true;
+                }
+                if (!m_needSourceSizeGate) {
+                    m_gtDeadline.store(0, std::memory_order_release);
+                }
+                m_sourcePhase = m_needSourceSizeGate ? "handshaking" : "prewarming";
             } else {
-                m_tickAtStart                    = m_gameTickSeq.load(std::memory_order_acquire);
-                m_lastCapturedTick               = m_tickAtStart;
-                m_hasCapturedTickAnchor          = false;
-                m_hasCommittedPresent            = false;
-                m_hadTickRollbackSinceLastCommit = false;
-                ResetTickSyncForSessionStartLocked();
-                m_lastGameTickQpcUs.store(NowQpcUs(), std::memory_order_release);
-                m_state.store(SessionState::Recording, std::memory_order_release);
+                m_gtDeadline.store(0, std::memory_order_release);
+                if (wantOffLockZcPrewarm || wantReadbackProbeWarmup) {
+                    needInlinePrewarm = wantOffLockZcPrewarm;
+                    needInlineRbProbe = wantReadbackProbeWarmup || wantOffLockZcPrewarm;
+                    prewarmHintCopy   = m_prewarmHint;
+                    prewarmRhi        = ackRhi;
+                    inlineProbeReq    = m_req;
+                    inlineEngineCs    = m_sessionEngineDetectedCs;
+                    m_sourcePhase     = "prewarming";
+                }
+                if (m_sessionDetAudioUsed) {
+                    lagVerifiedForAudio = m_gtController.IsOneFrameThreadLagZeroVerified(sessionId) ||
+                                          m_testOneFrameLagVerified.load(std::memory_order_acquire);
+                    needActivateDetAudio = true;
+                } else if (!needInlinePrewarm && !needInlineRbProbe) {
+                    m_tickAtStart                    = m_gameTickSeq.load(std::memory_order_acquire);
+                    m_lastCapturedTick               = m_tickAtStart;
+                    m_hasCapturedTickAnchor          = false;
+                    m_hasCommittedPresent            = false;
+                    m_hadTickRollbackSinceLastCommit = false;
+                    ResetTickSyncForSessionStartLocked();
+                    m_lastGameTickQpcUs.store(NowQpcUs(), std::memory_order_release);
+                    MarkRecordingArmedLocked();
+                    m_state.store(SessionState::Recording, std::memory_order_release);
+                }
             }
         } else {
+            m_gtDeadline.store(0, std::memory_order_release);
             m_lastError  = "engine_options_failed: " + error;
             m_stopReason = "engine_options_failed";
             m_abortDrain.store(true);
@@ -1139,11 +1505,72 @@ bool CaptureManager::ApplyEngineAckInternal(
     ReleaseSRWLockExclusive(&m_ctrlLock);
     if (current && !applied && m_presentTickAckEvt) SetEvent(m_presentTickAckEvt);
 
-    if (needActivateDetAudio) {
-        // Arm virtual WASAPI lockstep OUTSIDE `m_ctrlLock` strictly at `Starting -> Recording` so stale
-        // pre-start / previous-session audio drains during `Starting` instead of freezing into Frame 0!
-        DeterministicAudioManager::Instance().SetOneFrameThreadLagZeroVerified(sessionId, lagVerifiedForAudio);
-        DeterministicAudioManager::Instance().ActivateSessionVirtualization(sessionId);
+    if (needInlinePrewarm || needInlineRbProbe || needActivateDetAudio) {
+        // Off-lock NVENC/readback prewarm (`PERF-11`) & virtual WASAPI lockstep arm strictly at `Starting -> Recording`
+        // so synchronous `engine_ack` RPC callers enter `Recording` ready immediately upon reply!
+        if (needInlinePrewarm) {
+            if (prewarmRhi == 12 && prewarmHintCopy.dev12) {
+                m_d3d12.PrepareZeroCopyEncoder(prewarmHintCopy);
+            } else if (prewarmRhi == 11 && prewarmHintCopy.dev11) {
+                m_d3d11.PrepareZeroCopyEncoder(prewarmHintCopy);
+            }
+        }
+        if (needInlineRbProbe && (prewarmRhi == 11 || prewarmRhi == 12) &&
+            prewarmHintCopy.width >= 64u && prewarmHintCopy.height >= 64u &&
+            !(prewarmRhi == 12 ? m_d3d12.IsUsingZeroCopy() : m_d3d11.IsUsingZeroCopy()) &&
+            !m_stopRequested.load(std::memory_order_acquire) &&
+            !m_shuttingDown.load(std::memory_order_acquire))
+        {
+            const RuntimeGpuCapabilities caps = (prewarmRhi == 12 && m_d3d12.HasCapabilities())
+                ? m_d3d12.GetCapabilities()
+                : (m_d3d11.HasCapabilities() ? m_d3d11.GetCapabilities() : RuntimeGpuCapabilities{});
+            uint32_t pw = prewarmHintCopy.width & ~1u;
+            uint32_t ph = prewarmHintCopy.height & ~1u;
+            if (inlineProbeReq.downscaleFactor == 2) { pw = (pw / 2u) & ~1u; ph = (ph / 2u) & ~1u; }
+            if (inlineProbeReq.outputWidth >= 16u && inlineProbeReq.outputHeight >= 16u) {
+                pw = inlineProbeReq.outputWidth & ~1u;
+                ph = inlineProbeReq.outputHeight & ~1u;
+            }
+            const DXGI_COLOR_SPACE_TYPE effCs = ResolveEffectiveSourceColorSpace(
+                inlineProbeReq.sourceColorSpaceOverride, inlineEngineCs,
+                prewarmHintCopy.colorSpace, prewarmHintCopy.colorSpaceExplicit);
+            const bool want10 = inlineProbeReq.allow10Bit && (inlineProbeReq.codec != "h264");
+            const auto cplan = simd::NegotiateColorPlan(prewarmHintCopy.format, effCs, want10, inlineProbeReq.preserveHdr10Pq);
+            EncoderConfig pcfg{};
+            pcfg.width             = std::max<uint32_t>(16u, pw);
+            pcfg.height            = std::max<uint32_t>(16u, ph);
+            pcfg.ffmpegPath        = inlineProbeReq.ffmpegPath;
+            pcfg.encoder           = inlineProbeReq.encoder;
+            pcfg.codec             = inlineProbeReq.codec;
+            pcfg.chroma            = inlineProbeReq.chroma;
+            pcfg.qualityMode       = inlineProbeReq.qualityMode;
+            pcfg.fps               = inlineProbeReq.fps;
+            pcfg.fpsNum            = inlineProbeReq.fpsNum;
+            pcfg.fpsDen            = inlineProbeReq.fpsDen;
+            pcfg.qp                = inlineProbeReq.qp;
+            pcfg.lowVram           = inlineProbeReq.lowVram;
+            pcfg.crashSafeMp4      = inlineProbeReq.crashSafeMp4;
+            pcfg.faststartMp4      = inlineProbeReq.faststartMp4;
+            pcfg.presetOverride    = inlineProbeReq.presetOverride;
+            pcfg.rcOverride        = inlineProbeReq.rcOverride;
+            pcfg.bitrateKbps       = inlineProbeReq.bitrateKbps;
+            pcfg.maxrateKbps       = inlineProbeReq.maxrateKbps;
+            pcfg.multipassOverride = inlineProbeReq.multipassOverride;
+            pcfg.bframesOverride   = inlineProbeReq.bframesOverride;
+            pcfg.spatialAq         = inlineProbeReq.spatialAq;
+            pcfg.temporalAq        = inlineProbeReq.temporalAq;
+            pcfg.pixFmt            = cplan.output10Bit ? simd::OutputPixFmt::P010LE : simd::OutputPixFmt::NV12;
+            pcfg.isHdr10Pq         = cplan.outputYuvSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
+            pcfg.realtimeTimeline  = (inlineProbeReq.pacing == PacingMode::RealTimeDecimate);
+            pcfg.preferAv1Auto     = caps.supportsAv1;
+            pcfg.adapterVendorId   = caps.vendorId;
+            pcfg.adapterLuid       = caps.adapterLuid;
+            EncoderPipe::WarmupProbeCache(pcfg, m_modRoot, 2500u, &m_stopRequested);
+        }
+        if (needActivateDetAudio) {
+            DeterministicAudioManager::Instance().SetOneFrameThreadLagZeroVerified(sessionId, lagVerifiedForAudio);
+            DeterministicAudioManager::Instance().ActivateSessionVirtualization(sessionId);
+        }
 
         AcquireSRWLockExclusive(&m_ctrlLock);
         if (m_state.load(std::memory_order_acquire) == SessionState::Starting &&
@@ -1152,6 +1579,13 @@ bool CaptureManager::ApplyEngineAckInternal(
             !m_shuttingDown.load(std::memory_order_acquire) &&
             !m_modUnloading.load(std::memory_order_acquire))
         {
+            if (needInlinePrewarm && (prewarmRhi == 11 || prewarmRhi == 12)) {
+                const bool zc = (prewarmRhi == 12) ? m_d3d12.IsUsingZeroCopy() : m_d3d11.IsUsingZeroCopy();
+                if (zc || !(prewarmRhi == 12 ? m_d3d12.GetZeroCopyFallbackReason() : m_d3d11.GetZeroCopyFallbackReason()).empty()) {
+                    LatchBackendMetadataLocked(prewarmRhi, zc);
+                }
+            }
+            m_sourcePhase                    = "idle";
             m_tickAtStart                    = m_gameTickSeq.load(std::memory_order_acquire);
             m_lastCapturedTick               = m_tickAtStart;
             m_hasCapturedTickAnchor          = false;
@@ -1159,6 +1593,7 @@ bool CaptureManager::ApplyEngineAckInternal(
             m_hadTickRollbackSinceLastCommit = false;
             ResetTickSyncForSessionStartLocked();
             m_lastGameTickQpcUs.store(NowQpcUs(), std::memory_order_release);
+            MarkRecordingArmedLocked();
             m_state.store(SessionState::Recording, std::memory_order_release);
         } else {
             current = false;
@@ -1333,7 +1768,7 @@ HRESULT CaptureManager::OnPresent(
     const bool hasDesc = inspectSc && SUCCEEDED(inspectSc->GetDesc(&scDesc));
     const bool isPrimarySized = hasDesc && scDesc.BufferDesc.Width >= 64 && scDesc.BufferDesc.Height >= 64;
 
-    const uint64_t nowUs = NowQpcUs();
+    uint64_t nowUs = NowQpcUs();
     IUnknown* scId = isPrimarySized ? CanonicalUnk(inspectSc) : nullptr;
 
     bool publishObservation = false;
@@ -1352,9 +1787,13 @@ HRESULT CaptureManager::OnPresent(
         AcquireSRWLockShared(&m_ctrlLock);
         const auto obsSt       = m_state.load(std::memory_order_acquire);
         IUnknown*  activeScId  = m_sessionScIdentity.load(std::memory_order_acquire);
+        HWND       targetHwnd  = m_sourceTargetHwnd;
         ReleaseSRWLockShared(&m_ctrlLock);
-        publishObservation = (obsSt != SessionState::Recording && obsSt != SessionState::Draining) ||
-                                      (activeScId == nullptr || activeScId == scId);
+        const bool wrongStartWin = (obsSt == SessionState::Starting && targetHwnd != nullptr &&
+                                    scDesc.OutputWindow != targetHwnd);
+        publishObservation = !wrongStartWin &&
+                             ((obsSt != SessionState::Recording && obsSt != SessionState::Draining) ||
+                              (activeScId == nullptr || activeScId == scId));
         if (publishObservation) {
             m_lastPrimaryPresentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
         }
@@ -1362,14 +1801,17 @@ HRESULT CaptureManager::OnPresent(
     }
 
     Microsoft::WRL::ComPtr<ID3D12Device> presentDev12;
+    IUnknown* presentDevIdentity = nullptr;
     int detectedRhi = 0;
     if (isPrimarySized) {
         Microsoft::WRL::ComPtr<ID3D11Device> d11;
         presentDev12 = D3D12Backend::UnwrapSwapChainD3D12Device(inspectSc);
         if (presentDev12) {
             detectedRhi = 12;
+            presentDevIdentity = presentDev12.Get();
         } else if (SUCCEEDED(inspectSc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(d11.GetAddressOf()))) && d11) {
             detectedRhi = 11;
+            presentDevIdentity = d11.Get();
         }
         if (publishObservation && detectedRhi) {
             const auto curCs = detectedRhi == 12 ? m_d3d12.GetSwapChainColorSpace(inspectSc)
@@ -1378,9 +1820,7 @@ HRESULT CaptureManager::OnPresent(
                                                        : m_d3d11.HasExplicitSwapChainColorSpace(inspectSc);
             bool canPrewarm = detectedRhi == 11;
             if (detectedRhi == 12) {
-                const auto mode = m_d3d12.GetQueueProofModeByIdentity(scId);
-                canPrewarm = mode == "creation_hook" || mode == "resize_buffers1" ||
-                             mode == "dxgi_present_queue" || mode == "cadence_sole_active";
+                canPrewarm = D3D12Backend::IsPrewarmProvenQueueKind(m_d3d12.GetQueueProofKindByIdentity(scId));
             }
 
             // The refcounted hint pins the last device even if the swap chain is replaced.
@@ -1392,7 +1832,8 @@ HRESULT CaptureManager::OnPresent(
             const bool changed = newDevice || newWindow || m_lastObservedScIdentity.load() != scId ||
                 m_liveRhi.load() != detectedRhi || m_prewarmHint.width != scDesc.BufferDesc.Width ||
                 m_prewarmHint.height != scDesc.BufferDesc.Height || m_prewarmHint.format != scDesc.BufferDesc.Format ||
-                m_prewarmHint.colorSpace != curCs || m_liveColorSpaceExplicit.load() != explicitCs ||
+                m_prewarmHint.colorSpace != curCs || m_prewarmHint.colorSpaceExplicit != explicitCs ||
+                m_liveColorSpaceExplicit.load() != explicitCs ||
                 m_prewarmHint.canPrewarmEncoder != canPrewarm;
             ReleaseSRWLockShared(&m_ctrlLock);
 
@@ -1406,12 +1847,14 @@ HRESULT CaptureManager::OnPresent(
                 if (newDevice) {
                     m_prewarmHint.dev12 = presentDev12;
                     m_prewarmHint.dev11 = d11;
+                    ResetSourceStabilityLocked();
                 }
-                m_prewarmHint.width             = scDesc.BufferDesc.Width;
-                m_prewarmHint.height            = scDesc.BufferDesc.Height;
-                m_prewarmHint.format            = scDesc.BufferDesc.Format;
-                m_prewarmHint.colorSpace        = curCs;
-                m_prewarmHint.canPrewarmEncoder = canPrewarm;
+                m_prewarmHint.width              = scDesc.BufferDesc.Width;
+                m_prewarmHint.height             = scDesc.BufferDesc.Height;
+                m_prewarmHint.format             = scDesc.BufferDesc.Format;
+                m_prewarmHint.colorSpace         = curCs;
+                m_prewarmHint.colorSpaceExplicit = explicitCs;
+                m_prewarmHint.canPrewarmEncoder  = canPrewarm;
                 m_liveWidth.store(m_prewarmHint.width, std::memory_order_relaxed);
                 m_liveHeight.store(m_prewarmHint.height, std::memory_order_relaxed);
                 m_liveFormat.store(static_cast<int>(m_prewarmHint.format), std::memory_order_relaxed);
@@ -1445,10 +1888,75 @@ HRESULT CaptureManager::OnPresent(
     uint64_t prevNextRtTarget  = 0;
     DetAudioTickMismatchInfo tickMismatchDiag{};
 
-    if (isPrimarySized && m_state.load() == SessionState::Recording) {
-        bool pacingDegradedThisPresent = false;
+    // Track consecutive stable Presents on a single SwapChain identity while `Starting` with strict `source_size` (`§2.2`).
+    const SessionState enterState = m_state.load(std::memory_order_acquire);
+    const uint64_t enterRecGen    = m_recordingGen.load(std::memory_order_acquire);
+    if (isPrimarySized && enterState == SessionState::Starting && detectedRhi != 0 && scId != nullptr) {
+        bool wakeForStableSource = false;
+        const auto proofKind = (detectedRhi == 12)
+            ? m_d3d12.GetQueueProofKindByIdentity(scId)
+            : D3D12Backend::QueueProofKind::CreationHook;
+        const uint64_t liveGen = (detectedRhi == 12) ? m_d3d12.GetSwapChainResizeGeneration(scId)
+                                                     : m_d3d11.GetResizeGeneration();
+        const auto liveCs = (detectedRhi == 12) ? m_d3d12.GetSwapChainColorSpace(inspectSc)
+                                                : m_d3d11.GetSwapChainColorSpace(inspectSc);
+        const bool liveCsExplicit = (detectedRhi == 12) ? m_d3d12.HasExplicitSwapChainColorSpace(inspectSc)
+                                                        : m_d3d11.HasExplicitSwapChainColorSpace(inspectSc);
         AcquireSRWLockExclusive(&m_ctrlLock);
-        bool admit = m_state.load() == SessionState::Recording;
+        const bool winMatches = (m_sourceTargetHwnd == nullptr || scDesc.OutputWindow == m_sourceTargetHwnd);
+        if (winMatches && m_state.load(std::memory_order_acquire) == SessionState::Starting && m_needSourceSizeGate &&
+            m_req.sourceWidth > 0 && m_req.sourceHeight > 0)
+        {
+            const bool sizeOk = (scDesc.BufferDesc.Width == m_req.sourceWidth &&
+                                 scDesc.BufferDesc.Height == m_req.sourceHeight);
+            const bool queueOk = (detectedRhi == 11) ||
+                                 D3D12Backend::IsSubmittableQueueProofKind(proofKind, m_req.allowLateQueueHeuristic);
+            if (sizeOk && queueOk) {
+                if (m_sourceStableScId == scId && m_sourceStableResizeGen == liveGen &&
+                    m_sourceStableRhi == detectedRhi && m_sourceStableDev == presentDevIdentity &&
+                    m_sourceStableFormat == scDesc.BufferDesc.Format && m_sourceStableCs == liveCs &&
+                    m_sourceStableCsExplicit == liveCsExplicit)
+                {
+                    if (m_sourceStablePresents < 1000u) ++m_sourceStablePresents;
+                } else {
+                    m_sourceStableScId       = scId;
+                    m_sourceStableResizeGen  = liveGen;
+                    m_sourceStableRhi        = detectedRhi;
+                    m_sourceStableDev        = presentDevIdentity;
+                    m_sourceStableFormat     = scDesc.BufferDesc.Format;
+                    m_sourceStableCs         = liveCs;
+                    m_sourceStableCsExplicit = liveCsExplicit;
+                    m_sourceStablePresents   = 1;
+                }
+                m_sourceResizeGen = liveGen;
+                if (m_sourceStablePresents >= 3u) {
+                    wakeForStableSource = true;
+                }
+            } else if (m_sourceStableScId == scId) {
+                m_sourceStablePresents  = 0;
+                m_sourceStableResizeGen = liveGen;
+            }
+        }
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+        if (wakeForStableSource && m_workerWakeEvt) SetEvent(m_workerWakeEvt);
+    }
+
+    if (isPrimarySized && enterState == SessionState::Recording) {
+        bool pacingDegradedThisPresent = false;
+        const uint64_t lockReqUs = NowQpcUs();
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        const uint64_t lockAcqUs = NowQpcUs();
+        const uint64_t lockWaitUs = (lockAcqUs >= lockReqUs) ? (lockAcqUs - lockReqUs) : 0;
+        if (lockWaitUs > 0) {
+            m_ctrlLockWaitSumUs.fetch_add(lockWaitUs, std::memory_order_relaxed);
+            uint64_t prevLockMax = m_ctrlLockWaitMaxUs.load(std::memory_order_relaxed);
+            while (lockWaitUs > prevLockMax && !m_ctrlLockWaitMaxUs.compare_exchange_weak(prevLockMax, lockWaitUs, std::memory_order_relaxed)) {}
+        }
+        // Activation-boundary guard (`PERF-11`): never admit a Present that crossed a Starting->Recording edge,
+        // and use post-lock QPC so lock contention cannot create artificial Frame-0 PTS gaps.
+        bool admit = (m_state.load(std::memory_order_acquire) == SessionState::Recording) &&
+                     (m_recordingGen.load(std::memory_order_acquire) == enterRecGen);
+        if (admit) nowUs = lockAcqUs;
         if (admit && !m_sessionScIdentity.load(std::memory_order_relaxed)) {
             m_sessionScIdentity.store(scId, std::memory_order_release);
             m_sessionRhi = m_liveRhi.load();
@@ -1535,7 +2043,9 @@ HRESULT CaptureManager::OnPresent(
         } else if (admit && m_req.pacing == PacingMode::RealTimeDecimate) {
             admit = !m_nextRealTimeTargetUs || nowUs + 1500 >= m_nextRealTimeTargetUs;
             if (admit) {
-                const auto step = static_cast<uint64_t>(1000000.0 / m_req.fps);
+                uint32_t fn = m_req.fpsNum, fd = m_req.fpsDen;
+                if (fn == 0u || fd == 0u) NormalizeFpsToRational(m_req.fps, fn, fd);
+                const auto step = std::max<uint64_t>(1ULL, (1000000ULL * static_cast<uint64_t>(fd)) / static_cast<uint64_t>(fn));
                 m_nextRealTimeTargetUs = m_nextRealTimeTargetUs ? std::max(nowUs, m_nextRealTimeTargetUs + step) : nowUs + step;
             }
         }
@@ -1577,10 +2087,20 @@ HRESULT CaptureManager::OnPresent(
             uint64_t cost = 0;
             bool warming = false;
             const auto qpc = static_cast<int64_t>(nowUs);
+            PresentObservation obs{};
+            obs.unwrappedSwapChain = inspectSc;
+            obs.scIdentity         = scId;
+            obs.device12           = presentDev12.Get();
+            obs.desc               = scDesc;
+            obs.hasDesc            = hasDesc;
+            obs.presentSequence    = presentSeq;
+            obs.observationQpcUs   = nowUs;
+            EnqueueSourceFeedback srcFb{};
             const bool published = rhi == 12 ?
-                m_d3d12.EnqueuePresentCopy(inspectSc, index, qpc, strict, m_workerWakeEvt, cost, warming, error, sizeof(error)) :
-                rhi == 11 && m_d3d11.EnqueuePresentAndHarvestLagged(inspectSc, index, qpc, strict, m_workerWakeEvt, cost, error, sizeof(error));
+                m_d3d12.EnqueuePresentCopy(inspectSc, index, qpc, strict, m_workerWakeEvt, cost, warming, error, sizeof(error), &obs, &srcFb) :
+                rhi == 11 && m_d3d11.EnqueuePresentAndHarvestLagged(inspectSc, index, qpc, strict, m_workerWakeEvt, cost, error, sizeof(error), &srcFb);
             bool fatalSubmitFailure = false;
+            bool sourceSizeMismatchStop = false;
             bool signalTickAck      = false;
             AcquireSRWLockExclusive(&m_ctrlLock);
             if (sid == m_sessionId.load()) {
@@ -1588,6 +2108,24 @@ HRESULT CaptureManager::OnPresent(
                     publishedThisPresent = true;
                     publishedIndex       = index;
                     publishedSid         = sid;
+                    if (srcFb.srcW > 0 && srcFb.srcH > 0) {
+                        if (m_firstSourceW == 0 && m_firstSourceH == 0) {
+                            m_firstSourceW = srcFb.srcW;
+                            m_firstSourceH = srcFb.srcH;
+                        }
+                        m_lastSourceW     = srcFb.srcW;
+                        m_lastSourceH     = srcFb.srcH;
+                        m_sourceActualW   = srcFb.srcW;
+                        m_sourceActualH   = srcFb.srcH;
+                        m_sourceResizeGen = srcFb.resizeGeneration;
+                        if (m_req.outputWidth == 0u && m_req.outputHeight == 0u && m_req.downscaleFactor <= 1 &&
+                            m_lockedOutW > 0u && m_lockedOutH > 0u &&
+                            ((srcFb.srcW & ~1u) != m_lockedOutW || (srcFb.srcH & ~1u) != m_lockedOutH))
+                        {
+                            ++m_unexpectedScalingCount;
+                        }
+                        if (m_sourceSizeMismatchCount == 0) m_sourceSizeVerified = true;
+                    }
                     if (rhi == 12) m_sessionQueueProofMode = m_d3d12.GetQueueProofModeByIdentity(scId);
                     if (m_lastAcceptedQpcUs && nowUs > m_lastAcceptedQpcUs) {
                         const double interval = double(nowUs - m_lastAcceptedQpcUs);
@@ -1599,6 +2137,7 @@ HRESULT CaptureManager::OnPresent(
                     m_lastSubmitCostUs.store(cost, std::memory_order_relaxed);
                     m_submitCostSumUs.fetch_add(cost, std::memory_order_relaxed);
                     m_submitCostSamples.fetch_add(1, std::memory_order_relaxed);
+                    RecordPresentCostSample(cost);
                     if (cost > m_submitCostMaxUs.load(std::memory_order_relaxed)) {
                         m_submitCostMaxUs.store(cost, std::memory_order_relaxed);
                     }
@@ -1618,39 +2157,65 @@ HRESULT CaptureManager::OnPresent(
                     // Pre-first-frame late-attach warmup is harmless; once frames are being committed/delivered, ANY non-stopping
                     // refusal/warmup/skip MUST be counted in `m_droppedFrames` (zero silent mid-session frame swallowing!).
                     const bool preStartWarmup = (!hadDeliveredFrames && warming);
-                    if (preStartWarmup || queueRefusal || stoppingNow || !hardStrict) {
+                    if (srcFb.sourceSizeMismatch && !stoppingNow) {
+                        // Strict source-size fail-closed (`PERF-29`): independent of `strict_no_drop`, reject frame & stop!
+                        ++m_sourceSizeMismatchCount;
+                        m_sourceSizeVerified = false;
+                        m_sourcePhase        = "mismatch";
+                        m_sourceActualW      = srcFb.srcW;
+                        m_sourceActualH      = srcFb.srcH;
+                        m_sourceResizeGen    = srcFb.resizeGeneration;
+                        if (!m_hasFirstMismatchFrame) {
+                            m_hasFirstMismatchFrame = true;
+                            m_firstMismatchFrame    = index;
+                        }
                         m_submittedToRing.fetch_sub(1);
-                        m_lastCapturedTick       = prevCapturedTick;
-                        m_hasCapturedTickAnchor  = prevHasTickAnchor;
-                        m_presentsWithoutTickAdv = prevTickStall;
-                        m_nextRealTimeTargetUs   = prevNextRtTarget;
-                        if (prevHasTickAnchor) {
-                            m_hadTickRollbackSinceLastCommit = true;
+                        m_lastError  = error[0] ? error : "source_size_mismatch";
+                        m_stopReason = "source_size_mismatch";
+                        sourceSizeMismatchStop = true;
+                        if (usedGameTick) {
+                            const uint64_t prevHandled = m_lastHandledPresentTickAtomic.load(std::memory_order_relaxed);
+                            if (admittedTick > prevHandled) {
+                                m_lastHandledPresentTickAtomic.store(admittedTick, std::memory_order_release);
+                            }
+                            signalTickAck = true;
                         }
-                    }
-                    if (usedGameTick) {
-                        const uint64_t prevHandled = m_lastHandledPresentTickAtomic.load(std::memory_order_relaxed);
-                        if (admittedTick > prevHandled) {
-                            m_lastHandledPresentTickAtomic.store(admittedTick, std::memory_order_release);
+                    } else {
+                        if (preStartWarmup || queueRefusal || stoppingNow || !hardStrict) {
+                            m_submittedToRing.fetch_sub(1);
+                            m_lastCapturedTick       = prevCapturedTick;
+                            m_hasCapturedTickAnchor  = prevHasTickAnchor;
+                            m_presentsWithoutTickAdv = prevTickStall;
+                            m_nextRealTimeTargetUs   = prevNextRtTarget;
+                            if (prevHasTickAnchor) {
+                                m_hadTickRollbackSinceLastCommit = true;
+                            }
                         }
-                        signalTickAck = true;
+                        if (usedGameTick) {
+                            const uint64_t prevHandled = m_lastHandledPresentTickAtomic.load(std::memory_order_relaxed);
+                            if (admittedTick > prevHandled) {
+                                m_lastHandledPresentTickAtomic.store(admittedTick, std::memory_order_release);
+                            }
+                            signalTickAck = true;
+                        }
+                        if (!stoppingNow && (hadDeliveredFrames || (!warming && !queueRefusal))) {
+                            m_droppedFrames.fetch_add(1);
+                        }
+                        if (!preStartWarmup && !stoppingNow &&
+                            (hardStrict || EffectiveFailOnDrop() || !hadDeliveredFrames || (error[0] && !queueRefusal)))
+                        {
+                            if (m_lastError.empty()) m_lastError = error[0] ? error : "backend_frame_submission_failed";
+                            if (rhi == 12) m_sessionQueueProofMode = m_d3d12.GetQueueProofModeByIdentity(scId);
+                        }
+                        fatalSubmitFailure = (!preStartWarmup && !stoppingNow && hardStrict);
                     }
-                    if (!stoppingNow && (hadDeliveredFrames || (!warming && !queueRefusal))) {
-                        m_droppedFrames.fetch_add(1);
-                    }
-                    if (!preStartWarmup && !stoppingNow &&
-                        (hardStrict || EffectiveFailOnDrop() || !hadDeliveredFrames || (error[0] && !queueRefusal)))
-                    {
-                        if (m_lastError.empty()) m_lastError = error[0] ? error : "backend_frame_submission_failed";
-                        if (rhi == 12) m_sessionQueueProofMode = m_d3d12.GetQueueProofModeByIdentity(scId);
-                    }
-                    fatalSubmitFailure = (!preStartWarmup && !stoppingNow && hardStrict);
                 }
             }
             ReleaseSRWLockExclusive(&m_ctrlLock);
             if (!published && m_verdictEvt) SetEvent(m_verdictEvt);
             if (signalTickAck && m_presentTickAckEvt) SetEvent(m_presentTickAckEvt);
-            if (fatalSubmitFailure) RequestStopInternal("frame_submission_failed");
+            if (sourceSizeMismatchStop) RequestStopInternal("source_size_mismatch");
+            else if (fatalSubmitFailure) RequestStopInternal("frame_submission_failed");
             m_publishing.store(false);
         }
     }
@@ -2221,6 +2786,56 @@ bool ParseFractionI64(const std::string& s, int64_t& outNum, int64_t& outDen) {
     return true;
 }
 
+bool ParseSourceSizeWxH(const std::string& raw, uint32_t& outW, uint32_t& outH) {
+    outW = 0;
+    outH = 0;
+    size_t i = 0;
+    while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t')) ++i;
+    size_t xPos = raw.find_first_of("xX", i);
+    if (xPos == std::string::npos || xPos == i || xPos + 1 >= raw.size()) return false;
+    char* e1 = nullptr;
+    char* e2 = nullptr;
+    unsigned long w = std::strtoul(raw.c_str() + i, &e1, 10);
+    unsigned long h = std::strtoul(raw.c_str() + xPos + 1, &e2, 10);
+    if (e1 != raw.c_str() + xPos || e2 == raw.c_str() + xPos + 1) return false;
+    while (e2 && (*e2 == ' ' || *e2 == '\t')) ++e2;
+    if (!e2 || *e2 != '\0') return false;
+    if (w < 64u || h < 64u || w > 8192u || h > 8192u || (w & 1u) != 0 || (h & 1u) != 0) return false;
+    if (static_cast<uint64_t>(w) * h > 8192ULL * 4320ULL) return false;
+    outW = static_cast<uint32_t>(w);
+    outH = static_cast<uint32_t>(h);
+    return true;
+}
+
+bool ParseResCmdSpec(const std::string& raw, uint32_t& outW, uint32_t& outH, std::string& outMode) {
+    outW = 0;
+    outH = 0;
+    outMode.clear();
+    size_t i = 0;
+    while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')) ++i;
+    if (raw.size() >= i + 9 && ToLowerAsciiStr(raw.substr(i, 8)) == "r.setres" &&
+        (raw[i + 8] == ' ' || raw[i + 8] == '\t'))
+    {
+        i += 8;
+        while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t')) ++i;
+    }
+    size_t xPos = raw.find_first_of("xX", i);
+    if (xPos == std::string::npos || xPos == i || xPos + 1 >= raw.size()) return false;
+    char* e1 = nullptr;
+    char* e2 = nullptr;
+    unsigned long w = std::strtoul(raw.c_str() + i, &e1, 10);
+    unsigned long h = std::strtoul(raw.c_str() + xPos + 1, &e2, 10);
+    if (e1 != raw.c_str() + xPos || e2 == raw.c_str() + xPos + 1 || w < 64u || h < 64u) return false;
+    outW = static_cast<uint32_t>(w);
+    outH = static_cast<uint32_t>(h);
+    if (e2) {
+        std::string tail(e2);
+        while (!tail.empty() && (tail.back() == ' ' || tail.back() == '\t' || tail.back() == '\r' || tail.back() == '\n')) tail.pop_back();
+        outMode = ToLowerAsciiStr(tail);
+    }
+    return true;
+}
+
 } // namespace
 
 bool CaptureManager::ValidateStartLocked(const SessionRequest& req, std::string& outErr) {
@@ -2235,14 +2850,69 @@ bool CaptureManager::ValidateStartLocked(const SessionRequest& req, std::string&
         outErr = "output_path is required.";
         return false;
     }
+    if ((req.outputWidth > 0u) != (req.outputHeight > 0u) ||
+        (req.outputWidth > 0u && (req.outputWidth < 64u || req.outputHeight < 64u)))
+    {
+        outErr = "invalid_output_dimensions: output_width and output_height must both be 0 or >= 64.";
+        return false;
+    }
     if (req.outputWidth > 8192 || req.outputHeight > 8192 ||
         static_cast<uint64_t>(req.outputWidth) * req.outputHeight > 8192ULL * 4320ULL)
     {
         outErr = "Requested output dimensions exceed maximum 8K (8192x4320) safety bound.";
         return false;
     }
+    if (req.downscaleFactor != 1 && req.downscaleFactor != 2) {
+        outErr = "invalid_downscale_factor: supported values are 1 or 2";
+        return false;
+    }
+    if (!EncoderPipe::IsKnownEncoderName(ToLowerAsciiStr(req.encoder))) {
+        outErr = "unsupported_encoder: " + req.encoder;
+        return false;
+    }
+    if (req.sourceWidth != 0 || req.sourceHeight != 0) {
+        if (req.sourceWidth < 64 || req.sourceHeight < 64 ||
+            req.sourceWidth > 8192 || req.sourceHeight > 8192 ||
+            (req.sourceWidth & 1u) != 0 || (req.sourceHeight & 1u) != 0 ||
+            static_cast<uint64_t>(req.sourceWidth) * req.sourceHeight > 8192ULL * 4320ULL)
+        {
+            outErr = "invalid_source_size: source_size must be positive even dimensions within 8192x4320.";
+            return false;
+        }
+    }
+    // Pre-check explicit NVENC H.264 >4096 dimensions before touching any window or engine state (`Stage B2` / §5.1).
+    {
+        uint32_t effEncW = req.outputWidth;
+        uint32_t effEncH = req.outputHeight;
+        if (effEncW == 0 || effEncH == 0) {
+            const uint32_t baseW = req.sourceWidth > 0 ? req.sourceWidth : m_liveWidth.load(std::memory_order_relaxed);
+            const uint32_t baseH = req.sourceHeight > 0 ? req.sourceHeight : m_liveHeight.load(std::memory_order_relaxed);
+            const uint32_t ds    = (req.downscaleFactor > 1) ? static_cast<uint32_t>(req.downscaleFactor) : 1u;
+            effEncW = (baseW / ds) & ~1u;
+            effEncH = (baseH / ds) & ~1u;
+        }
+        const std::string codecLow = ToLowerAsciiStr(req.codec);
+        const std::string encLow   = ToLowerAsciiStr(req.encoder);
+        const int liveRhi          = m_liveRhi.load(std::memory_order_acquire);
+        const uint32_t liveVendor  = (liveRhi == 12) ? m_d3d12.GetAdapterVendorId()
+                                   : (liveRhi == 11 ? m_d3d11.GetAdapterVendorId() : 0u);
+        if ((effEncW > 4096u || effEncH > 4096u) &&
+            (codecLow == "h264" || encLow == "h264_nvenc") &&
+            (encLow == "nvenc" || encLow == "h264_nvenc" || encLow == "zerocopy" ||
+             (encLow == "auto" && liveVendor == 0x10DEu)))
+        {
+            outErr = "nvenc_codec_resolution_exceeded: explicit h264 " +
+                     std::to_string(effEncW) + "x" + std::to_string(effEncH) +
+                     " exceeds NVENC H.264 4096x4096 limit (use hevc or av1)";
+            return false;
+        }
+    }
     const bool wantDetAudio = WantsDeterministicAudio(req);
     if (req.captureAudio) {
+        if (!IsSupportedExplicitMixChannels(req.audioMixChannels)) {
+            outErr = "unsupported_audio_mix_channels: supported layouts are 1, 2, 4, 6, 8 (or 0 for default 2)";
+            return false;
+        }
         if (req.pacing == PacingMode::RealTimeDecimate && wantDetAudio) {
             outErr = "unsupported_audio_pacing_combination: deterministic audio requires CFR pacing (game_tick or every_present); use audio_mode=realtime or auto with pacing=realtime";
             return false;
@@ -2346,6 +3016,8 @@ bool CaptureManager::StartRecordingLocked(
             return false;
         }
     }
+    if (m_activateDoneEvt) ResetEvent(m_activateDoneEvt);
+    m_sessionActivateInFlight.store(true, std::memory_order_release);
     m_state.store(SessionState::Starting, std::memory_order_release);
     const uint64_t sid = m_sessionId.fetch_add(1, std::memory_order_acq_rel) + 1;
     outSessionId = sid;
@@ -2356,10 +3028,12 @@ bool CaptureManager::StartRecordingLocked(
 
 
     }
+    m_activeEncQueueSlots = req.lowVram ? 3u : kEncQueueSlots;
     m_encWriteIdx = m_encReadIdx = m_encReadyCount = 0;
     ReleaseSRWLockExclusive(&m_encQueueLock);
 
     m_req                     = req;
+    NormalizeFpsToRational(m_req.fps, m_req.fpsNum, m_req.fpsDen);
     m_lastStartReqId.clear();
     m_lastStartRespJson.clear();
     m_lastStartSessionId      = 0;
@@ -2377,11 +3051,19 @@ bool CaptureManager::StartRecordingLocked(
     m_sessionCopyQueueUsed    = false;
     m_sessionSemiPlanarUsed   = false;
     m_sessionAudioUsed        = false;
+    m_sessionAudioTempOwned   = false;
     m_sessionDetAudioUsed     = false;
     m_sessionAudioMuxed       = false;
+    m_wasStickyBeforeThisSession  = false;
+    m_addedStickyThisSession      = false;
+    m_touchedWinGuardThisSession  = false;
+    m_hadWgSavedBeforeThisSession = false;
+    m_hadWgZOrderBeforeThisSession= false;
+    m_enteredRecordingThisSession = false;
     m_latchedAudioStats       = AudioCaptureStats{};
     m_latchedDetAudioSummary  = DetAudioSessionSummary{};
     m_sessionZcFallbackReason.clear();
+    m_encoderFallbackReason.clear();
     m_sessionQueueProofMode.clear();
     m_activeEncoder.clear();
     m_pacingNote.clear();
@@ -2392,7 +3074,57 @@ bool CaptureManager::StartRecordingLocked(
     m_sessionRhi              = m_liveRhi.load(std::memory_order_acquire);
     m_sessionStartUs          = NowQpcUs();
     m_sessionEndUs            = 0;
-    m_firstDeliveredQpcUs.store(0);
+    m_recordingArmedQpcUs.store(0, std::memory_order_relaxed);
+    m_firstDeliveredQpcUs.store(0, std::memory_order_relaxed);
+    m_secondDeliveredQpcUs.store(0, std::memory_order_relaxed);
+    m_lastDeliveredQpcUs.store(0, std::memory_order_relaxed);
+    m_first10MaxGapUs.store(0, std::memory_order_relaxed);
+    m_first10MaxGapFrame.store(0, std::memory_order_relaxed);
+    m_first10GapSamples.store(0, std::memory_order_relaxed);
+    m_ctrlLockWaitSumUs.store(0, std::memory_order_relaxed);
+    m_ctrlLockWaitMaxUs.store(0, std::memory_order_relaxed);
+    m_stopEnterQpcUs.store(0, std::memory_order_relaxed);
+    m_drainDoneQpcUs.store(0, std::memory_order_relaxed);
+    m_verifyDoneQpcUs.store(0, std::memory_order_relaxed);
+    m_deliveryDoneQpcUs.store(0, std::memory_order_relaxed);
+    m_sessionMuxQueueHighWatermark = 0;
+    m_sessionRingWaitTotalUs  = 0;
+    m_sessionRingWaitMaxUs    = 0;
+    m_needSourceSizeGate        = false;
+    m_needEngineHandshakeActive = false;
+    m_engineHandshakeDone       = false;
+    m_pendingDetAudioArm        = false;
+    m_pendingDetAudioLagVer     = false;
+    m_pendingOffLockPrewarm      = false;
+    m_pendingReadbackProbeWarmup = false;
+    m_sessionEngineDetectedCs    = static_cast<DXGI_COLOR_SPACE_TYPE>(-1);
+    m_sourceTargetHwnd           = nullptr;
+    m_sourceStableScId           = nullptr;
+    m_sourceStableRhi            = 0;
+    m_sourceStableDev            = nullptr;
+    m_sourceStableFormat         = DXGI_FORMAT_UNKNOWN;
+    m_sourceStableCs             = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    m_sourceStableCsExplicit     = false;
+    m_sourceStableResizeGen     = 0;
+    m_sourceStablePresents      = 0;
+    m_sourceActualW             = 0;
+    m_sourceActualH             = 0;
+    m_firstSourceW              = 0;
+    m_firstSourceH              = 0;
+    m_lastSourceW               = 0;
+    m_lastSourceH               = 0;
+    m_sourceResizeGen           = 0;
+    m_sourceSizeMismatchCount   = 0;
+    m_unexpectedScalingCount    = 0;
+    m_hasFirstMismatchFrame     = false;
+    m_firstMismatchFrame        = 0;
+    m_sourceSizeVerified        = false;
+    m_sourcePhase               = (req.sourceWidth > 0 && req.sourceHeight > 0) ? "resizing" : "idle";
+    m_latchedWinSessionSnap     = WindowSessionSnapshot{};
+    m_hasLatchedWinSessionSnap  = false;
+    for (uint32_t i = 0; i < kPresentCostHistogramBins; ++i) {
+        m_presentCostBins[i].store(0, std::memory_order_relaxed);
+    }
     m_lastSubmitQpcUs.store(0);
     m_videoMuxFinalized.store(false, std::memory_order_relaxed);
     m_videoFinalized.store(false, std::memory_order_relaxed);
@@ -2462,6 +3194,8 @@ bool CaptureManager::StartRecordingLocked(
             outDetCfg.audioWavPath                = wavPath;
             outDetCfg.sidecarJsonPath             = req.outputPath + L".audio.json";
             outDetCfg.fps                         = req.fps;
+            outDetCfg.fpsNum                      = m_req.fpsNum;
+            outDetCfg.fpsDen                      = m_req.fpsDen;
             outDetCfg.audioMode                   = req.audioMode;
             outDetCfg.audioMaxTier                = req.hasExplicitAudioMaxTier
                                                         ? req.audioMaxTier
@@ -2490,7 +3224,8 @@ bool CaptureManager::StartRecordingLocked(
             }
             // Video-coupled loopback session audio runs unbounded (`0.0`) until `FinalizeRecordingOnWorker` / shutdown stops it.
             if (m_audioRecorder.Start(GetCurrentProcessId(), wavPath, 0.0, audErr)) {
-                m_sessionAudioUsed = true;
+                m_sessionAudioUsed      = true;
+                m_sessionAudioTempOwned = (req.audioDelivery == "mux");
             } else {
                 if (needCamSeqHandshake) {
                     m_camSeqController.EndHookArmScope();
@@ -2499,8 +3234,11 @@ bool CaptureManager::StartRecordingLocked(
                 outErr = "audio_start_failed: " + audErr;
                 m_lastError = outErr;
                 m_stopReason = "audio_start_failed";
+                m_finalizedSessionId = sid;
                 m_hostRestored.store(true, std::memory_order_release);
                 m_state.store(SessionState::Failed, std::memory_order_release);
+                m_sessionActivateInFlight.store(false, std::memory_order_release);
+                if (m_activateDoneEvt) SetEvent(m_activateDoneEvt);
                 SetEvent(m_doneEvt);
                 return false;
             }
@@ -2509,20 +3247,33 @@ bool CaptureManager::StartRecordingLocked(
 
     const bool liveFp16ScRgb = (static_cast<DXGI_FORMAT>(m_liveFormat.load(std::memory_order_relaxed)) == DXGI_FORMAT_R16G16B16A16_FLOAT);
     const bool needEngineHandshake = HasEffectiveEngineOptionsJson(req.engineCaptureJson);
+    const std::string monLow = ToLowerAsciiStr(req.monitorTarget);
+    outActivation.needSourceSizeGate  = (req.sourceWidth > 0 && req.sourceHeight > 0);
+    outActivation.needWindowSession   = outActivation.needSourceSizeGate ||
+                                        (!monLow.empty() && monLow != "auto" && monLow != "current");
+    const bool hasLevel2Gt = m_gtBridgeActive.load(std::memory_order_acquire) &&
+                             m_bridgeLevel.load(std::memory_order_acquire) >= 2;
+    const bool needWindowGtSnapshot = !needEngineHandshake && !needCamSeqHandshake &&
+                                      outActivation.needWindowSession && hasLevel2Gt;
     // `UC-2`: Plain `start` (without `engine_capture_options`) in a UE4SS session MUST still probe GameThread
     // `r.HDR.EnableHDROutput` whenever `source_color_space == auto` and the active swapchain had no observed `SetColorSpace1`!
     const bool needAutoHdrProbe = !needEngineHandshake &&
                                   !needCamSeqHandshake &&
+                                  !needWindowGtSnapshot &&
                                   (req.sourceColorSpaceOverride == static_cast<DXGI_COLOR_SPACE_TYPE>(-1)) &&
                                   !m_liveColorSpaceExplicit.load(std::memory_order_acquire) &&
                                   !liveFp16ScRgb &&
                                   (m_gtBridgeActive.load(std::memory_order_acquire) || req.probeEngineHdr);
-    outActivation.needEngineHandshake = needEngineHandshake;
-    outActivation.needCamSeqHandshake = needCamSeqHandshake;
-    outActivation.needAutoHdrProbe    = needAutoHdrProbe;
-    const bool waitGameThread = needEngineHandshake || needCamSeqHandshake || needAutoHdrProbe;
+    outActivation.needEngineHandshake  = needEngineHandshake;
+    outActivation.needCamSeqHandshake  = needCamSeqHandshake;
+    outActivation.needWindowGtSnapshot = needWindowGtSnapshot;
+    outActivation.needAutoHdrProbe     = needAutoHdrProbe;
+    const bool waitGameThread = needEngineHandshake || needCamSeqHandshake || needWindowGtSnapshot || needAutoHdrProbe;
+    m_needSourceSizeGate        = outActivation.needSourceSizeGate;
+    m_needEngineHandshakeActive = waitGameThread;
+    m_engineHandshakeDone       = !waitGameThread;
     if (outNeedDetAudioBegin) {
-        outDetCfg.startsInStartingState = waitGameThread;
+        outDetCfg.startsInStartingState = waitGameThread || outActivation.needSourceSizeGate;
     }
 
     if (m_sessionStopEvt) ResetEvent(m_sessionStopEvt);
@@ -2533,104 +3284,416 @@ bool CaptureManager::StartRecordingLocked(
     m_hdrProbeOnly.store(false, std::memory_order_release);
     m_gtDeadline.store(0, std::memory_order_release);
 
+    // Defer ALL heavy activation (WindowGuard, CaptureWindowSession GUI dispatch, D3D BeginSession/NVENC prewarm)
+    // OUTSIDE `m_ctrlLock` (`PERF-11` + `Stage B3`) so OnPresent never stalls waiting on control lock!
+    outActivation.holdingHookArmScope = needCamSeqHandshake;
     if (outNeedDetAudioBegin) {
-        // Defer GT work, WindowGuard, CamSeq, and D3D session activation until `DeterministicAudioManager::BeginSession`
-        // succeeds outside `m_ctrlLock`, keeping `holdingHookArmScope` armed until `ArmPendingSession` or rollback!
-        outActivation.holdingHookArmScope = needCamSeqHandshake;
         m_detAudioBeginInFlight.store(true, std::memory_order_release);
-    } else {
-        ActivateSessionResourcesLocked(sid, outActivation);
-        if (needCamSeqHandshake) {
-            m_camSeqController.EndHookArmScope();
-        }
     }
     return true;
 }
 
-void CaptureManager::ActivateSessionResourcesLocked(uint64_t sid, const PendingSessionActivation& act) {
-    const SessionRequest& req = m_req;
-    if (act.needCamSeqHandshake) {
-        m_camSeqController.ArmPendingSession(sid, req.cameraCtlJson, req.sequenceRangesJson);
+bool CaptureManager::ActivateSessionResourcesOutOfLock(uint64_t sid, PendingSessionActivation& act, std::string& outErr) {
+    SessionRequest reqCopy{};
+    PrewarmSwapChainHint hintCopy{};
+    HWND observedHwnd = nullptr;
+    int activeRhi = 0;
+    uint32_t liveW = 0, liveH = 0;
+    bool sessionDetAudio = false;
+    bool sessionAudioOwned = false;
+    bool sessionAudioTempMux = false;
+    bool alreadyCancelled = false;
+
+    AcquireSRWLockExclusive(&m_ctrlLock);
+    if (m_sessionId.load(std::memory_order_acquire) == sid) {
+        reqCopy             = m_req;
+        sessionDetAudio     = m_sessionDetAudioUsed;
+        sessionAudioOwned   = m_sessionAudioUsed && !m_sessionDetAudioUsed;
+        sessionAudioTempMux = m_sessionAudioTempOwned;
     }
-    if (!req.windowMode.empty() && req.windowMode != "keep") {
-        m_windowGuard.ApplyMode(
-            req.windowMode, m_lastObservedHwnd, false,
-            req.windowMode == "unocclude_bottom");
+    if (m_sessionId.load(std::memory_order_acquire) != sid ||
+        m_state.load(std::memory_order_acquire) != SessionState::Starting ||
+        m_stopRequested.load(std::memory_order_acquire) ||
+        m_shuttingDown.load(std::memory_order_acquire) ||
+        m_modUnloading.load(std::memory_order_acquire))
+    {
+        alreadyCancelled = true;
+    } else {
+        if (act.needCamSeqHandshake) {
+            m_camSeqController.ArmPendingSession(sid, m_req.cameraCtlJson, m_req.sequenceRangesJson);
+        }
+        hintCopy            = m_prewarmHint;
+        observedHwnd        = m_lastObservedHwnd;
+        activeRhi           = m_sessionRhi.load(std::memory_order_relaxed);
+        liveW               = m_liveWidth.load(std::memory_order_relaxed);
+        liveH               = m_liveHeight.load(std::memory_order_relaxed);
+    }
+    if (act.holdingHookArmScope) {
+        m_camSeqController.EndHookArmScope();
+        act.holdingHookArmScope = false;
+    }
+    ReleaseSRWLockExclusive(&m_ctrlLock);
+
+    auto finishActivation = [&](bool signalWorker) {
+        m_sessionActivateInFlight.store(false, std::memory_order_release);
+        if (m_activateDoneEvt) SetEvent(m_activateDoneEvt);
+        if (signalWorker && m_workerWakeEvt) SetEvent(m_workerWakeEvt);
+    };
+
+    if (alreadyCancelled) {
+        bool needSelfCleanup = false;
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        if (m_sessionId.load(std::memory_order_acquire) == sid &&
+            m_finalizedSessionId != sid &&
+            ((m_deferredActivationCleanupSid == sid) ||
+             (!m_workerRunning.load(std::memory_order_acquire) && m_shuttingDown.load(std::memory_order_acquire))))
+        {
+            needSelfCleanup                = true;
+            m_finalizedSessionId           = sid;
+            m_deferredActivationCleanupSid = 0;
+        } else {
+            // Worker is still alive and owns finalization; release in-flight lock while holding m_ctrlLock.
+            m_sessionActivateInFlight.store(false, std::memory_order_release);
+        }
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+
+        if (needSelfCleanup) {
+            if (sessionDetAudio) {
+                (void)DeterministicAudioManager::Instance().FinalizeSession(sid, 0, true, "shutdown_during_activation", 2000u);
+            } else if (sessionAudioOwned) {
+                m_audioRecorder.Stop(2000);
+                if (sessionAudioTempMux && !reqCopy.audioWavPath.empty()) {
+                    DeleteFileW(reqCopy.audioWavPath.c_str());
+                }
+            }
+            m_camSeqController.CancelPendingSession(sid);
+            m_gtController.ClearPendingWorkForSession(sid);
+            BackgroundInputGuard::Instance().SetSessionUnfocusedGuard(false);
+            AcquireSRWLockExclusive(&m_ctrlLock);
+            if (m_sessionId.load(std::memory_order_acquire) == sid) {
+                m_sessionAudioUsed      = false;
+                m_sessionDetAudioUsed   = false;
+                m_sessionAudioTempOwned = false;
+                m_lastError             = "shutdown_during_activation";
+                m_stopReason            = "shutdown";
+                m_sourcePhase           = "failed";
+                m_hostRestored.store(true, std::memory_order_release);
+                m_state.store(SessionState::Failed, std::memory_order_release);
+                if (m_doneEvt) SetEvent(m_doneEvt);
+            }
+            m_sessionActivateInFlight.store(false, std::memory_order_release);
+            ReleaseSRWLockExclusive(&m_ctrlLock);
+        }
+        if (m_activateDoneEvt) SetEvent(m_activateDoneEvt);
+        if (m_workerWakeEvt) SetEvent(m_workerWakeEvt);
+        if (m_deferredShutdownCleanupPending.load(std::memory_order_acquire)) {
+            CompleteDeferredShutdown();
+        }
+        return true;
     }
 
-    const bool waitGameThread = act.needEngineHandshake || act.needCamSeqHandshake || act.needAutoHdrProbe;
-    if (act.needEngineHandshake) {
-        EnqueueGtWorkItem(GtWorkItem::Action::Apply, sid, req.engineCaptureJson);
-    } else if (act.needCamSeqHandshake) {
-        EnqueueGtWorkItem(GtWorkItem::Action::Apply, sid, "{}");
-    } else if (act.needAutoHdrProbe) {
-        EnqueueGtWorkItem(GtWorkItem::Action::ProbeHdr, sid);
-    }
+    const bool wasStickyBefore  = m_windowGuard.IsStickyBottomActive();
+    const bool hadWgSavedBefore = m_windowGuard.HasSavedState();
+    const bool hadWgZOrderBefore= m_windowGuard.HasChangedZOrder();
+    bool touchedWinGuardHere = false;
+    bool addedStickyHere = false;
+    auto rollbackActivationFailure = [&](const std::string& reason, const char* stopReason) {
+        outErr = reason;
+        if (sessionDetAudio) {
+            (void)DeterministicAudioManager::Instance().FinalizeSession(sid, 0, true, outErr.c_str(), 2000u);
+        } else if (sessionAudioOwned) {
+            m_audioRecorder.Stop(2000);
+            if (sessionAudioTempMux && !reqCopy.audioWavPath.empty()) {
+                DeleteFileW(reqCopy.audioWavPath.c_str());
+            }
+        }
+        m_camSeqController.CancelPendingSession(sid);
+        bool hostRestoredOk = true;
+        const WindowSessionSnapshot winSnapNow = m_windowSession.GetSnapshot();
+        const bool winSessPendingNow = winSnapNow.restorePending || m_windowSession.HasActiveModification();
+        if (winSessPendingNow) {
+            hostRestoredOk = false;
+        }
+        if (touchedWinGuardHere) {
+            if (reqCopy.restoreWindowOnStop || !hadWgSavedBefore) {
+                if (reqCopy.restoreWindowOnStop || addedStickyHere || !wasStickyBefore) {
+                    const WindowStatus rws = m_windowGuard.ApplyMode("restore", nullptr);
+                    hostRestoredOk = hostRestoredOk && (!rws.found || rws.actionOk);
+                }
+            } else {
+                // F-P2-07: Preserve pre-existing non-sticky WindowGuard snapshot (e.g. prior unocclude_noactivate).
+                const bool undoZ = !hadWgZOrderBefore && m_windowGuard.HasChangedZOrder();
+                const WindowStatus rws = m_windowGuard.RollbackSessionOverlay(addedStickyHere, undoZ);
+                hostRestoredOk = hostRestoredOk && (!rws.found || rws.actionOk);
+            }
+        }
+        BackgroundInputGuard::Instance().SetSessionUnfocusedGuard(false);
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        if (m_sessionId.load(std::memory_order_acquire) == sid) {
+            m_sessionAudioUsed      = false;
+            m_sessionDetAudioUsed   = false;
+            m_sessionAudioTempOwned = false;
+            m_finalizedSessionId    = sid;
+            if (winSessPendingNow) {
+                m_latchedWinSessionSnap    = winSnapNow;
+                m_hasLatchedWinSessionSnap = true;
+            }
+            m_lastError             = outErr;
+            m_stopReason            = stopReason;
+            m_sourcePhase           = "failed";
+            m_hostRestored.store(hostRestoredOk, std::memory_order_release);
+            m_state.store(SessionState::Failed, std::memory_order_release);
+            SetEvent(m_doneEvt);
+        }
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+        finishActivation(true);
+        if (m_deferredShutdownCleanupPending.load(std::memory_order_acquire)) {
+            CompleteDeferredShutdown();
+        }
+    };
 
-    D3D12SessionOptions dOpts{};
-    dOpts.wantZeroCopy             = req.enableZeroCopy &&
-                                     (req.encoder == "auto" || req.encoder == "nvenc" || req.encoder == "zerocopy");
-    dOpts.allowUnprovenLateQueue   = req.allowLateQueueHeuristic;
-    dOpts.disableDxgiWitness       = req.disableDxgiWitness;
-    dOpts.allowEagerPrewarm        = (req.skipInitialFrames == 0 && !req.triggerOnMotion && !waitGameThread);
-    dOpts.needTelemetry            = req.triggerOnMotion || (req.stopOnIdleFrames > 0);
-    dOpts.lockedWidth              = req.outputWidth;
-    dOpts.lockedHeight             = req.outputHeight;
-    dOpts.downscaleFactor          = req.downscaleFactor;
-    dOpts.hdrPaperWhiteNits        = req.hdrWhiteNits;
-    dOpts.preserveHdr10Pq          = req.preserveHdr10Pq;
-    dOpts.sourceColorSpaceOverride = req.sourceColorSpaceOverride;
-    dOpts.modRoot                  = m_modRoot;
-
-    dOpts.nvCfg.outputPath        = req.outputPath;
-    dOpts.nvCfg.ffmpegPath        = req.ffmpegPath;
-    dOpts.nvCfg.codec             = req.codec;
-    dOpts.nvCfg.chroma            = req.chroma;
-    dOpts.nvCfg.qualityMode       = req.qualityMode;
-    dOpts.nvCfg.fps               = req.fps;
-    dOpts.nvCfg.liveSubmitFps     = &m_boundSubmitFps;
-    dOpts.nvCfg.qp                = req.qp;
-    dOpts.nvCfg.allow10Bit        = req.allow10Bit;
-    dOpts.nvCfg.realtimeTimeline  = (req.pacing == PacingMode::RealTimeDecimate);
-    dOpts.nvCfg.lowVram           = req.lowVram;
-    dOpts.nvCfg.crashSafeMp4      = req.crashSafeMp4;
-    dOpts.nvCfg.faststartMp4      = req.faststartMp4;
-    dOpts.nvCfg.presetOverride    = req.presetOverride;
-    dOpts.nvCfg.rcOverride        = req.rcOverride;
-    dOpts.nvCfg.bitrateKbps       = req.bitrateKbps;
-    dOpts.nvCfg.maxrateKbps       = req.maxrateKbps;
-    dOpts.nvCfg.multipassOverride = req.multipassOverride;
-    dOpts.nvCfg.spatialAq         = req.spatialAq;
-    dOpts.nvCfg.temporalAq        = req.temporalAq;
-    dOpts.nvCfg.forceSplitStrips  = req.forceSplitStrips;
-
-    const PrewarmSwapChainHint hintCopy = m_prewarmHint;
-    const int activeRhi = m_sessionRhi.load(std::memory_order_relaxed);
-    // Device + optional eager Zero-Copy prewarm on the active RHI (`Perf #B`: removes Frame-0 Present initialization stall!)
-    m_d3d12.BeginSession(dOpts, (activeRhi == 12 && hintCopy.dev12) ? &hintCopy : nullptr, m_sessionStopEvt);
-    m_d3d11.BeginSession(dOpts, (activeRhi == 11 && hintCopy.dev11) ? &hintCopy : nullptr, m_sessionStopEvt);
-    if (activeRhi == 11 || activeRhi == 12) {
-        const bool zc = activeRhi == 12 ? m_d3d12.IsUsingZeroCopy() : m_d3d11.IsUsingZeroCopy();
-        if (zc || !(activeRhi == 12 ? m_d3d12.GetZeroCopyFallbackReason() : m_d3d11.GetZeroCopyFallbackReason()).empty())
-            LatchBackendMetadataLocked(activeRhi, zc);
-    }
-
-    m_hdrProbeOnly.store(act.needAutoHdrProbe, std::memory_order_release);
-    const uint32_t gtWaitMs = act.needAutoHdrProbe ? std::min<uint32_t>(req.engineAckTimeoutMs, 1000u) : req.engineAckTimeoutMs;
-    m_gtDeadline.store(waitGameThread ? GetTickCount64() + gtWaitMs : 0, std::memory_order_release);
-    if (!waitGameThread) {
-        m_tickAtStart                    = m_gameTickSeq.load(std::memory_order_acquire);
-        m_lastCapturedTick               = m_tickAtStart;
-        m_hasCapturedTickAnchor          = false;
-        m_hasCommittedPresent            = false;
-        m_hadTickRollbackSinceLastCommit = false;
-        ResetTickSyncForSessionStartLocked();
-        m_lastGameTickQpcUs.store(NowQpcUs(), std::memory_order_release);
-        m_state.store(SessionState::Recording, std::memory_order_release);
-        if (m_camSeqController.HasActiveWork()) {
-            m_camSeqController.NotifyCaptureStartedAsync(sid);
+    // 0. Pre-validate target window & explicit monitor BEFORE touching WindowGuard (`P2-05`).
+    HWND targetWinHwnd = observedHwnd;
+    if (act.needWindowSession) {
+        if (!targetWinHwnd || !IsWindow(targetWinHwnd)) {
+            targetWinHwnd = QueryTargetGameWindow();
+        }
+        std::string preErr;
+        if (!CaptureWindowSession::PrevalidateMonitorTarget(targetWinHwnd, reqCopy.monitorTarget, preErr)) {
+            rollbackActivationFailure(preErr.empty() ? "window_prevalidate_failed" : preErr, "window_resize_failed");
+            return false;
         }
     }
+
+    // 1. Arm session-scoped unfocused input/focus-steal guard & apply WindowGuard BEFORE window resize
+    //    so resizing/recording while unfocused never steals focus or locks the user's mouse!
+    //    (Intentionally armed for all sessions: foreground calls pass through; unfocused focus steals/cursor locks are blocked.)
+    BackgroundInputGuard::Instance().SetSessionUnfocusedGuard(true);
+    if (!reqCopy.windowMode.empty() && reqCopy.windowMode != "keep") {
+        const WindowStatus ws = m_windowGuard.ApplyMode(
+            reqCopy.windowMode, observedHwnd, false,
+            reqCopy.windowMode == "unocclude_bottom");
+        touchedWinGuardHere = ws.found && (ws.modifiedAny || ws.actionOk);
+        addedStickyHere = ws.found && !wasStickyBefore && reqCopy.windowMode == "unocclude_bottom" &&
+                          (ws.stickyBottom || ws.actionOk || ws.modifiedAny);
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        if (m_sessionId.load(std::memory_order_acquire) == sid) {
+            m_wasStickyBeforeThisSession  = wasStickyBefore;
+            m_addedStickyThisSession      = addedStickyHere;
+            m_touchedWinGuardThisSession  = touchedWinGuardHere;
+            m_hadWgSavedBeforeThisSession = hadWgSavedBefore;
+            m_hadWgZOrderBeforeThisSession= hadWgZOrderBefore;
+            if (ws.found && !ws.actionOk && m_pacingNote.empty()) {
+                m_pacingNote = "window_guard_apply_incomplete";
+            }
+        }
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+        if (ws.found && !ws.actionOk) {
+            const bool requestedBgCloak = (reqCopy.windowMode == "unocclude_bottom" || reqCopy.windowMode == "unocclude_noactivate");
+            if (requestedBgCloak && act.needWindowSession) {
+                rollbackActivationFailure("window_guard_apply_incomplete", "window_guard_failed");
+                return false;
+            }
+        }
+    }
+
+    // 2. Apply CaptureWindowSession (WM_GETMINMAXINFO relax + monitor routing + resize + size lock)
+    //    BEFORE enqueueing Level-2 GT `r.SetRes` so Windows never clamps engine resize!
+    if (act.needWindowSession) {
+        HWND targetHwnd = targetWinHwnd;
+        if (!targetHwnd || !IsWindow(targetHwnd)) {
+            targetHwnd = QueryTargetGameWindow();
+        }
+        const bool isBg = m_windowGuard.IsStickyBottomActive() ||
+                          reqCopy.windowMode == "unocclude_bottom" ||
+                          reqCopy.windowMode == "unocclude_noactivate";
+        const bool deferWindowResize = act.needEngineHandshake || act.needCamSeqHandshake || act.needWindowGtSnapshot;
+        std::string winErr;
+        if (!m_windowSession.BeginSession(
+                targetHwnd, reqCopy.sourceWidth, reqCopy.sourceHeight, reqCopy.monitorTarget,
+                isBg, liveW, liveH, winErr, deferWindowResize))
+        {
+            rollbackActivationFailure(winErr.empty() ? "window_resize_failed" : winErr, "window_resize_failed");
+            return false;
+        }
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        if (m_sessionId.load(std::memory_order_acquire) == sid) {
+            m_sourceTargetHwnd = targetHwnd;
+            ResetSourceStabilityLocked();
+        }
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+    }
+
+    const bool waitGameThread = act.needEngineHandshake || act.needCamSeqHandshake || act.needWindowGtSnapshot || act.needAutoHdrProbe;
+    const bool waitStartingGate = waitGameThread || act.needSourceSizeGate;
+
+    D3D12SessionOptions dOpts{};
+    dOpts.wantZeroCopy             = reqCopy.enableZeroCopy &&
+                                     (reqCopy.encoder == "auto" || reqCopy.encoder == "nvenc" || reqCopy.encoder == "zerocopy");
+    dOpts.allowUnprovenLateQueue   = reqCopy.allowLateQueueHeuristic;
+    dOpts.disableDxgiWitness       = reqCopy.disableDxgiWitness;
+    // Fast non-waiting sessions prewarm NVENC right here OUTSIDE `m_ctrlLock` (`PERF-11`)!
+    // Waiting sessions prewarm on WorkerThreadProc right after GT/HDR/source_size settle and BEFORE Recording!
+    dOpts.allowEagerPrewarm        = (reqCopy.skipInitialFrames == 0 && !reqCopy.triggerOnMotion && !waitStartingGate);
+    dOpts.needTelemetry            = reqCopy.triggerOnMotion || (reqCopy.stopOnIdleFrames > 0);
+    dOpts.lockedWidth              = reqCopy.outputWidth;
+    dOpts.lockedHeight             = reqCopy.outputHeight;
+    dOpts.requiredSourceWidth      = reqCopy.sourceWidth;
+    dOpts.requiredSourceHeight     = reqCopy.sourceHeight;
+    dOpts.downscaleFactor          = reqCopy.downscaleFactor;
+    dOpts.hdrPaperWhiteNits        = reqCopy.hdrWhiteNits;
+    dOpts.preserveHdr10Pq          = reqCopy.preserveHdr10Pq;
+    dOpts.sourceColorSpaceOverride = reqCopy.sourceColorSpaceOverride;
+    dOpts.modRoot                  = m_modRoot;
+
+    dOpts.nvCfg.outputPath        = reqCopy.outputPath;
+    dOpts.nvCfg.ffmpegPath        = reqCopy.ffmpegPath;
+    dOpts.nvCfg.codec             = reqCopy.codec;
+    dOpts.nvCfg.chroma            = reqCopy.chroma;
+    dOpts.nvCfg.qualityMode       = reqCopy.qualityMode;
+    dOpts.nvCfg.fps               = reqCopy.fps;
+    dOpts.nvCfg.fpsNum            = reqCopy.fpsNum;
+    dOpts.nvCfg.fpsDen            = reqCopy.fpsDen;
+    dOpts.nvCfg.liveSubmitFps     = &m_boundSubmitFps;
+    dOpts.nvCfg.qp                = reqCopy.qp;
+    dOpts.nvCfg.allow10Bit        = reqCopy.allow10Bit;
+    dOpts.nvCfg.realtimeTimeline  = (reqCopy.pacing == PacingMode::RealTimeDecimate);
+    dOpts.nvCfg.lowVram           = reqCopy.lowVram;
+    dOpts.nvCfg.crashSafeMp4      = reqCopy.crashSafeMp4;
+    dOpts.nvCfg.faststartMp4      = reqCopy.faststartMp4;
+    dOpts.nvCfg.presetOverride    = reqCopy.presetOverride;
+    dOpts.nvCfg.rcOverride        = reqCopy.rcOverride;
+    dOpts.nvCfg.bitrateKbps       = reqCopy.bitrateKbps;
+    dOpts.nvCfg.maxrateKbps       = reqCopy.maxrateKbps;
+    dOpts.nvCfg.multipassOverride = reqCopy.multipassOverride;
+    dOpts.nvCfg.spatialAq         = reqCopy.spatialAq;
+    dOpts.nvCfg.temporalAq        = reqCopy.temporalAq;
+    dOpts.nvCfg.forceSplitStrips  = reqCopy.forceSplitStrips;
+
+    // 3. Arm D3D backends (+ optional eager Zero-Copy prewarm) completely OUTSIDE `m_ctrlLock`!
+    m_d3d12.BeginSession(dOpts, (activeRhi == 12 && hintCopy.dev12) ? &hintCopy : nullptr, m_sessionStopEvt);
+    m_d3d11.BeginSession(dOpts, (activeRhi == 11 && hintCopy.dev11) ? &hintCopy : nullptr, m_sessionStopEvt);
+
+    // Pre-warm FFmpeg MicroProbeCandidate cache off-lock BEFORE entering Recording on readback path (`P2-01`)!
+    if (!waitStartingGate && (activeRhi == 11 || activeRhi == 12) &&
+        hintCopy.width >= 64u && hintCopy.height >= 64u &&
+        !(activeRhi == 12 ? m_d3d12.IsUsingZeroCopy() : m_d3d11.IsUsingZeroCopy()) &&
+        !m_stopRequested.load(std::memory_order_acquire))
+    {
+        const RuntimeGpuCapabilities caps = (activeRhi == 12 && m_d3d12.HasCapabilities())
+            ? m_d3d12.GetCapabilities()
+            : (m_d3d11.HasCapabilities() ? m_d3d11.GetCapabilities() : RuntimeGpuCapabilities{});
+        uint32_t pw = hintCopy.width & ~1u;
+        uint32_t ph = hintCopy.height & ~1u;
+        if (reqCopy.downscaleFactor == 2) { pw = (pw / 2u) & ~1u; ph = (ph / 2u) & ~1u; }
+        if (reqCopy.outputWidth >= 16u && reqCopy.outputHeight >= 16u) { pw = reqCopy.outputWidth & ~1u; ph = reqCopy.outputHeight & ~1u; }
+        const DXGI_COLOR_SPACE_TYPE effCs = ResolveEffectiveSourceColorSpace(
+            reqCopy.sourceColorSpaceOverride, static_cast<DXGI_COLOR_SPACE_TYPE>(-1),
+            hintCopy.colorSpace, hintCopy.colorSpaceExplicit);
+        const bool want10 = reqCopy.allow10Bit && (reqCopy.codec != "h264");
+        const auto cplan = simd::NegotiateColorPlan(hintCopy.format, effCs, want10, reqCopy.preserveHdr10Pq);
+        EncoderConfig pcfg{};
+        pcfg.ffmpegPath        = reqCopy.ffmpegPath;
+        pcfg.encoder           = reqCopy.encoder;
+        pcfg.codec             = reqCopy.codec;
+        pcfg.chroma            = reqCopy.chroma;
+        pcfg.qualityMode       = reqCopy.qualityMode;
+        pcfg.width             = std::max<uint32_t>(16u, pw);
+        pcfg.height            = std::max<uint32_t>(16u, ph);
+        pcfg.fps               = reqCopy.fps;
+        pcfg.fpsNum            = reqCopy.fpsNum;
+        pcfg.fpsDen            = reqCopy.fpsDen;
+        pcfg.qp                = reqCopy.qp;
+        pcfg.lowVram           = reqCopy.lowVram;
+        pcfg.crashSafeMp4      = reqCopy.crashSafeMp4;
+        pcfg.faststartMp4      = reqCopy.faststartMp4;
+        pcfg.presetOverride    = reqCopy.presetOverride;
+        pcfg.rcOverride        = reqCopy.rcOverride;
+        pcfg.bitrateKbps       = reqCopy.bitrateKbps;
+        pcfg.maxrateKbps       = reqCopy.maxrateKbps;
+        pcfg.multipassOverride = reqCopy.multipassOverride;
+        pcfg.bframesOverride   = reqCopy.bframesOverride;
+        pcfg.spatialAq         = reqCopy.spatialAq;
+        pcfg.temporalAq        = reqCopy.temporalAq;
+        pcfg.isHdr10Pq         = cplan.outputYuvSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
+        pcfg.realtimeTimeline  = (reqCopy.pacing == PacingMode::RealTimeDecimate);
+        pcfg.preferAv1Auto     = caps.supportsAv1;
+        pcfg.pixFmt            = cplan.output10Bit ? simd::OutputPixFmt::P010LE : simd::OutputPixFmt::NV12;
+        pcfg.adapterVendorId   = caps.vendorId;
+        pcfg.adapterLuid       = caps.adapterLuid;
+        EncoderPipe::WarmupProbeCache(pcfg, m_modRoot, 2500u, &m_stopRequested);
+    }
+
+    bool wakeWorker = false;
+    bool enqueueGtApply = false;
+    bool enqueueGtEmptyApply = false;
+    bool enqueueGtProbe = false;
+    AcquireSRWLockExclusive(&m_ctrlLock);
+    const bool stillStarting =
+        (m_sessionId.load(std::memory_order_acquire) == sid) &&
+        (m_state.load(std::memory_order_acquire) == SessionState::Starting) &&
+        !m_stopRequested.load(std::memory_order_acquire) &&
+        !m_shuttingDown.load(std::memory_order_acquire) &&
+        !m_modUnloading.load(std::memory_order_acquire);
+    if (stillStarting) {
+        if (activeRhi == 11 || activeRhi == 12) {
+            const bool zc = activeRhi == 12 ? m_d3d12.IsUsingZeroCopy() : m_d3d11.IsUsingZeroCopy();
+            if (zc || !(activeRhi == 12 ? m_d3d12.GetZeroCopyFallbackReason() : m_d3d11.GetZeroCopyFallbackReason()).empty())
+                LatchBackendMetadataLocked(activeRhi, zc);
+        }
+        // Set m_hdrProbeOnly & m_gtDeadline AFTER D3D BeginSession and BEFORE enqueueing GT work
+        // so an immediate 1-tick ProbeHdr/Apply ACK is never dropped for m_gtDeadline==0 or overwritten.
+        m_hdrProbeOnly.store(act.needAutoHdrProbe, std::memory_order_release);
+        const uint32_t gtWaitMs = act.needAutoHdrProbe
+            ? std::min<uint32_t>(reqCopy.engineAckTimeoutMs, 1000u)
+            : reqCopy.engineAckTimeoutMs;
+        m_gtDeadline.store(waitStartingGate ? GetTickCount64() + gtWaitMs : 0, std::memory_order_release);
+        if (!waitStartingGate) {
+            m_tickAtStart                    = m_gameTickSeq.load(std::memory_order_acquire);
+            m_lastCapturedTick               = m_tickAtStart;
+            m_hasCapturedTickAnchor          = false;
+            m_hasCommittedPresent            = false;
+            m_hadTickRollbackSinceLastCommit = false;
+            ResetTickSyncForSessionStartLocked();
+            m_lastGameTickQpcUs.store(NowQpcUs(), std::memory_order_release);
+            if (reqCopy.sourceWidth > 0) m_sourcePhase = "locked";
+            MarkRecordingArmedLocked();
+            m_state.store(SessionState::Recording, std::memory_order_release);
+            if (m_camSeqController.HasActiveWork()) {
+                m_camSeqController.NotifyCaptureStartedAsync(sid);
+            }
+        } else {
+            if (act.needSourceSizeGate) {
+                m_sourcePhase = "handshaking";
+                if (m_sessionDetAudioUsed) {
+                    m_pendingDetAudioArm = true;
+                }
+            }
+            if (act.needEngineHandshake) {
+                enqueueGtApply = true;
+            } else if (act.needCamSeqHandshake || act.needWindowGtSnapshot) {
+                enqueueGtEmptyApply = true;
+            } else if (act.needAutoHdrProbe) {
+                enqueueGtProbe = true;
+            }
+            wakeWorker = true;
+        }
+    } else {
+        wakeWorker = true;
+    }
+    ReleaseSRWLockExclusive(&m_ctrlLock);
+    if (enqueueGtApply) {
+        EnqueueGtWorkItem(GtWorkItem::Action::Apply, sid, reqCopy.engineCaptureJson);
+    } else if (enqueueGtEmptyApply) {
+        EnqueueGtWorkItem(GtWorkItem::Action::Apply, sid, "{}");
+    } else if (enqueueGtProbe) {
+        EnqueueGtWorkItem(GtWorkItem::Action::ProbeHdr, sid);
+    }
+    finishActivation(wakeWorker);
+    if (!stillStarting && m_shuttingDown.load(std::memory_order_acquire) && !m_workerRunning.load(std::memory_order_acquire) && m_doneEvt) {
+        SetEvent(m_doneEvt);
+    }
+    return true;
 }
 
 void CaptureManager::RollbackFailedDetAudioStart(uint64_t sid, const std::string& err) {
@@ -2638,9 +3701,12 @@ void CaptureManager::RollbackFailedDetAudioStart(uint64_t sid, const std::string
     m_gtController.ClearPendingWorkForSession(sid);
     AcquireSRWLockExclusive(&m_ctrlLock);
     if (m_sessionId.load(std::memory_order_acquire) == sid) {
-        m_sessionDetAudioUsed = false;
-        m_sessionAudioUsed    = false;
-        m_lastError           = err;
+        m_sessionDetAudioUsed   = false;
+        m_sessionAudioUsed      = false;
+        m_sessionAudioTempOwned = false;
+        m_finalizedSessionId    = sid;
+        if (m_deferredActivationCleanupSid == sid) m_deferredActivationCleanupSid = 0;
+        m_lastError             = err;
         m_stopReason          = "audio_start_failed";
         m_gtDeadline.store(0, std::memory_order_release);
         m_hostRestored.store(true, std::memory_order_release);
@@ -2650,9 +3716,14 @@ void CaptureManager::RollbackFailedDetAudioStart(uint64_t sid, const std::string
         SetEvent(m_doneEvt);
     }
     m_detAudioBeginInFlight.store(false, std::memory_order_release);
+    m_sessionActivateInFlight.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&m_ctrlLock);
+    if (m_activateDoneEvt) SetEvent(m_activateDoneEvt);
     if (m_presentTickAckEvt) SetEvent(m_presentTickAckEvt);
     if (m_workerWakeEvt) SetEvent(m_workerWakeEvt);
+    if (m_deferredShutdownCleanupPending.load(std::memory_order_acquire)) {
+        CompleteDeferredShutdown();
+    }
 }
 
 bool CaptureManager::WaitWorkerIdleHookSweepForTest(uint32_t timeoutMs) {
@@ -2932,9 +4003,12 @@ bool CaptureManager::RemuxVideoWithAudioNative(
     }
 
     // Verify video frame parity untouched AND audio stream present before atomic replace!
-    if (expectedFrames > 0 && !m_encoder.VerifyDecodedCount(ffExe, tmpPath, expectedFrames)) {
+    std::string remuxVerifyErr;
+    if (expectedFrames > 0 && !m_encoder.VerifyDecodedCount(ffExe, tmpPath, expectedFrames, &remuxVerifyErr)) {
         DeleteFileW(tmpPath.c_str());
-        outErr = "native_audio_remux_video_frame_parity_failed";
+        outErr = remuxVerifyErr.empty()
+            ? "native_audio_remux_video_frame_parity_failed"
+            : ("native_audio_remux_video_frame_parity_failed: " + remuxVerifyErr);
         return false;
     }
 
@@ -3130,9 +4204,12 @@ bool CaptureManager::RemuxVideoWithQpcAlignedAudioNative(
         outErr = "qpc_audio_remux_ffmpeg_failed (code=" + std::to_string(exitCode) + "): " + ffOut;
         return false;
     }
-    if (expectedFrames > 0 && !m_encoder.VerifyDecodedCount(ffExe, tmpPath, expectedFrames)) {
+    std::string qpcVerifyErr;
+    if (expectedFrames > 0 && !m_encoder.VerifyDecodedCount(ffExe, tmpPath, expectedFrames, &qpcVerifyErr)) {
         DeleteFileW(tmpPath.c_str());
-        outErr = "qpc_audio_remux_video_frame_parity_failed";
+        outErr = qpcVerifyErr.empty()
+            ? "qpc_audio_remux_video_frame_parity_failed"
+            : ("qpc_audio_remux_video_frame_parity_failed: " + qpcVerifyErr);
         return false;
     }
     {
@@ -3170,7 +4247,9 @@ bool CaptureManager::RemuxVideoWithQpcAlignedAudioNative(
 int64_t CaptureManager::MediaPts(uint64_t qpc) const {
     const uint64_t first = m_firstDeliveredQpcUs.load();
     if (m_req.pacing == PacingMode::RealTimeDecimate) return first && qpc > first ? int64_t(qpc - first) : 0;
-    return static_cast<int64_t>(m_acceptedFrames.load() * 1000000.0 / std::max(1.0, m_req.fps));
+    uint32_t fn = m_req.fpsNum, fd = m_req.fpsDen;
+    if (fn == 0u || fd == 0u) NormalizeFpsToRational(m_req.fps, fn, fd);
+    return static_cast<int64_t>(ComputeRationalSampleTarget(m_acceptedFrames.load(), 1000000u, fn, fd));
 }
 
 uint64_t CaptureManager::ExpectedFrames() const {
@@ -3211,9 +4290,14 @@ void CaptureManager::CheckAutoStopAfterCommit(uint64_t sourceFrameIdx, int64_t p
         return;
     }
     if (m_req.maxDurationSec > 0.0) {
-        double durSec = (m_req.pacing == PacingMode::RealTimeDecimate)
-            ? (static_cast<double>(ptsUs) / 1000000.0)
-            : (static_cast<double>(committed) / std::max(1.0, m_req.fps));
+        double durSec = 0.0;
+        if (m_req.pacing == PacingMode::RealTimeDecimate) {
+            durSec = static_cast<double>(ptsUs) / 1000000.0;
+        } else {
+            uint32_t fn = m_req.fpsNum, fd = m_req.fpsDen;
+            if (fn == 0u || fd == 0u) NormalizeFpsToRational(m_req.fps, fn, fd);
+            durSec = (static_cast<double>(committed) * static_cast<double>(fd)) / static_cast<double>(fn);
+        }
         if (durSec >= m_req.maxDurationSec) {
             RequestStopInternal("max_duration_reached", sourceFrameIdx);
             return;
@@ -3265,10 +4349,32 @@ void CaptureManager::ProcessZeroCopyFrame(const ZeroCopyReadyFrame& zf, int rhi)
     }
 
     if (!m_encoderOpened) {
+        const uint32_t zcW = (rhi == 12) ? m_d3d12.GetZeroCopyWidth()  : m_d3d11.GetZeroCopyWidth();
+        const uint32_t zcH = (rhi == 12) ? m_d3d12.GetZeroCopyHeight() : m_d3d11.GetZeroCopyHeight();
+        const bool hasExplicitOut = (m_req.outputWidth >= 16u && m_req.outputHeight >= 16u);
+        const bool strictUnscaled = (!hasExplicitOut && m_req.downscaleFactor <= 1 &&
+                                     m_req.sourceWidth >= 64u && m_req.sourceHeight >= 64u);
+        const bool unexpectedZcDim =
+            (hasExplicitOut && (zcW != (m_req.outputWidth & ~1u) || zcH != (m_req.outputHeight & ~1u))) ||
+            (strictUnscaled && (zcW != (m_req.sourceWidth & ~1u) || zcH != (m_req.sourceHeight & ~1u)));
+        if (unexpectedZcDim) {
+            if (rhi == 12) m_d3d12.DiscardZeroCopySlot(zf);
+            else           m_d3d11.DiscardZeroCopySlot(zf);
+            AcquireSRWLockExclusive(&m_ctrlLock);
+            ++m_unexpectedScalingCount;
+            if (m_lastError.empty()) {
+                m_lastError = "unexpected_output_dimensions: zerocopy locked " + std::to_string(zcW) + "x" + std::to_string(zcH);
+            }
+            m_stopReason = "source_size_mismatch";
+            ReleaseSRWLockExclusive(&m_ctrlLock);
+            m_abortDrain.store(true, std::memory_order_release);
+            RequestStopInternal("source_size_mismatch", zf.frameIndex);
+            return;
+        }
         AcquireSRWLockExclusive(&m_ctrlLock);
         m_activeEncoder = (rhi == 12) ? m_d3d12.GetZeroCopyEncoderSummary() : m_d3d11.GetZeroCopyEncoderSummary();
-        m_lockedOutW    = (rhi == 12) ? m_d3d12.GetZeroCopyWidth()  : m_d3d11.GetZeroCopyWidth();
-        m_lockedOutH    = (rhi == 12) ? m_d3d12.GetZeroCopyHeight() : m_d3d11.GetZeroCopyHeight();
+        m_lockedOutW    = zcW;
+        m_lockedOutH    = zcH;
         const bool tenBit = m_activeEncoder.find("_10bit_") != std::string::npos;
         m_lockedPixFmt = tenBit ? simd::OutputPixFmt::P010LE : simd::OutputPixFmt::NV12;
         m_encoderOpened = true;
@@ -3350,13 +4456,27 @@ void CaptureManager::ProcessZeroCopyFrame(const ZeroCopyReadyFrame& zf, int rhi)
         return;
     }
 
-    if (!m_firstDeliveredQpcUs.load()) {
-        m_firstDeliveredQpcUs.store(zf.captureQpcUs);
+    if (!m_firstDeliveredQpcUs.load(std::memory_order_acquire)) {
+        m_firstDeliveredQpcUs.store(zf.captureQpcUs, std::memory_order_release);
         if (m_sessionDetAudioUsed) {
             DeterministicAudioManager::Instance().NotifyFirstFrameCommitted(
                 m_sessionId.load(std::memory_order_acquire), zf.frameIndex, zf.captureQpcUs);
         }
+    } else {
+        const uint64_t prevUs = m_lastDeliveredQpcUs.load(std::memory_order_relaxed);
+        if (!m_secondDeliveredQpcUs.load(std::memory_order_relaxed)) {
+            m_secondDeliveredQpcUs.store(zf.captureQpcUs, std::memory_order_release);
+        }
+        const uint32_t gapIdx = m_first10GapSamples.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (gapIdx < 10u && prevUs > 0 && zf.captureQpcUs > 0 && static_cast<uint64_t>(zf.captureQpcUs) > prevUs) {
+            const uint64_t gapUs = static_cast<uint64_t>(zf.captureQpcUs) - prevUs;
+            if (gapUs > m_first10MaxGapUs.load(std::memory_order_relaxed)) {
+                m_first10MaxGapUs.store(gapUs, std::memory_order_relaxed);
+                m_first10MaxGapFrame.store(gapIdx, std::memory_order_relaxed);
+            }
+        }
     }
+    m_lastDeliveredQpcUs.store(zf.captureQpcUs, std::memory_order_release);
     m_acceptedFrames.fetch_add(1, std::memory_order_relaxed);
     m_encodedFrames.store((rhi == 12) ? m_d3d12.GetZeroCopyMuxedPackets() : m_d3d11.GetZeroCopyMuxedPackets(), std::memory_order_relaxed);
     CheckAutoStopAfterCommit(zf.frameIndex, mediaPts);
@@ -3407,9 +4527,29 @@ void CaptureManager::ProcessHarvestedFrame(const MappedReadbackFrame& rf) {
                 baseH = m_req.outputHeight & ~1u;
             }
         }
+        const uint32_t lockedW = std::max<uint32_t>(64u, baseW);
+        const uint32_t lockedH = std::max<uint32_t>(64u, baseH);
+        const bool hasExplicitOut = (m_req.outputWidth >= 16u && m_req.outputHeight >= 16u);
+        const bool strictUnscaled = (!hasExplicitOut && m_req.downscaleFactor <= 1 &&
+                                     m_req.sourceWidth >= 64u && m_req.sourceHeight >= 64u);
+        const bool unexpectedOutDim =
+            (hasExplicitOut && (lockedW != (m_req.outputWidth & ~1u) || lockedH != (m_req.outputHeight & ~1u))) ||
+            (strictUnscaled && (lockedW != (m_req.sourceWidth & ~1u) || lockedH != (m_req.sourceHeight & ~1u)));
+        if (unexpectedOutDim) {
+            AcquireSRWLockExclusive(&m_ctrlLock);
+            ++m_unexpectedScalingCount;
+            if (m_lastError.empty()) {
+                m_lastError = "unexpected_output_dimensions: locked " + std::to_string(lockedW) + "x" + std::to_string(lockedH);
+            }
+            m_stopReason = "source_size_mismatch";
+            ReleaseSRWLockExclusive(&m_ctrlLock);
+            m_abortDrain.store(true, std::memory_order_release);
+            RequestStopInternal("source_size_mismatch", rf.frameIndex);
+            return;
+        }
         AcquireSRWLockExclusive(&m_ctrlLock);
-        m_lockedOutW = std::max<uint32_t>(64u, baseW);
-        m_lockedOutH = std::max<uint32_t>(64u, baseH);
+        m_lockedOutW = lockedW;
+        m_lockedOutH = lockedH;
 
         const bool want10Bit = m_req.allow10Bit && (m_req.codec != "h264");
         m_lockedColorPlan = simd::NegotiateColorPlan(rf.format, effSrcCs, want10Bit, m_req.preserveHdr10Pq);
@@ -3419,15 +4559,24 @@ void CaptureManager::ProcessHarvestedFrame(const MappedReadbackFrame& rf) {
 
     const size_t outFrameBytes = simd::CalcOutputFrameBytes(m_lockedPixFmt, m_lockedOutW, m_lockedOutH);
 
-    // Acquire a slot in the 4-slot async Encoder Write Queue
+    // Acquire a slot in the async Encoder Write Queue (capped to 3 slots in `low_vram` mode to avoid
+    // pinning 338-796 MiB of 5K/8K packed frames under tight system memory).
     uint32_t qSlotIdx = 0;
     bool acquiredSlot = false;
+    bool encQueueOom  = false;
     while (!m_shuttingDown.load(std::memory_order_acquire) && !m_abortDrain.load(std::memory_order_acquire)) {
         AcquireSRWLockExclusive(&m_encQueueLock);
-        if (m_encReadyCount < kEncQueueSlots) {
+        const uint32_t activeSlots = std::clamp<uint32_t>(m_activeEncQueueSlots, 1u, kEncQueueSlots);
+        if (m_encReadyCount < activeSlots) {
             qSlotIdx = m_encWriteIdx;
             if (m_encQueue[qSlotIdx].data.size() < outFrameBytes) {
-                m_encQueue[qSlotIdx].data.resize(outFrameBytes);
+                try {
+                    m_encQueue[qSlotIdx].data.resize(outFrameBytes);
+                } catch (const std::bad_alloc&) {
+                    encQueueOom = true;
+                    ReleaseSRWLockExclusive(&m_encQueueLock);
+                    break;
+                }
             }
             acquiredSlot = true;
             ReleaseSRWLockExclusive(&m_encQueueLock);
@@ -3441,6 +4590,19 @@ void CaptureManager::ProcessHarvestedFrame(const MappedReadbackFrame& rf) {
         }
         HANDLE waits[] = {m_cancelEvt, m_shutdownEvt, m_encSpaceEvt};
         if (WaitForMultipleObjects(3, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 2) break;
+    }
+    if (encQueueOom) {
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        if (m_lastError.empty()) {
+            m_lastError = "Encoder queue buffer allocation failed (" +
+                          std::to_string((outFrameBytes + (1024ULL * 1024ULL - 1ULL)) >> 20) +
+                          " MiB, out of system memory)";
+        }
+        m_stopReason = "encoder_oom";
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+        m_abortDrain.store(true, std::memory_order_release);
+        RequestStopInternal("encoder_oom", rf.frameIndex);
+        return;
     }
     if (!acquiredSlot) {
         return;
@@ -3513,6 +4675,8 @@ void CaptureManager::ProcessHarvestedFrame(const MappedReadbackFrame& rf) {
         ecfg.width             = m_lockedOutW;
         ecfg.height            = m_lockedOutH;
         ecfg.fps               = m_req.fps;
+        ecfg.fpsNum            = m_req.fpsNum;
+        ecfg.fpsDen            = m_req.fpsDen;
         ecfg.qp                = m_req.qp;
         ecfg.lowVram           = m_req.lowVram;
         ecfg.crashSafeMp4      = m_req.crashSafeMp4;
@@ -3533,25 +4697,40 @@ void CaptureManager::ProcessHarvestedFrame(const MappedReadbackFrame& rf) {
         ecfg.adapterLuid       = rf.adapterLuid;
 
         std::string selectedEnc, startErr;
+        const bool canFallbackNv12 = (m_lockedPixFmt == simd::OutputPixFmt::P010LE || m_lockedPixFmt == simd::OutputPixFmt::X2BGR10LE);
+        bool downgraded10BitToNv12 = false;
+        const ULONGLONG cascadeT0 = GetTickCount64();
+        constexpr uint32_t kTotalHandshakeBudgetMs = 16000u;
+        const uint32_t primaryBudgetMs = canFallbackNv12 ? 10000u : 12000u;
         bool startedWithFirstFrame = m_encoder.StartAndWriteFirstFrame(
-            ecfg, m_modRoot, m_encQueue[qSlotIdx].data.data(), packed, mediaPts, selectedEnc, startErr);
+            ecfg, m_modRoot, m_encQueue[qSlotIdx].data.data(), packed, mediaPts, selectedEnc, startErr, primaryBudgetMs);
 
-        if (!startedWithFirstFrame && (m_lockedPixFmt == simd::OutputPixFmt::P010LE || m_lockedPixFmt == simd::OutputPixFmt::X2BGR10LE)) {
-            AcquireSRWLockExclusive(&m_ctrlLock);
-            m_lockedPixFmt = simd::OutputPixFmt::NV12;
-            ReleaseSRWLockExclusive(&m_ctrlLock);
-            ecfg.pixFmt    = m_lockedPixFmt;
-            ecfg.isHdr10Pq = false;
-            m_lockedColorPlan = simd::NegotiateColorPlan(rf.format, effSrcCs, false, false);
-            simd::FrameTelemetry dummyTel{};
-            uint8_t dummyGrid[64]{};
-            packed = simd::PackAndAnalyzeFrame(
-                rf.data, rf.dataCapacity, rf.width, rf.height, rf.rowPitch, rf.format, effSrcCs,
-                m_lockedColorPlan, m_lockedPixFmt, m_lockedOutW, m_lockedOutH, m_req.hdrWhiteNits,
-                m_encQueue[qSlotIdx].data.data(), m_encQueue[qSlotIdx].data.size(), dummyGrid, false, dummyTel);
-            if (packed > 0) {
-                startedWithFirstFrame = m_encoder.StartAndWriteFirstFrame(
-                    ecfg, m_modRoot, m_encQueue[qSlotIdx].data.data(), packed, mediaPts, selectedEnc, startErr);
+        if (!startedWithFirstFrame && canFallbackNv12) {
+            const ULONGLONG preRepackElapsed = GetTickCount64() - cascadeT0;
+            if (preRepackElapsed + 2000u <= kTotalHandshakeBudgetMs) {
+                AcquireSRWLockExclusive(&m_ctrlLock);
+                m_lockedPixFmt = simd::OutputPixFmt::NV12;
+                ReleaseSRWLockExclusive(&m_ctrlLock);
+                ecfg.pixFmt    = m_lockedPixFmt;
+                ecfg.isHdr10Pq = false;
+                m_lockedColorPlan = simd::NegotiateColorPlan(rf.format, effSrcCs, false, false);
+                simd::FrameTelemetry dummyTel{};
+                uint8_t dummyGrid[64]{};
+                packed = simd::PackAndAnalyzeFrame(
+                    rf.data, rf.dataCapacity, rf.width, rf.height, rf.rowPitch, rf.format, effSrcCs,
+                    m_lockedColorPlan, m_lockedPixFmt, m_lockedOutW, m_lockedOutH, m_req.hdrWhiteNits,
+                    m_encQueue[qSlotIdx].data.data(), m_encQueue[qSlotIdx].data.size(), dummyGrid, false, dummyTel);
+                if (packed > 0) {
+                    const ULONGLONG elapsed = GetTickCount64() - cascadeT0;
+                    const uint32_t rem = (elapsed < kTotalHandshakeBudgetMs)
+                        ? static_cast<uint32_t>(kTotalHandshakeBudgetMs - elapsed)
+                        : 0u;
+                    if (rem >= 2000u) {
+                        startedWithFirstFrame = m_encoder.StartAndWriteFirstFrame(
+                            ecfg, m_modRoot, m_encQueue[qSlotIdx].data.data(), packed, mediaPts, selectedEnc, startErr, rem);
+                        if (startedWithFirstFrame) downgraded10BitToNv12 = true;
+                    }
+                }
             }
         }
 
@@ -3565,9 +4744,26 @@ void CaptureManager::ProcessHarvestedFrame(const MappedReadbackFrame& rf) {
             return;
         }
 
+        std::string encFbReason;
+        const std::string& reqEnc = m_req.encoder;
+        const bool isExplicitMf = (reqEnc == "mf" || reqEnc == "h264_mf" || reqEnc == "hevc_mf" || reqEnc == "av1_mf");
+        const bool isExplicitHw =
+            isExplicitMf ||
+            reqEnc == "nvenc" || reqEnc == "zerocopy" || reqEnc == "h264_nvenc" || reqEnc == "hevc_nvenc" || reqEnc == "av1_nvenc" ||
+            reqEnc == "amf"   || reqEnc == "h264_amf" || reqEnc == "hevc_amf"   || reqEnc == "av1_amf" ||
+            reqEnc == "qsv"   || reqEnc == "h264_qsv" || reqEnc == "hevc_qsv"   || reqEnc == "av1_qsv";
+        const bool pickedCpu = (selectedEnc == "libx264" || selectedEnc == "libx265");
+        if (isExplicitHw && pickedCpu) {
+            encFbReason = "explicit_" + reqEnc + "_fallback_to_" + selectedEnc +
+                          (downgraded10BitToNv12 ? "_after_nv12_downgrade" : "");
+        } else if (downgraded10BitToNv12) {
+            encFbReason = isExplicitMf ? "explicit_mf_10bit_downgraded_to_nv12" : "10bit_fallback_to_nv12";
+        }
+
         AcquireSRWLockExclusive(&m_ctrlLock);
-        m_activeEncoder = selectedEnc;
-        m_encoderOpened = true;
+        m_activeEncoder         = selectedEnc;
+        m_encoderFallbackReason = std::move(encFbReason);
+        m_encoderOpened         = true;
         ReleaseSRWLockExclusive(&m_ctrlLock);
 
         if (tel.isBlackFrame)  m_blackFrames.fetch_add(1, std::memory_order_relaxed);
@@ -3577,7 +4773,8 @@ void CaptureManager::ProcessHarvestedFrame(const MappedReadbackFrame& rf) {
             m_peakMotionFrame.store(0, std::memory_order_relaxed);
         }
 
-        m_firstDeliveredQpcUs.store(rf.captureQpcUs);
+        m_firstDeliveredQpcUs.store(rf.captureQpcUs, std::memory_order_release);
+        m_lastDeliveredQpcUs.store(rf.captureQpcUs, std::memory_order_release);
         if (m_sessionDetAudioUsed) {
             DeterministicAudioManager::Instance().NotifyFirstFrameCommitted(
                 m_sessionId.load(std::memory_order_acquire), rf.frameIndex, rf.captureQpcUs);
@@ -3604,17 +4801,61 @@ void CaptureManager::ProcessHarvestedFrame(const MappedReadbackFrame& rf) {
     m_encQueue[qSlotIdx].size = packed;
     m_encQueue[qSlotIdx].ptsUs = mediaPts;
     m_encQueue[qSlotIdx].ready = true;
-    m_encWriteIdx = (m_encWriteIdx + 1) % kEncQueueSlots;
+    const uint32_t activeSlots = std::clamp<uint32_t>(m_activeEncQueueSlots, 1u, kEncQueueSlots);
+    m_encWriteIdx = (m_encWriteIdx + 1) % activeSlots;
     ++m_encReadyCount;
     ReleaseSRWLockExclusive(&m_encQueueLock);
     SetEvent(m_encWakeEvt);
 
+    {
+        const uint64_t prevUs = m_lastDeliveredQpcUs.load(std::memory_order_relaxed);
+        if (prevUs > 0) {
+            if (!m_secondDeliveredQpcUs.load(std::memory_order_relaxed)) {
+                m_secondDeliveredQpcUs.store(rf.captureQpcUs, std::memory_order_release);
+            }
+            const uint32_t gapIdx = m_first10GapSamples.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (gapIdx < 10u && rf.captureQpcUs > 0 && static_cast<uint64_t>(rf.captureQpcUs) > prevUs) {
+                const uint64_t gapUs = static_cast<uint64_t>(rf.captureQpcUs) - prevUs;
+                if (gapUs > m_first10MaxGapUs.load(std::memory_order_relaxed)) {
+                    m_first10MaxGapUs.store(gapUs, std::memory_order_relaxed);
+                    m_first10MaxGapFrame.store(gapIdx, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    m_lastDeliveredQpcUs.store(rf.captureQpcUs, std::memory_order_release);
     m_acceptedFrames.fetch_add(1, std::memory_order_relaxed);
     CheckAutoStopAfterCommit(rf.frameIndex, mediaPts);
 }
 
 void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
-    m_state.store(SessionState::Draining, std::memory_order_release);
+    bool enteredRec = false;
+    bool addedSticky = false;
+    bool touchedWg = false;
+    bool wasStickyBefore = false;
+    bool hadWgSavedBefore = false;
+    bool hadWgZOrderBefore = false;
+    {
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        const uint64_t sid = m_sessionId.load(std::memory_order_acquire);
+        const SessionState st = m_state.load(std::memory_order_acquire);
+        if (st == SessionState::Idle || st == SessionState::Completed || st == SessionState::Failed ||
+            m_finalizedSessionId == sid)
+        {
+            ReleaseSRWLockExclusive(&m_ctrlLock);
+            return;
+        }
+        m_finalizedSessionId = sid;
+        m_state.store(SessionState::Draining, std::memory_order_release);
+        enteredRec        = m_enteredRecordingThisSession;
+        addedSticky       = m_addedStickyThisSession;
+        touchedWg         = m_touchedWinGuardThisSession;
+        wasStickyBefore   = m_wasStickyBeforeThisSession;
+        hadWgSavedBefore  = m_hadWgSavedBeforeThisSession;
+        hadWgZOrderBefore = m_hadWgZOrderBeforeThisSession;
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+    }
+    m_stopEnterQpcUs.store(NowQpcUs(), std::memory_order_release);
     ClearTickSyncActiveLocked();
     if (m_presentTickAckEvt) SetEvent(m_presentTickAckEvt);
 
@@ -3651,6 +4892,12 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
     bool backendClean = true;
     if (rhi == 12) {
         tailDelivered = m_d3d12.HarvestCompletedFrames(true, rbCb, zcCb);
+        const std::string d12HarvestErr = tailDelivered ? std::string() : m_d3d12.GetLastHarvestError();
+        if (!d12HarvestErr.empty()) {
+            AcquireSRWLockExclusive(&m_ctrlLock);
+            if (m_lastError.empty()) m_lastError = d12HarvestErr;
+            ReleaseSRWLockExclusive(&m_ctrlLock);
+        }
         const bool wasZc12       = m_d3d12.IsUsingZeroCopy();
         const bool wasCq12       = m_d3d12.IsUsingCopyQueue();
         const bool wasSp12       = m_d3d12.IsUsingGpuSemiPlanar();
@@ -3672,7 +4919,10 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
             m_sessionSplitReconfigAttempts   = m_d3d12.GetSplitReconfigAttempts();
             m_sessionSplitReconfigSuccesses  = m_d3d12.GetSplitReconfigSuccesses();
             m_sessionSplitReconfigLastStatus = m_d3d12.GetSplitReconfigLastStatus();
+            m_sessionMuxQueueHighWatermark   = m_d3d12.GetZeroCopyMuxQueueHighWatermark();
         }
+        m_sessionRingWaitTotalUs = m_d3d12.GetRingWaitTotalUs();
+        m_sessionRingWaitMaxUs   = m_d3d12.GetRingWaitMaxUs();
         if (m_sessionQueueProofMode.empty()) m_sessionQueueProofMode = qProof;
         ReleaseSRWLockExclusive(&m_ctrlLock);
         if (wasZc12) {
@@ -3680,6 +4930,12 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
         }
     } else if (rhi == 11) {
         tailDelivered = m_d3d11.ConsumeFrames(true, rbCb, zcCb);
+        const std::string d11HarvestErr = tailDelivered ? std::string() : m_d3d11.GetLastHarvestError();
+        if (!d11HarvestErr.empty()) {
+            AcquireSRWLockExclusive(&m_ctrlLock);
+            if (m_lastError.empty()) m_lastError = d11HarvestErr;
+            ReleaseSRWLockExclusive(&m_ctrlLock);
+        }
         const bool wasZc11     = m_d3d11.IsUsingZeroCopy();
         const std::string fb11 = m_d3d11.GetZeroCopyFallbackReason();
         const uint32_t slots11 = m_d3d11.GetActiveSlotCount();
@@ -3694,7 +4950,10 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
             m_sessionSplitReconfigAttempts   = m_d3d11.GetSplitReconfigAttempts();
             m_sessionSplitReconfigSuccesses  = m_d3d11.GetSplitReconfigSuccesses();
             m_sessionSplitReconfigLastStatus = m_d3d11.GetSplitReconfigLastStatus();
+            m_sessionMuxQueueHighWatermark   = m_d3d11.GetZeroCopyMuxQueueHighWatermark();
         }
+        m_sessionRingWaitTotalUs = m_d3d11.GetRingWaitTotalUs();
+        m_sessionRingWaitMaxUs   = m_d3d11.GetRingWaitMaxUs();
         m_sessionQueueProofMode   = "d3d11_immediate";
         ReleaseSRWLockExclusive(&m_ctrlLock);
         if (wasZc11) {
@@ -3705,11 +4964,12 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
     if (rhi != 12) backendClean = m_d3d12.EndSession(true) && backendClean;
     if (rhi != 11) backendClean = m_d3d11.EndSession(true) && backendClean;
 
-    // 2. Bounded drain of `EncoderWriteThreadProc` (`Safety #7`: if FFmpeg stops reading stdin, force-terminate child
-    //    FIRST so `WriteFile` unblocks with `ERROR_BROKEN_PIPE` and `m_encReadyCount` reaches 0 before completion!)
+    // 2. Bounded event-driven drain of `EncoderWriteThreadProc` (`Safety #7` + `PERF-09`: if FFmpeg stops reading stdin,
+    //    force-terminate child FIRST so `WriteFile` unblocks with `ERROR_BROKEN_PIPE` and `m_encReadyCount` reaches 0!)
     SetEvent(m_encWakeEvt);
     bool encQueueDrained = false;
-    for (int waitIter = 0; waitIter < 1200; ++waitIter) {
+    const ULONGLONG encDrainDeadline = GetTickCount64() + 12000;
+    while (true) {
         AcquireSRWLockShared(&m_encQueueLock);
         uint32_t rem = m_encReadyCount;
         ReleaseSRWLockShared(&m_encQueueLock);
@@ -3720,8 +4980,30 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
         if (m_abortDrain.load(std::memory_order_acquire)) {
             break;
         }
+        if (m_encThread && WaitForSingleObject(m_encThread, 0) == WAIT_OBJECT_0) {
+            AcquireSRWLockShared(&m_encQueueLock);
+            rem = m_encReadyCount;
+            ReleaseSRWLockShared(&m_encQueueLock);
+            encQueueDrained = (rem == 0);
+            break;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now >= encDrainDeadline) {
+            break;
+        }
         SetEvent(m_encWakeEvt);
-        Sleep(10);
+        HANDLE drainWaits[4]{};
+        DWORD drainWaitCnt = 0;
+        if (m_encSpaceEvt) drainWaits[drainWaitCnt++] = m_encSpaceEvt;
+        if (m_cancelEvt)   drainWaits[drainWaitCnt++] = m_cancelEvt;
+        if (m_shutdownEvt) drainWaits[drainWaitCnt++] = m_shutdownEvt;
+        if (m_encThread)   drainWaits[drainWaitCnt++] = m_encThread;
+        const DWORD sliceMs = std::min<DWORD>(static_cast<DWORD>(encDrainDeadline - now), 50u);
+        if (drainWaitCnt > 0) {
+            WaitForMultipleObjects(drainWaitCnt, drainWaits, FALSE, sliceMs);
+        } else {
+            Sleep(std::min<DWORD>(sliceMs, 10u));
+        }
     }
     if (!encQueueDrained) {
         m_encoder.ForceTerminateChild();
@@ -3744,6 +5026,22 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
         pipeClean = m_encoder.Stop(2000);
     }
     m_encoderOpened = false;
+    {
+        AcquireSRWLockExclusive(&m_encQueueLock);
+        if (m_encReadyCount == 0) {
+            for (uint32_t i = 0; i < kEncQueueSlots; ++i) {
+                if (m_req.lowVram || m_encQueue[i].data.capacity() > (8u << 20)) {
+                    std::vector<uint8_t>().swap(m_encQueue[i].data);
+                } else {
+                    m_encQueue[i].data.clear();
+                }
+                m_encQueue[i].size = 0;
+                m_encQueue[i].ready = false;
+            }
+            m_encWriteIdx = m_encReadIdx = 0;
+        }
+        ReleaseSRWLockExclusive(&m_encQueueLock);
+    }
     if (tailDelivered && backendClean && pipeClean && encQueueDrained) {
         m_videoMuxFinalized.store(true, std::memory_order_release);
     }
@@ -3776,6 +5074,7 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
         if (audioClean && !abortedNow && (m_req.audioDelivery == "mux" || m_req.audioDelivery == "both") &&
             detSum.backend != "video_only")
         {
+            bool muxSidecarWriteFailed = false;
             const bool multiTrackWithoutMix = (detSum.tracks.size() >= 2 && !detSum.explicitMixGenerated);
             if (!detSum.filmSyncVerified && !m_req.allowUnverifiedAudioMux) {
                 audioClean = false;
@@ -3800,9 +5099,21 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
                         if (!muxSrcWav.empty()) {
                             DeleteFileW(muxSrcWav.c_str());
                         }
-                        for (const auto& t : detSum.tracks) {
+                        for (auto& t : detSum.tracks) {
                             if (!t.wavPath.empty() && t.wavPath != muxSrcWav) {
                                 DeleteFileW(t.wavPath.c_str());
+                            }
+                            t.wavPath.clear();
+                        }
+                        detSum.masterWavPath.clear();
+                        if (!detSum.sidecarJsonPath.empty()) {
+                            std::string scErr;
+                            if (!WriteAudioEvidenceSidecarAtomic(detSum.sidecarJsonPath,
+                                    DeterministicAudioManager::BuildEvidenceJson(detSum), scErr))
+                            {
+                                muxSidecarWriteFailed = true;
+                                audioClean = false;
+                                audioErrMsg = "sidecar_write_failed: " + scErr;
                             }
                         }
                     }
@@ -3826,7 +5137,7 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
                     }
                     detSum.masterWavPath.clear();
                 }
-                if (!detSum.sidecarJsonPath.empty()) {
+                if (!detSum.sidecarJsonPath.empty() && !muxSidecarWriteFailed) {
                     std::string scErr;
                     if (!WriteAudioEvidenceSidecarAtomic(detSum.sidecarJsonPath,
                             DeterministicAudioManager::BuildEvidenceJson(detSum), scErr)) {
@@ -3948,10 +5259,13 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
         m_audioFinalized.store(true, std::memory_order_release);
     }
 
-    // Strict Cross-Module LIFO Host Restore (OUTSIDE m_ctrlLock): WindowGuard -> Audio (done above) -> CamSeq -> EngineGt
+    // Strict Cross-Module LIFO Host Restore (OUTSIDE m_ctrlLock, `§4.2`):
+    // 1. Disarm window size lock FIRST so Engine/GUS restore can resize freely.
+    // 2. Restore CamSeq -> EngineGT.
+    // 3. Unconditionally restore CaptureWindowSession (style/geometry/subclass) while STILL cloaked.
+    // 4. Release WindowGuard cloak/Sticky LAST (if requested).
     const uint64_t restoreStartMs = GetTickCount64();
-    const bool windowRestoredClean = !m_req.restoreWindowOnStop ||
-        m_windowGuard.ApplyMode("restore", nullptr).actionOk;
+    m_windowSession.DisarmSizeLock();
     bool camSeqRestoredClean = true;
     {
         m_camSeqController.CancelPendingSession(sidStop);
@@ -3982,7 +5296,69 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
     } else {
         if (m_gtRestoreQueuedEvt) SetEvent(m_gtRestoreQueuedEvt);
     }
-    const bool gtRestoredClean = !m_gtController.HasSavedOrDeferredState();
+    const WindowSessionSnapshot preRestoreWinSnap = m_windowSession.GetSnapshot();
+    bool usedTakeover = false;
+    const bool winSessionRestored = RestoreWindowSessionWithTakeover(sidStop, &usedTakeover);
+    // If the window was resized/moved and the GameThread guard is armed, run one post-EndSession
+    // sweep so an immediate `WM_CLOSE` -> `UGameEngine::PreExit()->SaveSettings()` cannot flush any
+    // delayed `UGameEngine::OnViewportResized` write triggered by restoring the HWND.
+    bool gusSyncTimedOut = false;
+    if (preRestoreWinSnap.modified &&
+        m_gtBridgeActive.load(std::memory_order_acquire) &&
+        m_bridgeLevel.load(std::memory_order_acquire) >= 2 &&
+        m_gtController.HasPostRestoreGusGuard() &&
+        !m_modUnloading.load(std::memory_order_acquire) &&
+        !m_shuttingDown.load(std::memory_order_acquire))
+    {
+        auto syncSig = std::make_shared<RestoreIdleSignal>();
+        if (syncSig && syncSig->hEvt) {
+            GtWorkItem syncItem{};
+            syncItem.action     = GtWorkItem::Action::SyncGusDisplay;
+            syncItem.sessionId  = sidStop;
+            syncItem.worldGen   = m_gtController.GetCurrentWorldGeneration();
+            syncItem.doneSignal = syncSig;
+            m_gtController.EnqueueWork(std::move(syncItem));
+            HANDLE syncWaits[2] = { static_cast<HANDLE>(syncSig->hEvt), m_shutdownEvt };
+            const DWORD syncWaitRc = WaitForMultipleObjects(m_shutdownEvt ? 2u : 1u, syncWaits, FALSE, 3000u);
+            if (syncWaitRc != WAIT_OBJECT_0) {
+                gusSyncTimedOut = true;
+            }
+        }
+    }
+    {
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        m_latchedWinSessionSnap = preRestoreWinSnap;
+        m_latchedWinSessionSnap.active         = false;
+        m_latchedWinSessionSnap.lockArmed      = false;
+        m_latchedWinSessionSnap.restorePending = !winSessionRestored;
+        m_hasLatchedWinSessionSnap = true;
+        if (usedTakeover && winSessionRestored) {
+            m_sourcePhase = "user_takeover";
+        } else if (m_sourcePhase == "locked" && winSessionRestored) {
+            m_sourcePhase = "restored";
+        }
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+    }
+    bool wgRestoredOk = true;
+    if (m_req.restoreWindowOnStop) {
+        const WindowStatus rws = m_windowGuard.ApplyMode("restore", nullptr);
+        wgRestoredOk = !rws.found || rws.actionOk;
+    } else if (touchedWg && !enteredRec) {
+        if (!hadWgSavedBefore) {
+            if (addedSticky || !wasStickyBefore) {
+                const WindowStatus rws = m_windowGuard.ApplyMode("restore", nullptr);
+                wgRestoredOk = !rws.found || rws.actionOk;
+            }
+        } else {
+            // F-P2-07: Do NOT consume a pre-existing non-sticky WindowGuard snapshot on pre-Recording failure.
+            const bool undoZ = !hadWgZOrderBefore && m_windowGuard.HasChangedZOrder();
+            const WindowStatus rws = m_windowGuard.RollbackSessionOverlay(addedSticky, undoZ);
+            wgRestoredOk = !rws.found || rws.actionOk;
+        }
+    }
+    const bool windowRestoredClean = winSessionRestored && wgRestoredOk;
+    BackgroundInputGuard::Instance().SetSessionUnfocusedGuard(false);
+    const bool gtRestoredClean = !gusSyncTimedOut && !m_gtController.HasSavedOrDeferredState();
     const bool hostRestoredClean = windowRestoredClean && camSeqRestoredClean && gtRestoredClean;
     m_hostRestored.store(hostRestoredClean, std::memory_order_release);
 
@@ -4040,8 +5416,11 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
     const bool     countMismatch = (expectedCnt != actualCnt);
     const bool     enforceIntegrity = EffectiveFailOnDrop();
 
+    m_drainDoneQpcUs.store(NowQpcUs(), std::memory_order_release);
+    std::string verifyFailReason;
     const bool decodedClean = !enforceIntegrity || (!m_abortDrain.load() && actualCnt && !countMismatch &&
-        m_encoder.VerifyDecodedCount(EncoderPipe::ResolveTrustedFfmpegExecutable(m_req.ffmpegPath, m_modRoot), m_req.outputPath, expectedCnt));
+        m_encoder.VerifyDecodedCount(EncoderPipe::ResolveTrustedFfmpegExecutable(m_req.ffmpegPath, m_modRoot), m_req.outputPath, expectedCnt, &verifyFailReason));
+    m_verifyDoneQpcUs.store(NowQpcUs(), std::memory_order_release);
     m_videoFinalized.store(tailDelivered && backendClean && pipeClean && encQueueDrained && decodedClean, std::memory_order_release);
     AcquireSRWLockExclusive(&m_ctrlLock);
     if (!tailDelivered && m_lastError.empty()) {
@@ -4113,8 +5492,8 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
         m_stopReason = fallbackReason;
     }
     if (!decodedClean && m_lastError.empty()) {
-        m_lastError = "Strict final-file decoded frame count verification failed";
-        m_stopReason = "decoded_frame_count_mismatch";
+        m_stopReason = verifyFailReason.empty() ? "decoded_frame_count_mismatch" : verifyFailReason;
+        m_lastError  = "Strict final-file decoded frame count verification failed (" + m_stopReason + ")";
     }
     const bool hasFatalError = !m_lastError.empty() ||
                                actualCnt == 0 ||
@@ -4131,12 +5510,258 @@ void CaptureManager::FinalizeRecordingOnWorker(const char* fallbackReason) {
         m_muxFinalized.store(true, std::memory_order_release);
         m_deliverableReady.store(true, std::memory_order_release);
     }
+    m_deliveryDoneQpcUs.store(NowQpcUs(), std::memory_order_release);
     m_state.store(hasFatalError ? SessionState::Failed : SessionState::Completed, std::memory_order_release);
     ClearTickSyncActiveLocked();
     SetEvent(m_doneEvt);
     ReleaseSRWLockExclusive(&m_ctrlLock);
     if (m_presentTickAckEvt) SetEvent(m_presentTickAckEvt);
     WriteStatusSnapshotFile();
+}
+
+void CaptureManager::TryCompleteStartingGateOnWorker() {
+    uint64_t sid = 0;
+    int activeRhi = 0;
+    bool needPrewarm = false;
+    bool needDetArm  = false;
+    bool detLagVer   = false;
+    bool needSrcGate = false;
+    uint32_t reqSrcW = 0, reqSrcH = 0;
+    IUnknown* stableScId = nullptr;
+    uint64_t stableGen = 0;
+    PrewarmSwapChainHint hintCopy{};
+
+    AcquireSRWLockExclusive(&m_ctrlLock);
+    if (m_state.load(std::memory_order_acquire) != SessionState::Starting ||
+        m_stopRequested.load(std::memory_order_acquire) ||
+        m_shuttingDown.load(std::memory_order_acquire) ||
+        m_modUnloading.load(std::memory_order_acquire))
+    {
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+        return;
+    }
+    const bool readyToProceed =
+        m_engineHandshakeDone &&
+        (!m_needSourceSizeGate || m_sourceStablePresents >= 3u) &&
+        (m_needSourceSizeGate || m_pendingOffLockPrewarm || m_pendingReadbackProbeWarmup);
+    if (!readyToProceed) {
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+        return;
+    }
+    sid         = m_sessionId.load(std::memory_order_acquire);
+    activeRhi   = m_liveRhi.load(std::memory_order_acquire);
+    if (activeRhi == 0) activeRhi = m_sessionRhi.load(std::memory_order_relaxed);
+    needSrcGate = m_needSourceSizeGate;
+    reqSrcW     = m_req.sourceWidth;
+    reqSrcH     = m_req.sourceHeight;
+    stableScId  = m_sourceStableScId;
+    stableGen   = m_sourceStableResizeGen;
+    const int stableRhi = m_sourceStableRhi;
+    IUnknown* const stableDev = m_sourceStableDev;
+    const DXGI_FORMAT stableFmt = m_sourceStableFormat;
+    const DXGI_COLOR_SPACE_TYPE stableCs = m_sourceStableCs;
+    const bool stableCsExplicit = m_sourceStableCsExplicit;
+    const DXGI_COLOR_SPACE_TYPE engineCsSnap = m_sessionEngineDetectedCs;
+    if (needSrcGate && stableRhi != 0) activeRhi = stableRhi;
+    hintCopy    = m_prewarmHint;
+    if (needSrcGate && reqSrcW >= 64u && reqSrcH >= 64u) {
+        hintCopy.width              = reqSrcW;
+        hintCopy.height             = reqSrcH;
+        if (stableFmt != DXGI_FORMAT_UNKNOWN) hintCopy.format = stableFmt;
+        hintCopy.colorSpace         = stableCs;
+        hintCopy.colorSpaceExplicit = stableCsExplicit;
+    }
+    const bool hintDevMatches = !needSrcGate ||
+        (activeRhi == 12 ? (static_cast<IUnknown*>(hintCopy.dev12.Get()) == stableDev)
+                         : (activeRhi == 11 ? (static_cast<IUnknown*>(hintCopy.dev11.Get()) == stableDev) : true));
+    const SessionRequest reqSnapForProbe = m_req;
+    const uint64_t gtDlSnap = m_gtDeadline.load(std::memory_order_acquire);
+    needPrewarm = hintDevMatches && m_req.enableZeroCopy &&
+                  (m_req.encoder == "auto" || m_req.encoder == "nvenc" || m_req.encoder == "zerocopy") &&
+                  m_req.skipInitialFrames == 0 && !m_req.triggerOnMotion &&
+                  hintCopy.canPrewarmEncoder && hintCopy.width >= 64u && hintCopy.height >= 64u;
+    needDetArm  = m_pendingDetAudioArm;
+    detLagVer   = m_pendingDetAudioLagVer;
+    m_sourcePhase = "prewarming";
+    ReleaseSRWLockExclusive(&m_ctrlLock);
+
+    // Stage 2 off-lock NVENC prewarm (`PERF-11`): executes completely outside `m_ctrlLock` and `OnPresent`!
+    if (needPrewarm) {
+        if (activeRhi == 12 && hintCopy.dev12) {
+            m_d3d12.PrepareZeroCopyEncoder(hintCopy);
+        } else if (activeRhi == 11 && hintCopy.dev11) {
+            m_d3d11.PrepareZeroCopyEncoder(hintCopy);
+        }
+    }
+    // Pre-warm FFmpeg MicroProbeCandidate cache off-lock BEFORE Recording if readback will be used (`P2-01`).
+    if ((activeRhi == 11 || activeRhi == 12) && hintCopy.width >= 64u && hintCopy.height >= 64u &&
+        !(activeRhi == 12 ? m_d3d12.IsUsingZeroCopy() : m_d3d11.IsUsingZeroCopy()) &&
+        !m_stopRequested.load(std::memory_order_acquire) &&
+        !m_shuttingDown.load(std::memory_order_acquire))
+    {
+        uint32_t probeBudget = 2500u;
+        if (gtDlSnap > 0) {
+            const ULONGLONG now = GetTickCount64();
+            if (now + 500u >= gtDlSnap) probeBudget = 0u;
+            else probeBudget = static_cast<uint32_t>(std::min<ULONGLONG>(2500u, gtDlSnap - now - 500u));
+        }
+        if (probeBudget >= 500u) {
+            const RuntimeGpuCapabilities caps = (activeRhi == 12 && m_d3d12.HasCapabilities())
+                ? m_d3d12.GetCapabilities()
+                : (m_d3d11.HasCapabilities() ? m_d3d11.GetCapabilities() : RuntimeGpuCapabilities{});
+            uint32_t pw = hintCopy.width & ~1u;
+            uint32_t ph = hintCopy.height & ~1u;
+            if (reqSnapForProbe.downscaleFactor == 2) { pw = (pw / 2u) & ~1u; ph = (ph / 2u) & ~1u; }
+            if (reqSnapForProbe.outputWidth >= 16u && reqSnapForProbe.outputHeight >= 16u) {
+                pw = reqSnapForProbe.outputWidth & ~1u;
+                ph = reqSnapForProbe.outputHeight & ~1u;
+            }
+            const DXGI_COLOR_SPACE_TYPE effCs = ResolveEffectiveSourceColorSpace(
+                reqSnapForProbe.sourceColorSpaceOverride, engineCsSnap,
+                hintCopy.colorSpace, hintCopy.colorSpaceExplicit);
+            const bool want10 = reqSnapForProbe.allow10Bit && (reqSnapForProbe.codec != "h264");
+            const auto cplan = simd::NegotiateColorPlan(hintCopy.format, effCs, want10, reqSnapForProbe.preserveHdr10Pq);
+            EncoderConfig pcfg{};
+            pcfg.width             = std::max<uint32_t>(16u, pw);
+            pcfg.height            = std::max<uint32_t>(16u, ph);
+            pcfg.ffmpegPath        = reqSnapForProbe.ffmpegPath;
+            pcfg.encoder           = reqSnapForProbe.encoder;
+            pcfg.codec             = reqSnapForProbe.codec;
+            pcfg.chroma            = reqSnapForProbe.chroma;
+            pcfg.qualityMode       = reqSnapForProbe.qualityMode;
+            pcfg.fps               = reqSnapForProbe.fps;
+            pcfg.fpsNum            = reqSnapForProbe.fpsNum;
+            pcfg.fpsDen            = reqSnapForProbe.fpsDen;
+            pcfg.qp                = reqSnapForProbe.qp;
+            pcfg.lowVram           = reqSnapForProbe.lowVram;
+            pcfg.crashSafeMp4      = reqSnapForProbe.crashSafeMp4;
+            pcfg.faststartMp4      = reqSnapForProbe.faststartMp4;
+            pcfg.presetOverride    = reqSnapForProbe.presetOverride;
+            pcfg.rcOverride        = reqSnapForProbe.rcOverride;
+            pcfg.bitrateKbps       = reqSnapForProbe.bitrateKbps;
+            pcfg.maxrateKbps       = reqSnapForProbe.maxrateKbps;
+            pcfg.multipassOverride = reqSnapForProbe.multipassOverride;
+            pcfg.bframesOverride   = reqSnapForProbe.bframesOverride;
+            pcfg.spatialAq         = reqSnapForProbe.spatialAq;
+            pcfg.temporalAq        = reqSnapForProbe.temporalAq;
+            pcfg.pixFmt            = cplan.output10Bit ? simd::OutputPixFmt::P010LE : simd::OutputPixFmt::NV12;
+            pcfg.isHdr10Pq         = cplan.outputYuvSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
+            pcfg.realtimeTimeline  = (reqSnapForProbe.pacing == PacingMode::RealTimeDecimate);
+            pcfg.preferAv1Auto     = caps.supportsAv1;
+            pcfg.adapterVendorId   = caps.vendorId;
+            pcfg.adapterLuid       = caps.adapterLuid;
+            EncoderPipe::WarmupProbeCache(pcfg, m_modRoot, probeBudget, &m_stopRequested);
+        }
+    }
+
+    auto queryBackendStillMatches = [&]() -> bool {
+        if (!needSrcGate) return true;
+        if (stableRhi == 12 && stableScId) {
+            uint64_t liveGenNow = 0;
+            DXGI_COLOR_SPACE_TYPE liveCsNow = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            bool liveCsExpNow = false;
+            bool liveResizingNow = false;
+            if (!m_d3d12.QuerySwapChainStateByIdentity(stableScId, liveGenNow, liveCsNow, liveCsExpNow, liveResizingNow)) {
+                return false;
+            }
+            return !liveResizingNow && liveGenNow == stableGen &&
+                   liveCsNow == stableCs && liveCsExpNow == stableCsExplicit;
+        }
+        if (stableRhi == 11) {
+            return !m_d3d11.IsResizing() && m_d3d11.GetResizeGeneration() == stableGen;
+        }
+        return true;
+    };
+    auto resetPrewarmIfIdle = [&]() {
+        if (activeRhi == 12) m_d3d12.ResetPrewarmedZeroCopyIfIdle();
+        else if (activeRhi == 11) m_d3d11.ResetPrewarmedZeroCopyIfIdle();
+    };
+    bool backendStillMatches = queryBackendStillMatches();
+
+    AcquireSRWLockExclusive(&m_ctrlLock);
+    auto isStillStartingLocked = [&]() -> bool {
+        const uint64_t dl = m_gtDeadline.load(std::memory_order_acquire);
+        const bool dlExpired = (dl != 0 && !m_hdrProbeOnly.load(std::memory_order_acquire) && GetTickCount64() >= dl);
+        return !dlExpired &&
+               (m_state.load(std::memory_order_acquire) == SessionState::Starting) &&
+               (m_sessionId.load(std::memory_order_acquire) == sid) &&
+               !m_stopRequested.load(std::memory_order_acquire) &&
+               !m_shuttingDown.load(std::memory_order_acquire) &&
+               !m_modUnloading.load(std::memory_order_acquire);
+    };
+    auto isSourceStableLocked = [&]() -> bool {
+        return !needSrcGate ||
+               (hintDevMatches && backendStillMatches &&
+                m_liveWidth.load(std::memory_order_relaxed) == reqSrcW &&
+                m_liveHeight.load(std::memory_order_relaxed) == reqSrcH &&
+                m_sourceStablePresents >= 3u &&
+                m_sourceStableScId == stableScId &&
+                m_sourceStableResizeGen == stableGen &&
+                m_sourceStableRhi == stableRhi &&
+                m_sourceStableDev == stableDev &&
+                m_sourceStableFormat == stableFmt &&
+                m_sourceStableCs == stableCs &&
+                m_sourceStableCsExplicit == stableCsExplicit);
+    };
+    if (isStillStartingLocked()) {
+        // Re-verify target source stability BEFORE activating deterministic audio virtualization or Recording!
+        if (!isSourceStableLocked()) {
+            ResetSourceStabilityLocked();
+            m_sourcePhase = "handshaking";
+            ReleaseSRWLockExclusive(&m_ctrlLock);
+            resetPrewarmIfIdle();
+            return;
+        }
+        if (needDetArm && m_pendingDetAudioArm) {
+            m_pendingDetAudioArm = false;
+            ReleaseSRWLockExclusive(&m_ctrlLock);
+            DeterministicAudioManager::Instance().SetOneFrameThreadLagZeroVerified(sid, detLagVer);
+            DeterministicAudioManager::Instance().ActivateSessionVirtualization(sid);
+            backendStillMatches = queryBackendStillMatches();
+            AcquireSRWLockExclusive(&m_ctrlLock);
+            if (!isStillStartingLocked()) {
+                ReleaseSRWLockExclusive(&m_ctrlLock);
+                resetPrewarmIfIdle();
+                return;
+            }
+            if (!isSourceStableLocked()) {
+                ResetSourceStabilityLocked();
+                m_sourcePhase = "handshaking";
+                ReleaseSRWLockExclusive(&m_ctrlLock);
+                resetPrewarmIfIdle();
+                return;
+            }
+        }
+        if (needSrcGate && stableScId) {
+            // Bind exact verified SwapChain BEFORE Entering Recording (`§2.2`: prevents dual-SwapChain race!).
+            m_sessionScIdentity.store(stableScId, std::memory_order_release);
+            m_sessionRhi = activeRhi;
+        }
+        if (activeRhi == 11 || activeRhi == 12) {
+            const bool zc = (activeRhi == 12) ? m_d3d12.IsUsingZeroCopy() : m_d3d11.IsUsingZeroCopy();
+            if (zc || !(activeRhi == 12 ? m_d3d12.GetZeroCopyFallbackReason() : m_d3d11.GetZeroCopyFallbackReason()).empty()) {
+                LatchBackendMetadataLocked(activeRhi, zc);
+            }
+        }
+        m_gtDeadline.store(0, std::memory_order_release);
+        m_pendingOffLockPrewarm          = false;
+        m_pendingReadbackProbeWarmup     = false;
+        m_pendingDetAudioArm             = false;
+        m_tickAtStart                    = m_gameTickSeq.load(std::memory_order_acquire);
+        m_lastCapturedTick               = m_tickAtStart;
+        m_hasCapturedTickAnchor          = false;
+        m_hasCommittedPresent            = false;
+        m_hadTickRollbackSinceLastCommit = false;
+        ResetTickSyncForSessionStartLocked();
+        m_lastGameTickQpcUs.store(NowQpcUs(), std::memory_order_release);
+        m_sourcePhase = needSrcGate ? "locked" : "idle";
+        MarkRecordingArmedLocked();
+        m_state.store(SessionState::Recording, std::memory_order_release);
+        if (m_camSeqController.HasActiveWork()) {
+            m_camSeqController.NotifyCaptureStartedAsync(sid);
+        }
+    }
+    ReleaseSRWLockExclusive(&m_ctrlLock);
 }
 
 DWORD WINAPI CaptureManager::WorkerThreadProc(LPVOID param) {
@@ -4202,26 +5827,104 @@ DWORD WINAPI CaptureManager::WorkerThreadProc(LPVOID param) {
             }
         }
 
-        if (self->m_detAudioBeginInFlight.load(std::memory_order_acquire)) {
-            self->m_workerSweepSeq.fetch_add(1, std::memory_order_release);
-            continue;
-        }
-        const auto state = self->m_state.load();
-        if (state == SessionState::Starting && self->m_gtDeadline.load() && GetTickCount64() >= self->m_gtDeadline.load()) {
-            bool needActivateHdrDetAudio = false;
-            uint64_t hdrFallbackSid = 0;
-            AcquireSRWLockExclusive(&self->m_ctrlLock);
-            if (self->m_state.load() == SessionState::Starting && self->m_gtDeadline.load() &&
-                GetTickCount64() >= self->m_gtDeadline.load()) {
-                self->m_gtDeadline.store(0);
-                if (self->m_hdrProbeOnly.load(std::memory_order_acquire)) {
-                    // Best-effort plain-`start` HDR probe when no GameThread tick arrived in time: fall back to DXGI color space!
-                    self->m_hdrProbeOnly.store(false, std::memory_order_release);
-                    hdrFallbackSid = self->m_sessionId.load(std::memory_order_acquire);
-                    self->m_gtController.ClearPendingWorkForSession(hdrFallbackSid);
-                    if (self->m_sessionDetAudioUsed) {
-                        needActivateHdrDetAudio = true;
+        if (!self->m_detAudioBeginInFlight.load(std::memory_order_acquire) &&
+            !self->m_sessionActivateInFlight.load(std::memory_order_acquire))
+        {
+            if (self->m_state.load(std::memory_order_acquire) == SessionState::Starting) {
+                self->TryCompleteStartingGateOnWorker();
+            }
+            const auto state = self->m_state.load();
+            if (state == SessionState::Starting && self->m_gtDeadline.load() && GetTickCount64() >= self->m_gtDeadline.load()) {
+                bool needActivateHdrDetAudio = false;
+                uint64_t hdrFallbackSid = 0;
+                AcquireSRWLockExclusive(&self->m_ctrlLock);
+                if (self->m_state.load() == SessionState::Starting && self->m_gtDeadline.load() &&
+                    GetTickCount64() >= self->m_gtDeadline.load()) {
+                    self->m_gtDeadline.store(0);
+                    if (self->m_hdrProbeOnly.load(std::memory_order_acquire)) {
+                        // Best-effort HDR probe when no GameThread tick arrived in time: fall back to DXGI color space!
+                        self->m_hdrProbeOnly.store(false, std::memory_order_release);
+                        hdrFallbackSid = self->m_sessionId.load(std::memory_order_acquire);
+                        self->m_gtController.ClearPendingWorkForSession(hdrFallbackSid);
+                        self->m_engineHandshakeDone = true;
+                        const int hdrRhi = (self->m_liveRhi.load(std::memory_order_acquire) != 0)
+                            ? self->m_liveRhi.load(std::memory_order_acquire)
+                            : self->m_sessionRhi.load(std::memory_order_relaxed);
+                        const bool hdrAlreadyZc = (hdrRhi == 12) ? self->m_d3d12.IsUsingZeroCopy()
+                            : (hdrRhi == 11 ? self->m_d3d11.IsUsingZeroCopy() : false);
+                        const bool hdrWantZc =
+                            self->m_req.enableZeroCopy &&
+                            (self->m_req.encoder == "auto" || self->m_req.encoder == "nvenc" || self->m_req.encoder == "zerocopy") &&
+                            self->m_req.skipInitialFrames == 0 && !self->m_req.triggerOnMotion &&
+                            self->m_prewarmHint.canPrewarmEncoder &&
+                            self->m_prewarmHint.width >= 64u && self->m_prewarmHint.height >= 64u &&
+                            !hdrAlreadyZc;
+                        const bool hdrWantRbProbe =
+                            !hdrWantZc &&
+                            (hdrRhi == 11 || hdrRhi == 12) &&
+                            self->m_prewarmHint.width >= 64u && self->m_prewarmHint.height >= 64u &&
+                            !hdrAlreadyZc;
+                        if (self->m_needSourceSizeGate) {
+                            const uint32_t remMs = (self->m_req.engineAckTimeoutMs > 1000u)
+                                ? (self->m_req.engineAckTimeoutMs - 1000u)
+                                : self->m_req.engineAckTimeoutMs;
+                            self->m_gtDeadline.store(GetTickCount64() + remMs, std::memory_order_release);
+                        } else if (hdrWantZc || hdrWantRbProbe) {
+                            self->m_pendingOffLockPrewarm      = hdrWantZc;
+                            self->m_pendingReadbackProbeWarmup = hdrWantRbProbe;
+                            if (self->m_sessionDetAudioUsed) {
+                                self->m_pendingDetAudioArm = true;
+                            }
+                            self->m_sourcePhase = "prewarming";
+                            if (self->m_workerWakeEvt) SetEvent(self->m_workerWakeEvt);
+                        } else if (self->m_sessionDetAudioUsed) {
+                            needActivateHdrDetAudio = true;
+                        } else {
+                            self->m_tickAtStart                    = self->m_gameTickSeq.load(std::memory_order_acquire);
+                            self->m_lastCapturedTick               = self->m_tickAtStart;
+                            self->m_hasCapturedTickAnchor          = false;
+                            self->m_hasCommittedPresent            = false;
+                            self->m_hadTickRollbackSinceLastCommit = false;
+                            self->ResetTickSyncForSessionStartLocked();
+                            self->m_lastGameTickQpcUs.store(NowQpcUs(), std::memory_order_release);
+                            self->MarkRecordingArmedLocked();
+                            self->m_state.store(SessionState::Recording, std::memory_order_release);
+                            if (self->m_camSeqController.HasActiveWork()) {
+                                self->m_camSeqController.NotifyCaptureStartedAsync(hdrFallbackSid);
+                            }
+                        }
                     } else {
+                        const uint64_t timedOutSid = self->m_sessionId.load(std::memory_order_acquire);
+                        self->m_gtController.ClearPendingWorkForSession(timedOutSid);
+                        self->m_camSeqController.CancelPendingSession(timedOutSid);
+                        const bool isSourceTimeout = self->m_needSourceSizeGate && self->m_engineHandshakeDone;
+                        self->m_lastError = isSourceTimeout
+                            ? ("source_size_timeout: SwapChain did not stabilize at " +
+                               std::to_string(self->m_req.sourceWidth) + "x" + std::to_string(self->m_req.sourceHeight) +
+                               " (live=" + std::to_string(self->m_liveWidth.load(std::memory_order_relaxed)) + "x" +
+                               std::to_string(self->m_liveHeight.load(std::memory_order_relaxed)) + ")")
+                            : "engine_ack_timeout";
+                        self->m_stopReason = isSourceTimeout ? "source_size_timeout" : "engine_ack_timeout";
+                        self->m_abortDrain.store(true);
+                        self->m_state.store(SessionState::Draining);
+                        self->m_stopRequested.store(true);
+                        self->ClearTickSyncActiveLocked();
+                        self->m_stopBoundaryIdx.store(0);
+                    }
+                }
+                ReleaseSRWLockExclusive(&self->m_ctrlLock);
+                if (self->m_stopRequested.load(std::memory_order_acquire) && self->m_presentTickAckEvt) {
+                    SetEvent(self->m_presentTickAckEvt);
+                }
+                if (needActivateHdrDetAudio) {
+                    DeterministicAudioManager::Instance().ActivateSessionVirtualization(hdrFallbackSid);
+                    AcquireSRWLockExclusive(&self->m_ctrlLock);
+                    if (self->m_state.load(std::memory_order_acquire) == SessionState::Starting &&
+                        self->m_sessionId.load(std::memory_order_acquire) == hdrFallbackSid &&
+                        !self->m_stopRequested.load(std::memory_order_acquire) &&
+                        !self->m_shuttingDown.load(std::memory_order_acquire) &&
+                        !self->m_modUnloading.load(std::memory_order_acquire))
+                    {
                         self->m_tickAtStart                    = self->m_gameTickSeq.load(std::memory_order_acquire);
                         self->m_lastCapturedTick               = self->m_tickAtStart;
                         self->m_hasCapturedTickAnchor          = false;
@@ -4229,132 +5932,114 @@ DWORD WINAPI CaptureManager::WorkerThreadProc(LPVOID param) {
                         self->m_hadTickRollbackSinceLastCommit = false;
                         self->ResetTickSyncForSessionStartLocked();
                         self->m_lastGameTickQpcUs.store(NowQpcUs(), std::memory_order_release);
+                        self->MarkRecordingArmedLocked();
                         self->m_state.store(SessionState::Recording, std::memory_order_release);
                         if (self->m_camSeqController.HasActiveWork()) {
                             self->m_camSeqController.NotifyCaptureStartedAsync(hdrFallbackSid);
                         }
                     }
-                } else {
-                    const uint64_t timedOutSid = self->m_sessionId.load(std::memory_order_acquire);
-                    self->m_gtController.ClearPendingWorkForSession(timedOutSid);
-                    self->m_camSeqController.CancelPendingSession(timedOutSid);
-                    self->m_lastError = "engine_ack_timeout";
-                    self->m_stopReason = self->m_lastError;
-                    self->m_abortDrain.store(true);
-                    self->m_state.store(SessionState::Draining);
-                    self->m_stopRequested.store(true);
-                    self->ClearTickSyncActiveLocked();
-                    self->m_stopBoundaryIdx.store(0);
+                    ReleaseSRWLockExclusive(&self->m_ctrlLock);
                 }
             }
-            ReleaseSRWLockExclusive(&self->m_ctrlLock);
-            if (self->m_stopRequested.load(std::memory_order_acquire) && self->m_presentTickAckEvt) {
-                SetEvent(self->m_presentTickAckEvt);
-            }
-            if (needActivateHdrDetAudio) {
-                DeterministicAudioManager::Instance().ActivateSessionVirtualization(hdrFallbackSid);
-                AcquireSRWLockExclusive(&self->m_ctrlLock);
-                if (self->m_state.load(std::memory_order_acquire) == SessionState::Starting &&
-                    self->m_sessionId.load(std::memory_order_acquire) == hdrFallbackSid &&
-                    !self->m_stopRequested.load(std::memory_order_acquire) &&
-                    !self->m_shuttingDown.load(std::memory_order_acquire) &&
-                    !self->m_modUnloading.load(std::memory_order_acquire))
+            if (state == SessionState::Recording && self->m_req.pacing == PacingMode::OnePerGameTick) {
+                const uint64_t lastTickUs = self->m_lastGameTickQpcUs.load(std::memory_order_acquire);
+                const uint64_t nowUs      = NowQpcUs();
+                uint64_t effStallMs       = self->m_req.gameTickStallTimeoutMs;
+                if (self->m_sessionDetAudioUsed &&
+                    DeterministicAudioManager::Instance().HasInFlightStepWait(self->m_sessionId.load(std::memory_order_acquire)))
                 {
-                    self->m_tickAtStart                    = self->m_gameTickSeq.load(std::memory_order_acquire);
-                    self->m_lastCapturedTick               = self->m_tickAtStart;
-                    self->m_hasCapturedTickAnchor          = false;
-                    self->m_hasCommittedPresent            = false;
-                    self->m_hadTickRollbackSinceLastCommit = false;
-                    self->ResetTickSyncForSessionStartLocked();
-                    self->m_lastGameTickQpcUs.store(NowQpcUs(), std::memory_order_release);
-                    self->m_state.store(SessionState::Recording, std::memory_order_release);
-                    if (self->m_camSeqController.HasActiveWork()) {
-                        self->m_camSeqController.NotifyCaptureStartedAsync(hdrFallbackSid);
-                    }
+                    effStallMs = std::max<uint64_t>(effStallMs, 2000ull + 2ull * self->m_req.audioStepProgressTimeoutMs);
                 }
-                ReleaseSRWLockExclusive(&self->m_ctrlLock);
-            }
-        }
-        if (state == SessionState::Recording && self->m_req.pacing == PacingMode::OnePerGameTick) {
-            const uint64_t lastTickUs = self->m_lastGameTickQpcUs.load(std::memory_order_acquire);
-            const uint64_t nowUs      = NowQpcUs();
-            uint64_t effStallMs       = self->m_req.gameTickStallTimeoutMs;
-            if (self->m_sessionDetAudioUsed &&
-                DeterministicAudioManager::Instance().HasInFlightStepWait(self->m_sessionId.load(std::memory_order_acquire)))
-            {
-                effStallMs = std::max<uint64_t>(effStallMs, 2000ull + 2ull * self->m_req.audioStepProgressTimeoutMs);
-            }
-            const uint64_t timeoutUs  = effStallMs * 1000ULL;
-            if (lastTickUs > 0 && nowUs >= lastTickUs && (nowUs - lastTickUs) >= timeoutUs) {
-                AcquireSRWLockExclusive(&self->m_ctrlLock);
-                if (self->m_state.load(std::memory_order_acquire) == SessionState::Recording &&
-                    self->m_req.pacing == PacingMode::OnePerGameTick &&
-                    !self->m_pacingDegraded)
-                {
-                    const uint64_t latestTickUs = self->m_lastGameTickQpcUs.load(std::memory_order_acquire);
-                    if (latestTickUs > 0 && nowUs >= latestTickUs && (nowUs - latestTickUs) >= timeoutUs) {
-                        if (self->m_req.allowPresentFallback) {
-                            self->m_pacingDegraded = true;
-                            self->m_pacingDegradedAtomic.store(true, std::memory_order_release);
-                            if (self->m_presentTickAckEvt) SetEvent(self->m_presentTickAckEvt);
-                            if (self->m_sessionDetAudioUsed) {
-                                DeterministicAudioManager::Instance().SetPacingDegraded(self->m_sessionId.load(std::memory_order_acquire), true);
+                const uint64_t timeoutUs  = effStallMs * 1000ULL;
+                if (lastTickUs > 0 && nowUs >= lastTickUs && (nowUs - lastTickUs) >= timeoutUs) {
+                    AcquireSRWLockExclusive(&self->m_ctrlLock);
+                    if (self->m_state.load(std::memory_order_acquire) == SessionState::Recording &&
+                        self->m_req.pacing == PacingMode::OnePerGameTick &&
+                        !self->m_pacingDegraded)
+                    {
+                        const uint64_t latestTickUs = self->m_lastGameTickQpcUs.load(std::memory_order_acquire);
+                        if (latestTickUs > 0 && nowUs >= latestTickUs && (nowUs - latestTickUs) >= timeoutUs) {
+                            if (self->m_req.allowPresentFallback) {
+                                self->m_pacingDegraded = true;
+                                self->m_pacingDegradedAtomic.store(true, std::memory_order_release);
+                                if (self->m_presentTickAckEvt) SetEvent(self->m_presentTickAckEvt);
+                                if (self->m_sessionDetAudioUsed) {
+                                    DeterministicAudioManager::Instance().SetPacingDegraded(self->m_sessionId.load(std::memory_order_acquire), true);
+                                }
+                                if (self->m_pacingNote.empty()) {
+                                    self->m_pacingNote = "game_tick_degraded_to_present_opt_in";
+                                }
+                            } else {
+                                self->m_pacingNote = "game_tick_stalled_no_ticks";
+                                if (self->m_lastError.empty()) {
+                                    self->m_lastError = "game_tick_stalled_no_ticks: GameThread tick timeout exceeded";
+                                }
+                                self->m_stopReason = "game_tick_stalled_no_ticks";
+                                self->m_abortDrain.store(true, std::memory_order_release);
+                                const auto reg = self->m_submittedToRing.load(std::memory_order_acquire);
+                                const auto bnd = reg ? reg - 1 : 0;
+                                self->m_stopBoundaryIdx.store(std::min(self->m_stopBoundaryIdx.load(), bnd), std::memory_order_release);
+                                self->m_state.store(SessionState::Draining, std::memory_order_release);
+                                self->m_stopRequested.store(true, std::memory_order_release);
+                                self->ClearTickSyncActiveLocked();
+                                if (self->m_sessionStopEvt)    SetEvent(self->m_sessionStopEvt);
+                                if (self->m_presentTickAckEvt) SetEvent(self->m_presentTickAckEvt);
+                                if (self->m_verdictEvt)        SetEvent(self->m_verdictEvt);
                             }
-                            if (self->m_pacingNote.empty()) {
-                                self->m_pacingNote = "game_tick_degraded_to_present_opt_in";
-                            }
-                        } else {
-                            self->m_pacingNote = "game_tick_stalled_no_ticks";
-                            if (self->m_lastError.empty()) {
-                                self->m_lastError = "game_tick_stalled_no_ticks: GameThread tick timeout exceeded";
-                            }
-                            self->m_stopReason = "game_tick_stalled_no_ticks";
-                            self->m_abortDrain.store(true, std::memory_order_release);
-                            const auto reg = self->m_submittedToRing.load(std::memory_order_acquire);
-                            const auto bnd = reg ? reg - 1 : 0;
-                            self->m_stopBoundaryIdx.store(std::min(self->m_stopBoundaryIdx.load(), bnd), std::memory_order_release);
-                            self->m_state.store(SessionState::Draining, std::memory_order_release);
-                            self->m_stopRequested.store(true, std::memory_order_release);
-                            self->ClearTickSyncActiveLocked();
-                            if (self->m_sessionStopEvt)    SetEvent(self->m_sessionStopEvt);
-                            if (self->m_presentTickAckEvt) SetEvent(self->m_presentTickAckEvt);
-                            if (self->m_verdictEvt)        SetEvent(self->m_verdictEvt);
                         }
                     }
+                    ReleaseSRWLockExclusive(&self->m_ctrlLock);
                 }
-                ReleaseSRWLockExclusive(&self->m_ctrlLock);
             }
-        }
-        const auto liveState = self->m_state.load(std::memory_order_acquire);
-        if (liveState == SessionState::Recording || liveState == SessionState::Draining) {
-            const int rhi = (self->m_sessionRhi.load() != 0) ? self->m_sessionRhi.load() : self->m_liveRhi.load(std::memory_order_acquire);
+            const auto liveState = self->m_state.load(std::memory_order_acquire);
+            if (liveState == SessionState::Recording || liveState == SessionState::Draining) {
+                const int rhi = (self->m_sessionRhi.load() != 0) ? self->m_sessionRhi.load() : self->m_liveRhi.load(std::memory_order_acquire);
 
-            auto rbCb = [self](const MappedReadbackFrame& rf) {
-                if (!self->m_abortDrain.load(std::memory_order_acquire) &&
-                    (self->m_req.maxFrames == 0 || self->m_acceptedFrames.load(std::memory_order_relaxed) < self->m_req.maxFrames))
-                {
-                    self->ProcessHarvestedFrame(rf);
+                auto rbCb = [self](const MappedReadbackFrame& rf) {
+                    if (!self->m_abortDrain.load(std::memory_order_acquire) &&
+                        (self->m_req.maxFrames == 0 || self->m_acceptedFrames.load(std::memory_order_relaxed) < self->m_req.maxFrames))
+                    {
+                        self->ProcessHarvestedFrame(rf);
+                    }
+                };
+                auto zcCb = [self, rhi](const ZeroCopyReadyFrame& zf) {
+                    if (!self->m_abortDrain.load(std::memory_order_acquire) &&
+                        (self->m_req.maxFrames == 0 || self->m_acceptedFrames.load(std::memory_order_relaxed) < self->m_req.maxFrames))
+                    {
+                        self->ProcessZeroCopyFrame(zf, rhi);
+                    } else {
+                        if (rhi == 12) self->m_d3d12.DiscardZeroCopySlot(zf);
+                        else           self->m_d3d11.DiscardZeroCopySlot(zf);
+                    }
+                };
+
+                if (rhi == 12) {
+                    if (!self->m_d3d12.HarvestCompletedFrames(false, rbCb, zcCb)) {
+                        const std::string herr = self->m_d3d12.GetLastHarvestError();
+                        AcquireSRWLockExclusive(&self->m_ctrlLock);
+                        if (!herr.empty() && self->m_lastError.empty()) self->m_lastError = herr;
+                        self->m_stopReason = "harvest_failed";
+                        ReleaseSRWLockExclusive(&self->m_ctrlLock);
+                        self->m_abortDrain.store(true, std::memory_order_release);
+                        self->RequestStopInternal("harvest_failed");
+                    }
+                } else if (rhi == 11) {
+                    if (!self->m_d3d11.ConsumeFrames(false, rbCb, zcCb)) {
+                        const std::string herr = self->m_d3d11.GetLastHarvestError();
+                        if (!herr.empty()) {
+                            AcquireSRWLockExclusive(&self->m_ctrlLock);
+                            if (self->m_lastError.empty()) self->m_lastError = herr;
+                            self->m_stopReason = "harvest_failed";
+                            ReleaseSRWLockExclusive(&self->m_ctrlLock);
+                        }
+                        self->m_abortDrain.store(true, std::memory_order_release);
+                        self->RequestStopInternal("harvest_failed");
+                    }
                 }
-            };
-            auto zcCb = [self, rhi](const ZeroCopyReadyFrame& zf) {
-                if (!self->m_abortDrain.load(std::memory_order_acquire) &&
-                    (self->m_req.maxFrames == 0 || self->m_acceptedFrames.load(std::memory_order_relaxed) < self->m_req.maxFrames))
-                {
-                    self->ProcessZeroCopyFrame(zf, rhi);
-                } else {
-                    if (rhi == 12) self->m_d3d12.DiscardZeroCopySlot(zf);
-                    else           self->m_d3d11.DiscardZeroCopySlot(zf);
+
+                if (self->m_stopRequested.load(std::memory_order_acquire) && !self->m_publishing.load()) {
+                    self->FinalizeRecordingOnWorker("stopped");
                 }
-            };
-
-            if (rhi == 12) {
-                self->m_d3d12.HarvestCompletedFrames(false, rbCb, zcCb);
-            } else if (rhi == 11) {
-                self->m_d3d11.ConsumeFrames(false, rbCb, zcCb);
-            }
-
-            if (self->m_stopRequested.load(std::memory_order_acquire) && !self->m_publishing.load()) {
-                self->FinalizeRecordingOnWorker("stopped");
             }
         }
         if (!self->m_camSeqController.WantsPeHooks() && self->m_ue4ssHostLoaded.load(std::memory_order_acquire)) {
@@ -4366,21 +6051,52 @@ DWORD WINAPI CaptureManager::WorkerThreadProc(LPVOID param) {
     }
 
     if (self->m_state.load() == SessionState::Recording || self->m_state.load() == SessionState::Draining || self->m_state.load() == SessionState::Starting) {
-        while (self->m_publishing.load()) Sleep(1);
-        self->FinalizeRecordingOnWorker("shutdown");
+        const ULONGLONG shutWaitEnd = GetTickCount64() + 10000u;
+        while (self->m_publishing.load(std::memory_order_acquire) ||
+               self->m_sessionActivateInFlight.load(std::memory_order_acquire) ||
+               self->m_detAudioBeginInFlight.load(std::memory_order_acquire))
+        {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= shutWaitEnd) break;
+            if (self->m_activateDoneEvt && (self->m_sessionActivateInFlight.load(std::memory_order_acquire) ||
+                                            self->m_detAudioBeginInFlight.load(std::memory_order_acquire))) {
+                WaitForSingleObject(self->m_activateDoneEvt, static_cast<DWORD>(std::min<ULONGLONG>(10u, shutWaitEnd - now)));
+            } else {
+                Sleep(1);
+            }
+        }
+        bool workerCanFinalize = false;
+        AcquireSRWLockExclusive(&self->m_ctrlLock);
+        if (!self->m_publishing.load(std::memory_order_acquire) &&
+            !self->m_sessionActivateInFlight.load(std::memory_order_acquire) &&
+            !self->m_detAudioBeginInFlight.load(std::memory_order_acquire))
+        {
+            workerCanFinalize = true;
+        } else {
+            // F-P2-06: Delegate finalization ownership atomically to the late-returning activation thread.
+            self->m_deferredActivationCleanupSid = self->m_sessionId.load(std::memory_order_acquire);
+        }
+        ReleaseSRWLockExclusive(&self->m_ctrlLock);
+        if (workerCanFinalize) {
+            self->FinalizeRecordingOnWorker("shutdown");
+        }
     }
     if (Ue4ssBridge::Instance().HasFallbackTeardowns()) {
         Ue4ssBridge::Instance().DrainReadyFallbackTeardownsOnWorker();
     }
     self->m_windowGuard.UpdateEventHookOnWorker(true);
-    self->m_workerRunning.store(false, std::memory_order_release);
+    self->m_workerRunning.store(false, std::memory_order_seq_cst);
     self->m_workerThreadId.store(0, std::memory_order_release);
+    if (self->m_deferredShutdownCleanupPending.load(std::memory_order_seq_cst)) {
+        self->CompleteDeferredShutdown();
+    }
     return 0;
 }
 
 DWORD WINAPI CaptureManager::EncoderWriteThreadProc(LPVOID param) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     auto* self = static_cast<CaptureManager*>(param);
+    self->m_encThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 
     HANDLE waits[2] = { self->m_encWakeEvt, self->m_shutdownEvt };
 
@@ -4422,17 +6138,24 @@ DWORD WINAPI CaptureManager::EncoderWriteThreadProc(LPVOID param) {
             self->m_encQueue[rIdx].ready       = false;
 
 
-            self->m_encReadIdx = (self->m_encReadIdx + 1) % kEncQueueSlots;
+            const uint32_t activeSlots = std::clamp<uint32_t>(self->m_activeEncQueueSlots, 1u, kEncQueueSlots);
+            self->m_encReadIdx = (self->m_encReadIdx + 1) % activeSlots;
             if (self->m_encReadyCount > 0) --self->m_encReadyCount;
             ReleaseSRWLockExclusive(&self->m_encQueueLock);
             SetEvent(self->m_encSpaceEvt);
         }
+    }
+    self->m_encThreadRunning.store(false, std::memory_order_seq_cst);
+    self->m_encThreadId.store(0, std::memory_order_release);
+    if (self->m_deferredShutdownCleanupPending.load(std::memory_order_seq_cst)) {
+        self->CompleteDeferredShutdown();
     }
     return 0;
 }
 
 DWORD WINAPI CaptureManager::PipeServerThreadProc(LPVOID param) {
     auto* self = static_cast<CaptureManager*>(param);
+    self->m_pipeThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 
     // Local-Only Current-Owner + Administrators + System DACL (`S6`)!
     PSECURITY_DESCRIPTOR pSD = nullptr;
@@ -4543,6 +6266,11 @@ DWORD WINAPI CaptureManager::PipeServerThreadProc(LPVOID param) {
 
     if (ioEvt) CloseHandle(ioEvt);
     if (pSD) LocalFree(pSD);
+    self->m_pipeThreadRunning.store(false, std::memory_order_seq_cst);
+    self->m_pipeThreadId.store(0, std::memory_order_release);
+    if (self->m_deferredShutdownCleanupPending.load(std::memory_order_seq_cst)) {
+        self->CompleteDeferredShutdown();
+    }
     return 0;
 }
 
@@ -4562,6 +6290,10 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
     if (op == "ping") {
         return std::string("{\"ok\":true,\"pid\":") + std::to_string(GetCurrentProcessId()) +
                ",\"pipe\":\"" + JsonEscape(WToUtf8(m_pipeName)) + "\"}";
+    }
+
+    if (op == "monitors") {
+        return CaptureWindowSession::BuildMonitorsJson();
     }
 
     if (op == "self_test") {
@@ -4638,6 +6370,8 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         bool forceFg = false;
         bool stickyArg = false;
         const bool hasStickyArg = ExtractJsonBool(jsonReq, "sticky", stickyArg);
+        bool unfocusedGuardArg = false;
+        const bool hasUnfocusedGuardArg = ExtractJsonBool(jsonReq, "unfocused_guard", unfocusedGuardArg);
         bool includeSiblings = false;
         ExtractJsonBool(jsonReq, "include_siblings", includeSiblings);
         double restoreFgNum = 0.0;
@@ -4648,12 +6382,33 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         }
         ExtractJsonString(jsonReq, "mode", mode);
         ExtractJsonBool(jsonReq, "force_if_foreground", forceFg);
+        if (hasUnfocusedGuardArg) {
+            BackgroundInputGuard::Instance().SetUnfocusedGuard(unfocusedGuardArg);
+        }
         const bool enableSticky = hasStickyArg ? stickyArg : (mode == "unocclude_bottom" && forceFg);
         const bool disarmOnKeep = (mode == "keep") && hasStickyArg && !stickyArg;
         HWND hwndHint = nullptr;
         AcquireSRWLockShared(&m_ctrlLock);
         hwndHint = m_lastObservedHwnd;
         ReleaseSRWLockShared(&m_ctrlLock);
+        auto retryWinRestore = [&]() -> bool {
+            if (!m_windowSession.HasActiveModification()) return true;
+            bool usedTakeover = false;
+            const bool ok = RestoreWindowSessionWithTakeover(m_sessionId.load(std::memory_order_acquire), &usedTakeover);
+            AcquireSRWLockExclusive(&m_ctrlLock);
+            if (m_hasLatchedWinSessionSnap) {
+                m_latchedWinSessionSnap.restorePending = !ok;
+                if (ok) {
+                    m_latchedWinSessionSnap.active    = false;
+                    m_latchedWinSessionSnap.lockArmed = false;
+                    if (usedTakeover) m_sourcePhase = "user_takeover";
+                    else if (m_sourcePhase == "locked") m_sourcePhase = "restored";
+                }
+            }
+            ReleaseSRWLockExclusive(&m_ctrlLock);
+            return ok;
+        };
+        const bool winSessRestored = (mode == "restore") ? retryWinRestore() : true;
         WindowStatus ws = (mode == "query")
             ? m_windowGuard.Query(hwndHint)
             : m_windowGuard.ApplyMode(mode, hwndHint, forceFg, enableSticky, restoreFgHwnd, includeSiblings, disarmOnKeep);
@@ -4661,12 +6416,14 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
             m_stickyWindowCheckPending.store(true, std::memory_order_release);
             WakeWorker();
         }
-        const bool rpcOk = ws.found && ws.actionOk;
+        const bool rpcOk = ws.found && ws.actionOk && winSessRestored;
         std::ostringstream oss;
         oss << "{\"ok\":" << (rpcOk ? "true" : "false")
             << ",\"found\":" << (ws.found ? "true" : "false")
             << ",\"zorder_applied\":" << (ws.zorderApplied ? "true" : "false")
             << ",\"sticky_bottom\":" << (ws.stickyBottom ? "true" : "false")
+            << ",\"unfocused_guard\":" << (BackgroundInputGuard::Instance().IsUnfocusedGuardActive() ? "true" : "false")
+            << ",\"unfocused_guard_persistent\":" << (BackgroundInputGuard::Instance().IsPersistentUnfocusedGuardActive() ? "true" : "false")
             << ",\"cloaked\":" << (ws.cloaked ? "true" : "false")
             << ",\"hwnd\":" << ws.hwnd
             << ",\"visible\":" << (ws.visible ? "true" : "false")
@@ -4674,8 +6431,11 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
             << ",\"foreground\":" << (ws.foreground ? "true" : "false")
             << ",\"width\":" << ws.width << ",\"height\":" << ws.height
             << ",\"mode\":\"" << JsonEscape(ws.appliedMode) << "\""
-            << ",\"class_name\":\"" << JsonEscape(ws.className) << "\""
-            << ",\"title\":\"" << JsonEscape(ws.title) << "\"}";
+            << ",\"class_name\":\"" << JsonEscape(ws.className) << "\"";
+    if (!winSessRestored) {
+            oss << ",\"window_session_restore_pending\":true,\"error\":\"window_session_restore_pending\"";
+        }
+        oss << ",\"title\":\"" << JsonEscape(ws.title) << "\"}";
         return oss.str();
     }
 
@@ -4768,13 +6528,34 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         ExtractJsonString(jsonReq, "detected_source_color_space", detectedCs);
         if (!ExtractJsonNumber(jsonReq, "session_id", sid) || !ExtractJsonBool(jsonReq, "applied", applied))
             return R"({"ok":false,"error":"invalid_engine_ack"})";
-        const bool current = ApplyEngineAckInternal(static_cast<uint64_t>(sid), applied, error, detectedCs);
+        const bool current = ApplyEngineAckInternal(static_cast<uint64_t>(sid), applied, error, detectedCs, true);
         return current ? R"({"ok":true})" : R"({"ok":false,"error":"stale_engine_ack"})";
     }
 
+    auto retryWinSessionRestoreRpc = [&]() -> bool {
+        if (!m_windowSession.HasActiveModification()) return true;
+        bool usedTakeover = false;
+        const bool ok = RestoreWindowSessionWithTakeover(m_sessionId.load(std::memory_order_acquire), &usedTakeover);
+        AcquireSRWLockExclusive(&m_ctrlLock);
+        if (m_hasLatchedWinSessionSnap) {
+            m_latchedWinSessionSnap.restorePending = !ok;
+            if (ok) {
+                m_latchedWinSessionSnap.active    = false;
+                m_latchedWinSessionSnap.lockArmed = false;
+                if (usedTakeover) m_sourcePhase = "user_takeover";
+                else if (m_sourcePhase == "locked") m_sourcePhase = "restored";
+            }
+        }
+        ReleaseSRWLockExclusive(&m_ctrlLock);
+        return ok;
+    };
+
     if (op == "restore_engine") {
+        const bool winSessOk = retryWinSessionRestoreRpc();
         EnqueueGtWorkItem(GtWorkItem::Action::Restore, 0);
-        return "{\"ok\":true,\"queued_restore\":true}";
+        return winSessOk
+            ? R"({"ok":true,"queued_restore":true})"
+            : R"({"ok":false,"queued_restore":true,"error":"window_session_restore_pending"})";
     }
 
     if (op == "camera_ctl" || op == "sequence_ctl" || op == "trigger_timeline" ||
@@ -4783,9 +6564,17 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         if (m_modUnloading.load(std::memory_order_acquire) && op != "camera_status") {
             return R"({"ok":false,"error":"mod_unloading"})";
         }
+        const bool winSessOk = (op == "restore_all") ? retryWinSessionRestoreRpc() : true;
         std::string resp = m_camSeqController.HandleRpcCommand(op, jsonReq);
         if (op == "restore_all" && !m_gtBridgeActive.load(std::memory_order_acquire)) {
             EnqueueGtWorkItem(GtWorkItem::Action::Restore, 0);
+        }
+        if (op == "restore_all" && !winSessOk) {
+            if (resp.rfind("{\"ok\":true,", 0) == 0) {
+                resp.replace(0, 11, "{\"ok\":false,\"error\":\"window_session_restore_pending\",");
+            } else if (resp == "{\"ok\":true}") {
+                resp = R"({"ok":false,"error":"window_session_restore_pending"})";
+            }
         }
         return resp;
     }
@@ -4827,7 +6616,7 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
             }
             sreq.ffmpegPath = Utf8ToW(sVal);
         }
-        if (ExtractJsonString(jsonReq, "encoder", sVal))      sreq.encoder     = sVal;
+        if (ExtractJsonString(jsonReq, "encoder", sVal))      sreq.encoder     = ToLowerAsciiStr(sVal);
         if (ExtractJsonString(jsonReq, "codec", sVal))        sreq.codec       = sVal;
         if (ExtractJsonString(jsonReq, "chroma", sVal))       sreq.chroma      = sVal;
         if (ExtractJsonString(jsonReq, "quality_mode", sVal)) sreq.qualityMode = sVal;
@@ -4848,10 +6637,92 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         if (ExtractJsonBool  (jsonReq, "trigger_on_motion", bVal))   sreq.triggerOnMotion  = bVal;
         if (ExtractJsonNumber(jsonReq, "motion_threshold", dVal))    sreq.motionThreshold  = std::clamp(dVal, 0.05, 255.0);
         if (ExtractJsonNumber(jsonReq, "stop_on_idle_frames", dVal)) sreq.stopOnIdleFrames = static_cast<uint32_t>(std::clamp(dVal, 0.0, 100000.0));
-        if (ExtractJsonNumber(jsonReq, "output_width", dVal))        sreq.outputWidth      = static_cast<uint32_t>(std::clamp(dVal, 0.0, 16384.0));
-        if (ExtractJsonNumber(jsonReq, "output_height", dVal))       sreq.outputHeight     = static_cast<uint32_t>(std::clamp(dVal, 0.0, 16384.0));
-        const bool hasExplicitDownscale = ExtractJsonNumber(jsonReq, "downscale_factor", dVal);
-        if (hasExplicitDownscale) sreq.downscaleFactor = static_cast<int>(std::clamp(dVal, 1.0, 4.0));
+        auto parseOptionalOutDim = [&](const char* key, uint32_t& outDim) -> bool {
+            const size_t p = FindMemberValue(jsonReq, key);
+            if (p == std::string::npos || jsonReq.compare(p, 4, "null") == 0) return true;
+            double v = 0.0;
+            if (!ExtractJsonNumber(jsonReq, key, v) || !std::isfinite(v) || v < 0.0 || v > 16384.0 || std::floor(v) != v) {
+                return false;
+            }
+            outDim = static_cast<uint32_t>(v);
+            return true;
+        };
+        if (!parseOptionalOutDim("output_width", sreq.outputWidth) ||
+            !parseOptionalOutDim("output_height", sreq.outputHeight))
+        {
+            return R"({"ok":false,"recording":false,"error":"invalid_output_dimensions"})";
+        }
+        uint32_t parsedSrcSzW = 0, parsedSrcSzH = 0;
+        bool hasSourceSizeStr = false;
+        if (const size_t posSrc = FindMemberValue(jsonReq, "source_size");
+            posSrc != std::string::npos && jsonReq.compare(posSrc, 4, "null") != 0)
+        {
+            std::string srcSzStr;
+            if (!ExtractJsonString(jsonReq, "source_size", srcSzStr) ||
+                !ParseSourceSizeWxH(srcSzStr, parsedSrcSzW, parsedSrcSzH))
+            {
+                return R"({"ok":false,"recording":false,"error":"invalid_source_size"})";
+            }
+            hasSourceSizeStr = true;
+            sreq.sourceWidth = parsedSrcSzW;
+            sreq.sourceHeight = parsedSrcSzH;
+        }
+        auto parseOptionalSourceDim = [&](const char* key, bool& outPresent, uint32_t& outDim) -> bool {
+            outPresent = false;
+            const size_t p = FindMemberValue(jsonReq, key);
+            if (p == std::string::npos || jsonReq.compare(p, 4, "null") == 0) return true;
+            double v = 0.0;
+            if (!ExtractJsonNumber(jsonReq, key, v) || !std::isfinite(v) || v < 64.0 || v > 16384.0 || std::floor(v) != v) {
+                return false;
+            }
+            outPresent = true;
+            outDim = static_cast<uint32_t>(v);
+            return true;
+        };
+        bool hasSw = false, hasSh = false;
+        uint32_t swVal = 0, shVal = 0;
+        if (!parseOptionalSourceDim("source_width", hasSw, swVal) ||
+            !parseOptionalSourceDim("source_height", hasSh, shVal))
+        {
+            return R"({"ok":false,"recording":false,"error":"invalid_source_size"})";
+        }
+        if (hasSourceSizeStr) {
+            if ((hasSw && swVal != parsedSrcSzW) || (hasSh && shVal != parsedSrcSzH)) {
+                return R"({"ok":false,"recording":false,"error":"conflicting_source_size"})";
+            }
+        } else {
+            if (hasSw) sreq.sourceWidth = swVal;
+            if (hasSh) sreq.sourceHeight = shVal;
+        }
+        if ((sreq.sourceWidth > 0u) != (sreq.sourceHeight > 0u)) {
+            return R"({"ok":false,"recording":false,"error":"invalid_source_size"})";
+        }
+        if (const size_t posMon = FindMemberValue(jsonReq, "monitor");
+            posMon != std::string::npos && jsonReq.compare(posMon, 4, "null") != 0)
+        {
+            if (!ExtractJsonString(jsonReq, "monitor", sVal)) {
+                return R"({"ok":false,"recording":false,"error":"invalid_monitor_parameter"})";
+            }
+            if (!sVal.empty()) sreq.monitorTarget = sVal;
+        }
+        if (ExtractJsonNumber(jsonReq, "engine_ack_timeout_ms", dVal)) {
+            sreq.engineAckTimeoutMs = static_cast<uint32_t>(std::clamp(dVal, 100.0, 60000.0));
+            sreq.hasExplicitEngineAckTimeout = true;
+        } else if (sreq.sourceWidth > 0 && sreq.sourceHeight > 0) {
+            sreq.engineAckTimeoutMs = 15000;
+        }
+        bool hasExplicitDownscale = false;
+        if (const size_t posDs = FindMemberValue(jsonReq, "downscale_factor");
+            posDs != std::string::npos && jsonReq.compare(posDs, 4, "null") != 0)
+        {
+            if (!ExtractJsonNumber(jsonReq, "downscale_factor", dVal) || !std::isfinite(dVal) ||
+                std::floor(dVal) != dVal || (dVal != 1.0 && dVal != 2.0))
+            {
+                return R"({"ok":false,"recording":false,"error":"invalid_downscale_factor"})";
+            }
+            hasExplicitDownscale = true;
+            sreq.downscaleFactor = static_cast<int>(dVal);
+        }
         if (ExtractJsonNumber(jsonReq, "qp", dVal))                  sreq.qp               = static_cast<int>(std::clamp(dVal, 0.0, 51.0));
         if (ExtractJsonNumber(jsonReq, "cq", dVal))                  sreq.qp               = static_cast<int>(std::clamp(dVal, 0.0, 51.0));
         if (ExtractJsonBool  (jsonReq, "allow_10bit", bVal))         sreq.allow10Bit       = bVal;
@@ -4877,7 +6748,16 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         if (ExtractJsonString(jsonReq, "audio_codec", sVal))         sreq.audioCodec       = ToLowerAsciiStr(sVal);
         if (ExtractJsonString(jsonReq, "audio_mix_policy", sVal) && !sVal.empty()) sreq.audioMixPolicy = ToLowerAsciiStr(sVal);
         if (ExtractJsonNumber(jsonReq, "audio_mix_sample_rate", dVal)) sreq.audioMixSampleRate = static_cast<uint32_t>(std::clamp(dVal, 0.0, 384000.0));
-        if (ExtractJsonNumber(jsonReq, "audio_mix_channels", dVal))  sreq.audioMixChannels = static_cast<uint16_t>(std::clamp(dVal, 0.0, 16.0));
+        if (const size_t posAmc = FindMemberValue(jsonReq, "audio_mix_channels");
+            posAmc != std::string::npos && jsonReq.compare(posAmc, 4, "null") != 0)
+        {
+            if (!ExtractJsonNumber(jsonReq, "audio_mix_channels", dVal) || !std::isfinite(dVal) ||
+                std::floor(dVal) != dVal || dVal < 0.0 || dVal > 65535.0)
+            {
+                return R"({"ok":false,"recording":false,"error":"unsupported_audio_mix_channels"})";
+            }
+            sreq.audioMixChannels = static_cast<uint16_t>(dVal);
+        }
         if (ExtractJsonBool  (jsonReq, "audio_suppress_speakers", bVal)) sreq.suppressSpeakers = bVal;
         if (ExtractJsonBool  (jsonReq, "allow_video_only_on_audio_unavailable", bVal)) sreq.allowVideoOnlyOnAudioUnavailable = bVal;
         if (ExtractJsonBool  (jsonReq, "allow_session_mute", bVal))  sreq.allowSessionMute = bVal;
@@ -4953,8 +6833,34 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
             if (ExtractJsonNumber(jsonReq, "screen_percentage", dVal)) extraFields.push_back("\"screen_percentage\":" + std::to_string(dVal));
             if (ExtractJsonBool(jsonReq, "disable_frame_gen", bVal))   extraFields.push_back(std::string("\"disable_frame_gen\":") + (bVal ? "true" : "false"));
             if (ExtractJsonBool(jsonReq, "hide_hud", bVal))            extraFields.push_back(std::string("\"hide_hud\":") + (bVal ? "true" : "false"));
-            if (ExtractJsonString(jsonReq, "res_cmd", sVal) && !sVal.empty()) extraFields.push_back("\"res_cmd\":\"" + JsonEscape(sVal) + "\"");
+            std::string topResCmd;
+            if (ExtractJsonString(jsonReq, "res_cmd", sVal) && !sVal.empty()) {
+                topResCmd = sVal;
+                if (sreq.sourceWidth == 0u || sreq.sourceHeight == 0u) {
+                    extraFields.push_back("\"res_cmd\":\"" + JsonEscape(sVal) + "\"");
+                }
+            }
             if (ExtractJsonBool(jsonReq, "set_res_4k", bVal))          extraFields.push_back(std::string("\"set_res_4k\":") + (bVal ? "true" : "false"));
+            if (sreq.sourceWidth > 0 && sreq.sourceHeight > 0) {
+                auto checkResCmdConflict = [&](const std::string& rc) -> const char* {
+                    if (rc.empty()) return nullptr;
+                    uint32_t rw = 0, rh = 0;
+                    std::string rmode;
+                    if (!ParseResCmdSpec(rc, rw, rh, rmode)) return "conflicting_source_size_mode";
+                    if (!rmode.empty() && rmode != "w") return "conflicting_source_size_mode";
+                    if (rw != sreq.sourceWidth || rh != sreq.sourceHeight) return "conflicting_source_size";
+                    return nullptr;
+                };
+                if (const char* confErr = checkResCmdConflict(topResCmd)) {
+                    return std::string(R"({"ok":false,"recording":false,"error":")") + confErr + "\"}";
+                }
+                std::string nestedResCmd;
+                if (!sreq.engineCaptureJson.empty() && ExtractJsonString(sreq.engineCaptureJson, "res_cmd", nestedResCmd)) {
+                    if (const char* confErr = checkResCmdConflict(nestedResCmd)) {
+                        return std::string(R"({"ok":false,"recording":false,"error":")") + confErr + "\"}";
+                    }
+                }
+            }
             std::string topSuperRealtime;
             double topSuperRealtimeMult = 1.0;
             bool hasTopSuperRealtimeMult = false;
@@ -4995,12 +6901,56 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
             if (effProfile == "agent_fast" && !hasExplicitDownscale) sreq.downscaleFactor = 2;
             if (effProfile == "low_vram_safe" && !hasExplicitLowVram) sreq.lowVram = true;
 
+            if (sreq.sourceWidth > 0 && sreq.sourceHeight > 0) {
+                const bool hasAnyEngineOpts = !sreq.engineCaptureJson.empty() || !extraFields.empty();
+                bool clientMatchesTarget = false;
+                {
+                    HWND obsHwnd = nullptr;
+                    AcquireSRWLockShared(&m_ctrlLock);
+                    obsHwnd = m_lastObservedHwnd;
+                    ReleaseSRWLockShared(&m_ctrlLock);
+                    if (obsHwnd && IsWindow(obsHwnd) && !IsIconic(obsHwnd)) {
+                        RECT cr{};
+                        if (GetClientRect(obsHwnd, &cr)) {
+                            clientMatchesTarget =
+                                (static_cast<uint32_t>(std::max<LONG>(0, cr.right - cr.left)) == sreq.sourceWidth &&
+                                 static_cast<uint32_t>(std::max<LONG>(0, cr.bottom - cr.top)) == sreq.sourceHeight);
+                        }
+                    }
+                }
+                const bool liveMatchesTarget =
+                    (m_liveWidth.load(std::memory_order_relaxed) == sreq.sourceWidth &&
+                     m_liveHeight.load(std::memory_order_relaxed) == sreq.sourceHeight) &&
+                    clientMatchesTarget &&
+                    !m_windowSession.HasActiveModification() &&
+                    !m_gtController.HasSavedOrDeferredState();
+                const bool hasLevel2Gt = m_gtBridgeActive.load(std::memory_order_acquire) &&
+                                         m_bridgeLevel.load(std::memory_order_acquire) >= 2;
+                if (hasAnyEngineOpts || (hasLevel2Gt && !liveMatchesTarget)) {
+                    // Explicit `source_size` overrides implicit preset resolution (e.g. `master_4k_native`)
+                    // and engages monotonic async resolution timeout inside `EngineGtController` (`§2.3`, `§9.2`).
+                    extraFields.push_back(
+                        "\"res_cmd\":\"" + std::to_string(sreq.sourceWidth) + "x" +
+                        std::to_string(sreq.sourceHeight) + "w\"");
+                    extraFields.push_back(
+                        "\"_async_res_timeout_ms\":" + std::to_string(sreq.engineAckTimeoutMs));
+                }
+            }
+
             if (!sreq.engineCaptureJson.empty() || !extraFields.empty()) {
                 if (!effProfile.empty() && FindMemberValue(jsonReq, "fps") != std::string::npos &&
                     FindMemberValue(jsonReq, "fixed_fps") == std::string::npos &&
                     (sreq.engineCaptureJson.empty() || FindMemberValue(sreq.engineCaptureJson, "fixed_fps") == std::string::npos))
                 {
-                    extraFields.push_back("\"fixed_fps\":" + std::to_string(sreq.fps));
+                    // F-P2-13: Align auto-derived GT fixed_fps with canonical rational FPS (e.g. 23.977 -> 24000/1001).
+                    uint32_t cNum = 0, cDen = 1;
+                    NormalizeFpsToRational(sreq.fps, cNum, cDen);
+                    const double canonFps = (cNum > 0u && cDen > 0u)
+                        ? (static_cast<double>(cNum) / static_cast<double>(cDen))
+                        : sreq.fps;
+                    char fpsBuf[48]{};
+                    std::snprintf(fpsBuf, sizeof(fpsBuf), "%.15g", canonFps);
+                    extraFields.push_back(std::string("\"fixed_fps\":") + fpsBuf);
                 }
                 std::ostringstream zch;
                 zch << "\"_zc_hints\":{\"ds\":" << sreq.downscaleFactor
@@ -5040,8 +6990,6 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
                 sreq.engineCaptureJson = std::move(merged);
             }
         }
-        if (ExtractJsonNumber(jsonReq, "engine_ack_timeout_ms", dVal))
-            sreq.engineAckTimeoutMs = static_cast<uint32_t>(std::clamp(dVal, 100.0, 60000.0));
         if (ExtractJsonNumber(jsonReq, "game_tick_timeout_ms", dVal))
             sreq.gameTickStallTimeoutMs = static_cast<uint32_t>(std::clamp(dVal, 100.0, 60000.0));
 
@@ -5105,57 +7053,46 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         bool ok = eligible && StartRecordingLocked(sreq, sid, err, needDetAudioBegin, detCfg, pendingAct);
         ReleaseSRWLockExclusive(&m_ctrlLock);
 
-        if (ok && needDetAudioBegin) {
-            struct DetHookArmCleanup {
+        if (ok) {
+            struct HookArmScopeCleanup {
                 CameraSequencerController& ctl;
                 bool&                      holding;
-                ~DetHookArmCleanup() {
+                ~HookArmScopeCleanup() {
                     if (holding) {
                         ctl.EndHookArmScope();
                         holding = false;
                     }
                 }
-            } detHookArmCleanup{ m_camSeqController, pendingAct.holdingHookArmScope };
+            } hookArmScopeCleanup{ m_camSeqController, pendingAct.holdingHookArmScope };
 
-            if (HANDLE hEntered = static_cast<HANDLE>(m_testStartAudioEnteredEvt.exchange(nullptr, std::memory_order_acq_rel))) {
-                HANDLE hHold = static_cast<HANDLE>(m_testStartAudioHoldEvt.exchange(nullptr, std::memory_order_acq_rel));
-                SetEvent(hEntered);
-                if (hHold) WaitForSingleObject(hHold, 5000);
-            }
+            if (needDetAudioBegin) {
+                if (HANDLE hEntered = static_cast<HANDLE>(m_testStartAudioEnteredEvt.exchange(nullptr, std::memory_order_acq_rel))) {
+                    HANDLE hHold = static_cast<HANDLE>(m_testStartAudioHoldEvt.exchange(nullptr, std::memory_order_acq_rel));
+                    SetEvent(hEntered);
+                    if (hHold) WaitForSingleObject(hHold, 5000);
+                }
 
-            std::string detErr;
-            if (!DeterministicAudioManager::Instance().BeginSession(detCfg, detErr)) {
-                err = "audio_start_failed: " + detErr;
-                if (pendingAct.holdingHookArmScope) {
-                    m_camSeqController.EndHookArmScope();
-                    pendingAct.holdingHookArmScope = false;
-                }
-                RollbackFailedDetAudioStart(sid, err);
-                ok = false;
-            } else {
-                if (m_testOneFrameLagVerified.load(std::memory_order_acquire)) {
-                    DeterministicAudioManager::Instance().SetOneFrameThreadLagZeroVerified(sid, true);
-                }
-                bool wakeWorker = false;
-                AcquireSRWLockExclusive(&m_ctrlLock);
-                m_detAudioBeginInFlight.store(false, std::memory_order_release);
-                if (m_sessionId.load(std::memory_order_acquire) == sid &&
-                    m_state.load(std::memory_order_acquire) == SessionState::Starting &&
-                    !m_stopRequested.load(std::memory_order_acquire) &&
-                    !m_shuttingDown.load(std::memory_order_acquire) &&
-                    !m_modUnloading.load(std::memory_order_acquire))
-                {
-                    ActivateSessionResourcesLocked(sid, pendingAct);
+                std::string detErr;
+                if (!DeterministicAudioManager::Instance().BeginSession(detCfg, detErr)) {
+                    err = "audio_start_failed: " + detErr;
+                    if (pendingAct.holdingHookArmScope) {
+                        m_camSeqController.EndHookArmScope();
+                        pendingAct.holdingHookArmScope = false;
+                    }
+                    RollbackFailedDetAudioStart(sid, err);
+                    ok = false;
                 } else {
-                    wakeWorker = true;
+                    if (m_testOneFrameLagVerified.load(std::memory_order_acquire)) {
+                        DeterministicAudioManager::Instance().SetOneFrameThreadLagZeroVerified(sid, true);
+                    }
+                    AcquireSRWLockExclusive(&m_ctrlLock);
+                    m_detAudioBeginInFlight.store(false, std::memory_order_release);
+                    ReleaseSRWLockExclusive(&m_ctrlLock);
                 }
-                if (pendingAct.holdingHookArmScope) {
-                    m_camSeqController.EndHookArmScope();
-                    pendingAct.holdingHookArmScope = false;
-                }
-                ReleaseSRWLockExclusive(&m_ctrlLock);
-                if (wakeWorker && m_workerWakeEvt) {
-                    SetEvent(m_workerWakeEvt);
+            }
+            if (ok) {
+                if (!ActivateSessionResourcesOutOfLock(sid, pendingAct, err)) {
+                    ok = false;
                 }
             }
         }
@@ -5169,16 +7106,32 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
             DeterministicAudioManager::Instance().IsSessionActive();
         std::string startResp;
         if (ok) {
-            startResp = std::string(curStAfterStart == SessionState::Starting ?
-                        R"({"ok":true,"recording":false,"state":"starting","session_id":)" :
-                        R"({"ok":true,"recording":true,"state":"recording","session_id":)") +
-                        std::to_string(sid) +
-                        ",\"request_id\":\"" + JsonEscape(sreq.requestId) + "\"" +
-                        ",\"output_path\":\"" + JsonEscape(WToUtf8(sreq.outputPath)) + "\"}";
-            if (!sreq.requestId.empty()) {
-                m_lastStartReqId     = sreq.requestId;
-                m_lastStartRespJson  = startResp;
-                m_lastStartSessionId = sid;
+            const char* stStr = "recording";
+            bool recFlag = false;
+            if (curStAfterStart == SessionState::Starting) {
+                stStr = "starting";
+            } else if (curStAfterStart == SessionState::Recording) {
+                stStr = "recording";
+                recFlag = true;
+            } else if (curStAfterStart == SessionState::Draining) {
+                stStr = "draining";
+            } else if (curStAfterStart == SessionState::Completed) {
+                stStr = "completed";
+            } else {
+                ok = false;
+                if (err.empty()) err = !m_lastError.empty() ? m_lastError : "session_cancelled";
+            }
+            if (ok) {
+                startResp = std::string("{\"ok\":true,\"recording\":") + (recFlag ? "true" : "false") +
+                            ",\"state\":\"" + stStr + "\",\"session_id\":" +
+                            std::to_string(sid) +
+                            ",\"request_id\":\"" + JsonEscape(sreq.requestId) + "\"" +
+                            ",\"output_path\":\"" + JsonEscape(WToUtf8(sreq.outputPath)) + "\"}";
+                if (!sreq.requestId.empty()) {
+                    m_lastStartReqId     = sreq.requestId;
+                    m_lastStartRespJson  = startResp;
+                    m_lastStartSessionId = sid;
+                }
             }
         }
         ReleaseSRWLockExclusive(&m_ctrlLock);
@@ -5351,6 +7304,9 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
     uint32_t    outHCopy    = m_lockedOutH;
     auto        pixFmtCopy  = m_lockedPixFmt;
     double      targetFps   = m_req.fps;
+    uint32_t    fpsNumCopy  = m_req.fpsNum;
+    uint32_t    fpsDenCopy  = m_req.fpsDen;
+    if (fpsNumCopy == 0u || fpsDenCopy == 0u) NormalizeFpsToRational(targetFps, fpsNumCopy, fpsDenCopy);
     const char* pacingModeStr = (m_req.pacing == PacingMode::RealTimeDecimate)
         ? "realtime"
         : ((m_req.pacing == PacingMode::OnePerGameTick) ? "game_tick" : "every_present");
@@ -5370,14 +7326,37 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
     AudioCaptureStats audSt = m_latchedAudioStats;
     DetAudioSessionSummary detAudSum = m_latchedDetAudioSummary;
     std::string latchedFb   = m_sessionZcFallbackReason;
+    std::string encFbCopy   = m_encoderFallbackReason;
     std::string latchedQPrf = m_sessionQueueProofMode;
     std::string reqChromaCopy = m_req.chroma.empty() ? "420" : m_req.chroma;
     std::string effChromaCopy = m_effectiveChroma.empty() ? "420" : m_effectiveChroma;
     std::string chromaFbCopy  = m_chromaFallbackReason;
     uint32_t    latchedSlots  = m_sessionActiveRingSlots;
+    uint32_t    latchedMuxHw  = m_sessionMuxQueueHighWatermark;
+    uint64_t    latchedRingWaitSum = m_sessionRingWaitTotalUs;
+    uint64_t    latchedRingWaitMax = m_sessionRingWaitMaxUs;
+    uint64_t    sessStartUsCopy = m_sessionStartUs;
     uint32_t    latchedSplitAtt = m_sessionSplitReconfigAttempts;
     uint32_t    latchedSplitOk  = m_sessionSplitReconfigSuccesses;
     int         latchedSplitSt  = m_sessionSplitReconfigLastStatus;
+    uint32_t    reqSrcW         = m_req.sourceWidth;
+    uint32_t    reqSrcH         = m_req.sourceHeight;
+    uint32_t    srcActualW      = m_sourceActualW;
+    uint32_t    srcActualH      = m_sourceActualH;
+    uint32_t    firstSrcW       = m_firstSourceW;
+    uint32_t    firstSrcH       = m_firstSourceH;
+    uint32_t    lastSrcW        = m_lastSourceW;
+    uint32_t    lastSrcH        = m_lastSourceH;
+    uint64_t    srcResizeGen    = m_sourceResizeGen;
+    uint64_t    srcMismatchCnt  = m_sourceSizeMismatchCount;
+    uint64_t    unexpScaleCnt   = m_unexpectedScalingCount;
+    bool        hasFirstMm      = m_hasFirstMismatchFrame;
+    uint64_t    firstMmFrame    = m_firstMismatchFrame;
+    bool        srcVerified     = m_sourceSizeVerified;
+    uint32_t    srcStablePres   = m_sourceStablePresents;
+    std::string srcPhaseCopy    = m_sourcePhase;
+    bool        hasLatchedWin   = m_hasLatchedWinSessionSnap;
+    WindowSessionSnapshot latchedWinSnap = m_latchedWinSessionSnap;
     DetAudioTickMismatchInfo firstVidTickMm = m_firstVideoTickMismatch;
     int         sessRhi     = m_sessionRhi;
     IUnknown*   sessSc      = m_sessionScIdentity.load(std::memory_order_acquire);
@@ -5456,7 +7435,8 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
     const uint64_t expFrames = ExpectedFrames();
     DXGI_FORMAT liveFmt = static_cast<DXGI_FORMAT>(m_liveFormat.load(std::memory_order_relaxed));
 
-    char numBuf[1664];
+    char numBuf[2048];
+    const double effTargetFps = static_cast<double>(fpsNumCopy) / static_cast<double>(fpsDenCopy);
     std::snprintf(
         numBuf, sizeof(numBuf),
         "\"ok\":%s,\"service_ok\":%s,\"capture_ready\":%s,\"recording\":%s,\"state\":\"%s\",\"session_id\":%llu,\"hooks_installed\":%s,\"pid\":%lu,"
@@ -5464,8 +7444,9 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         "\"swapchain_width\":%u,\"swapchain_height\":%u,\"swapchain_format\":\"%s\",\"swapchain_colorspace\":%d,"
         "\"output_width\":%u,\"output_height\":%u,\"output_pix_fmt\":\"%s\","
         "\"live_present_fps\":%.2f,\"capture_wall_fps\":%.2f,\"target_video_fps\":%.2f,"
+        "\"requested_video_fps\":%.6f,\"target_video_fps_num\":%u,\"target_video_fps_den\":%u,"
         "\"total_presents\":%llu,\"occluded_presents\":%llu,\"game_ticks\":%llu,"
-        "\"submitted_frames\":%llu,\"harvested_frames\":%llu,\"expected_frames\":%llu,\"encoded_frames\":%llu,\"dropped_frames\":%llu,\"ring_skips\":%llu,"
+        "\"submitted_frames\":%llu,\"harvested_frames\":%llu,\"accepted_frames\":%llu,\"expected_frames\":%llu,\"encoded_frames\":%llu,\"dropped_frames\":%llu,\"ring_skips\":%llu,"
         "\"present_hook_cost_us\":%llu,\"first_video_qpc_us\":%llu,"
         "\"telemetry_valid\":%s,\"black_frames\":%llu,\"frozen_frames\":%llu,"
         "\"luma_mean\":%.2f,\"motion_mad\":%.2f,\"peak_motion_mad\":%.2f,\"peak_motion_frame\":%llu,"
@@ -5486,12 +7467,14 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         DxgiFormatName(liveFmt),
         m_liveColorSpace.load(std::memory_order_relaxed),
         outWCopy, outHCopy, simd::PixFmtToFfmpegName(pixFmtCopy),
-        m_livePresentFps.load(std::memory_order_relaxed), avgThroughputFps, targetFps,
+        m_livePresentFps.load(std::memory_order_relaxed), avgThroughputFps, effTargetFps,
+        targetFps, static_cast<unsigned>(fpsNumCopy), static_cast<unsigned>(fpsDenCopy),
         static_cast<unsigned long long>(m_totalPresents.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(m_occludedPresents.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(m_gameTickSeq.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(m_submittedToRing.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(m_harvestedCount.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(m_acceptedFrames.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(expFrames),
         static_cast<unsigned long long>(encFrames),
         static_cast<unsigned long long>(m_droppedFrames.load(std::memory_order_relaxed) + pendingUnretriedDrops),
@@ -5579,6 +7562,98 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
     const int splitLastSt = (isActiveOrDraining && zcActive)
         ? (effRhi == 12 ? m_d3d12.GetSplitReconfigLastStatus() : m_d3d11.GetSplitReconfigLastStatus())
         : latchedSplitSt;
+    const uint64_t armedUs  = m_recordingArmedQpcUs.load(std::memory_order_acquire);
+    const uint64_t firstUs  = m_firstDeliveredQpcUs.load(std::memory_order_acquire);
+    const uint64_t secondUs = m_secondDeliveredQpcUs.load(std::memory_order_acquire);
+    const uint64_t lastDelUs = m_lastDeliveredQpcUs.load(std::memory_order_acquire);
+    const uint64_t stopUs   = m_stopEnterQpcUs.load(std::memory_order_acquire);
+    const uint64_t drainUs  = m_drainDoneQpcUs.load(std::memory_order_acquire);
+    const uint64_t verifyUs = m_verifyDoneQpcUs.load(std::memory_order_acquire);
+    const uint64_t delivUs  = m_deliveryDoneQpcUs.load(std::memory_order_acquire);
+    const double startupMs  = (sessStartUsCopy > 0 && armedUs >= sessStartUsCopy)
+        ? (static_cast<double>(armedUs - sessStartUsCopy) / 1000.0) : 0.0;
+    const double firstGapMs = (firstUs > 0 && secondUs >= firstUs)
+        ? (static_cast<double>(secondUs - firstUs) / 1000.0) : 0.0;
+    const double steadyFps  = (secondUs > 0 && lastDelUs > secondUs && expFrames > 2)
+        ? (static_cast<double>(expFrames - 2) / (static_cast<double>(lastDelUs - secondUs) / 1000000.0)) : 0.0;
+    const double drainMs    = (stopUs > 0 && drainUs >= stopUs)
+        ? (static_cast<double>(drainUs - stopUs) / 1000.0) : 0.0;
+    const double verifyMs   = (drainUs > 0 && verifyUs >= drainUs)
+        ? (static_cast<double>(verifyUs - drainUs) / 1000.0) : 0.0;
+    const double deliveryMs = (stopUs > 0 && delivUs >= stopUs)
+        ? (static_cast<double>(delivUs - stopUs) / 1000.0) : 0.0;
+    const uint64_t liveRingWaitSum = isActiveOrDraining
+        ? (effRhi == 12 ? m_d3d12.GetRingWaitTotalUs() : (effRhi == 11 ? m_d3d11.GetRingWaitTotalUs() : 0))
+        : latchedRingWaitSum;
+    const uint64_t liveRingWaitMax = isActiveOrDraining
+        ? (effRhi == 12 ? m_d3d12.GetRingWaitMaxUs() : (effRhi == 11 ? m_d3d11.GetRingWaitMaxUs() : 0))
+        : latchedRingWaitMax;
+    const uint32_t liveMuxHw = (isActiveOrDraining && zcActive)
+        ? (effRhi == 12 ? m_d3d12.GetZeroCopyMuxQueueHighWatermark() : m_d3d11.GetZeroCopyMuxQueueHighWatermark())
+        : latchedMuxHw;
+    const WindowSessionSnapshot winSnap = isActiveOrDraining
+        ? m_windowSession.GetSnapshot()
+        : (hasLatchedWin ? latchedWinSnap : m_windowSession.GetSnapshot());
+    const uint32_t effActualW = srcActualW ? srcActualW : liveW;
+    const uint32_t effActualH = srcActualH ? srcActualH : liveH;
+    oss << ",\"capabilities\":{\"source_size\":true,\"monitor_routing\":true,\"background_input_guard\":true,\"two_stage_startup\":true}";
+    oss << ",\"source\":{";
+    if (reqSrcW > 0 && reqSrcH > 0) {
+        oss << "\"requested\":[" << reqSrcW << "," << reqSrcH << "]";
+    } else {
+        oss << "\"requested\":null";
+    }
+    if (effActualW > 0 && effActualH > 0) {
+        oss << ",\"actual\":[" << effActualW << "," << effActualH << "]";
+    } else {
+        oss << ",\"actual\":null";
+    }
+    if (winSnap.clientW > 0 && winSnap.clientH > 0) {
+        oss << ",\"client\":[" << winSnap.clientW << "," << winSnap.clientH << "]";
+    } else {
+        oss << ",\"client\":null";
+    }
+    oss << ",\"phase\":\"" << JsonEscape(srcPhaseCopy) << "\""
+        << ",\"route\":\"" << JsonEscape(winSnap.route) << "\""
+        << ",\"monitor\":\"" << JsonEscape(winSnap.monitorId) << "\""
+        << ",\"requested_monitor\":\"" << JsonEscape(winSnap.requestedMonitorId) << "\""
+        << ",\"monitor_verified\":" << (winSnap.monitorVerified ? "true" : "false")
+        << ",\"monitor_matched\":" << (winSnap.monitorMatched ? "true" : "false")
+        << ",\"dpi\":" << winSnap.dpi
+        << ",\"used_popup_fallback\":" << (winSnap.usedPopupFallback ? "true" : "false")
+        << ",\"stable_presents\":" << srcStablePres
+        << ",\"resize_generation\":" << srcResizeGen
+        << ",\"size_overrides\":" << winSnap.sizeOverrides
+        << ",\"style_overrides\":" << winSnap.styleOverrides
+        << ",\"source_size_verified\":" << (srcVerified ? "true" : "false")
+        << ",\"first_source_width\":" << firstSrcW
+        << ",\"first_source_height\":" << firstSrcH
+        << ",\"last_source_width\":" << lastSrcW
+        << ",\"last_source_height\":" << lastSrcH
+        << ",\"source_size_mismatch_count\":" << srcMismatchCnt
+        << ",\"unexpected_scaling_count\":" << unexpScaleCnt
+        << ",\"first_mismatch_frame\":" << (hasFirstMm ? std::to_string(firstMmFrame) : "null")
+        << ",\"restore_pending\":" << (winSnap.restorePending ? "true" : "false")
+        << "}";
+    oss << ",\"background_input\":" << BackgroundInputGuard::Instance().BuildStatusJson();
+    oss << ",\"perf_diag\":{"
+        << "\"startup_ms\":" << startupMs
+        << ",\"first_frame_gap_ms\":" << firstGapMs
+        << ",\"first_10_max_gap_ms\":" << (static_cast<double>(m_first10MaxGapUs.load(std::memory_order_relaxed)) / 1000.0)
+        << ",\"first_10_max_gap_frame\":" << m_first10MaxGapFrame.load(std::memory_order_relaxed)
+        << ",\"steady_capture_fps\":" << steadyFps
+        << ",\"present_cpu_p50_us\":" << ComputePresentCostPercentileUs(50)
+        << ",\"present_cpu_p95_us\":" << ComputePresentCostPercentileUs(95)
+        << ",\"present_cpu_p99_us\":" << ComputePresentCostPercentileUs(99)
+        << ",\"ctrl_lock_wait_total_us\":" << m_ctrlLockWaitSumUs.load(std::memory_order_relaxed)
+        << ",\"ctrl_lock_wait_max_us\":" << m_ctrlLockWaitMaxUs.load(std::memory_order_relaxed)
+        << ",\"ring_wait_total_us\":" << liveRingWaitSum
+        << ",\"ring_wait_max_us\":" << liveRingWaitMax
+        << ",\"mux_queue_high_watermark\":" << liveMuxHw
+        << ",\"drain_ms\":" << drainMs
+        << ",\"verify_ms\":" << verifyMs
+        << ",\"delivery_ms\":" << deliveryMs
+        << "}";
     oss << ",\"present_hook_cost_avg_us\":" << subCostAvg
         << ",\"present_hook_cost_max_us\":" << m_submitCostMaxUs.load(std::memory_order_relaxed)
         << ",\"present_hook_cost_samples\":" << subCostSamples
@@ -5602,6 +7677,7 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
         << ",\"live_queue_proof_mode\":\"" << JsonEscape(liveQProof) << "\""
         << ",\"gpu_name\":\"" << JsonEscape(gpuName) << "\""
         << ",\"active_encoder\":\"" << JsonEscape(encCopy) << "\""
+        << ",\"encoder_fallback_reason\":\"" << JsonEscape(encFbCopy) << "\""
         << ",\"zerocopy_fallback_reason\":\"" << JsonEscape(zcFallback) << "\""
         << ",\"pacing_mode\":\"" << pacingModeStr << "\""
         << ",\"session_audio\":" << (sessionAud ? "true" : "false")
@@ -5653,6 +7729,13 @@ std::string CaptureManager::HandleJsonCommand(const std::string& jsonReq) {
             }
         }
         oss << ",\"gpu_capabilities\":" << CapabilitiesToJson(caps);
+    }
+    SystemMemorySnapshot sysMem{};
+    if (QuerySystemMemorySnapshot(sysMem) && sysMem.valid) {
+        oss << ",\"system_memory\":{\"avail_phys_mib\":" << (sysMem.availPhysBytes >> 20)
+            << ",\"total_phys_mib\":" << (sysMem.totalPhysBytes >> 20)
+            << ",\"avail_commit_mib\":" << (sysMem.availCommitBytes >> 20)
+            << ",\"total_commit_mib\":" << (sysMem.totalCommitBytes >> 20) << "}";
     }
     oss << "}";
     return oss.str();

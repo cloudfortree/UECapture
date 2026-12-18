@@ -216,6 +216,21 @@ BOOL SpawnPipeChildExplicitHandles(
     return ok;
 }
 
+DWORD ResolveShortProbeThreads() noexcept {
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    DWORD n = si.dwNumberOfProcessors;
+    if (n < 1u) n = 1u;
+    if (n > 8u) n = 8u;
+    return n;
+}
+
+bool IsUnsupportedThreadsOptionError(const std::string& out) noexcept {
+    return out.find("Unrecognized option") != std::string::npos ||
+           out.find("Option threads not found") != std::string::npos ||
+           out.find("Failed to set value") != std::string::npos;
+}
+
 } // namespace
 
 bool EncoderPipe::EnsureParentDirs(const std::wstring& path) {
@@ -225,64 +240,102 @@ bool EncoderPipe::EnsureParentDirs(const std::wstring& path) {
     return !ec;
 }
 
-bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstring& path, uint64_t expected) {
-    if (ffmpeg.empty() || expected == 0) return false;
+bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstring& path, uint64_t expected,
+                                     std::string* outFailureReason) {
+    auto setFail = [&](const std::string& r) {
+        if (outFailureReason && outFailureReason->empty()) *outFailureReason = r;
+    };
+    if (outFailureReason) outFailureReason->clear();
+    if (ffmpeg.empty() || expected == 0) {
+        setFail("verify_probe_failed");
+        return false;
+    }
     // For short clips (<= 90 frames), full frame decode verification completes in < 100 ms.
     if (expected <= 90) {
         const int frames = ProbeDecodedVideo(ffmpeg, path, &m_cancelled).frames;
-        return frames >= 0 && static_cast<uint64_t>(frames) == expected;
+        if (m_cancelled.load()) { setFail("verify_probe_cancelled"); return false; }
+        if (frames < 0) { setFail("verify_probe_failed"); return false; }
+        if (static_cast<uint64_t>(frames) != expected) { setFail("decoded_frame_count_mismatch"); return false; }
+        return true;
     }
 
-    // `UC-4`: On long 4K 10-bit HEVC/AV1 sessions (hundreds or thousands of frames), single-threaded `ffprobe -count_frames`
-    // software-decodes billions of pixels on CPU (~12–20s under game load), tripping `stop` timeouts after encoding is 100% done!
-    // Instead, demux the exact packet table (`-show_packets`, < 50 ms) AND multithread-decode the head frames plus the ENTIRE
-    // final GOP (`last_kf_idx .. EOF` with `-xerror -noaccurate_seek -copyts -enc_time_base demux`, zero `-frames:v` cap) so
-    // any corrupt/truncated final packet or low-FPS/B-frame tail defect is caught deterministically without decoding prior GOPs.
+    // `UC-4`: On long 4K 10-bit HEVC/AV1 sessions, stream the packet table (`-show_packets`) line-by-line
+    // with O(3 GOPs) memory (no fixed 64 MiB stdout cap), AND multithread-decode the head frames plus the
+    // final GOP (`last_kf_idx .. EOF`) so any corrupt/truncated tail packet is caught without OOMing.
     const std::wstring probe = (std::filesystem::path(ffmpeg).parent_path() / L"ffprobe.exe").wstring();
-    auto runHiddenTool = [&](const std::wstring& exe, const std::wstring& args, std::string* outStdout, DWORD timeoutMs) -> bool {
+    auto runHiddenToolStream = [&](const std::wstring& exe, const std::wstring& args, DWORD timeoutMs,
+                                   auto&& onLine, bool& outCallbackRejected,
+                                   const char* nonZeroExitReason = "verify_probe_failed") -> bool {
+        outCallbackRejected = false;
         SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
         HANDLE rPipe = nullptr, wPipe = nullptr;
-        if (!CreatePipe(&rPipe, &wPipe, &sa, 65536)) return false;
+        if (!CreatePipe(&rPipe, &wPipe, &sa, 65536)) { setFail("verify_probe_failed"); return false; }
         SetHandleInformation(rPipe, HANDLE_FLAG_INHERIT, 0);
         PROCESS_INFORMATION child{};
         const bool spawned = SpawnPipeChildExplicitHandles(exe, args, nullptr, wPipe, 0, child) != FALSE;
         CloseHandle(wPipe);
         if (!spawned) {
             CloseHandle(rPipe);
+            setFail("verify_probe_failed");
             return false;
         }
         CloseHandle(child.hThread);
-        constexpr size_t kMaxCaptureBytes = 64u * 1024u * 1024u;
+        static constexpr size_t kMaxLineBytes = 1024u * 1024u;
         const ULONGLONG deadline = GetTickCount64() + timeoutMs;
         bool clean = true;
-        char buf[4096];
+        bool timedOut = false;
+        bool overflowed = false;
+        std::string lineBuf;
+        lineBuf.reserve(256);
+        auto feedBytes = [&](const char* data, DWORD len) {
+            for (DWORD i = 0; i < len && clean; ++i) {
+                const char ch = data[i];
+                if (ch == '\n') {
+                    if (!lineBuf.empty() && lineBuf.back() == '\r') lineBuf.pop_back();
+                    if (!onLine(lineBuf)) {
+                        clean = false;
+                        outCallbackRejected = true;
+                    }
+                    lineBuf.clear();
+                } else if (lineBuf.size() < kMaxLineBytes) {
+                    lineBuf.push_back(ch);
+                } else {
+                    clean = false;
+                    overflowed = true;
+                }
+            }
+        };
+        char buf[8192];
         for (;;) {
             const DWORD st = WaitForSingleObject(child.hProcess, 5);
             DWORD avail = 0, got = 0;
             while (PeekNamedPipe(rPipe, nullptr, 0, nullptr, &avail, nullptr) && avail &&
                    ReadFile(rPipe, buf, std::min<DWORD>(avail, sizeof(buf)), &got, nullptr) && got) {
-                if (outStdout) {
-                    if (outStdout->size() + got <= kMaxCaptureBytes) {
-                        outStdout->append(buf, got);
-                    } else {
-                        clean = false;
-                    }
-                }
+                if (clean) feedBytes(buf, got);
+            }
+            if (!clean) {
+                TerminateProcess(child.hProcess, 1);
+                WaitForSingleObject(child.hProcess, 1000);
+                break;
             }
             if (st == WAIT_OBJECT_0) {
                 while (ReadFile(rPipe, buf, sizeof(buf), &got, nullptr) && got) {
-                    if (outStdout) {
-                        if (outStdout->size() + got <= kMaxCaptureBytes) {
-                            outStdout->append(buf, got);
-                        } else {
-                            clean = false;
-                        }
+                    if (clean) feedBytes(buf, got);
+                }
+                if (clean && !lineBuf.empty()) {
+                    if (lineBuf.back() == '\r') lineBuf.pop_back();
+                    if (!onLine(lineBuf)) {
+                        clean = false;
+                        outCallbackRejected = true;
                     }
+                    lineBuf.clear();
                 }
                 break;
             }
             if (st != WAIT_TIMEOUT || m_cancelled.load() || GetTickCount64() >= deadline) {
+                if (GetTickCount64() >= deadline && !m_cancelled.load()) timedOut = true;
                 TerminateProcess(child.hProcess, 1);
+                WaitForSingleObject(child.hProcess, 1000);
                 clean = false;
                 break;
             }
@@ -291,7 +344,27 @@ bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstr
         GetExitCodeProcess(child.hProcess, &code);
         CloseHandle(child.hProcess);
         CloseHandle(rPipe);
+        if (m_cancelled.load()) setFail("verify_probe_cancelled");
+        else if (overflowed) setFail("verify_probe_overflow");
+        else if (timedOut) setFail("verify_probe_timeout");
+        else if (!outCallbackRejected && (!clean || code != 0)) setFail(nonZeroExitReason);
         return clean && code == 0;
+    };
+    auto runHiddenTool = [&](const std::wstring& exe, const std::wstring& args, std::string* outStdout, DWORD timeoutMs,
+                             const char* nonZeroExitReason = "verify_probe_failed") -> bool {
+        static constexpr size_t kMaxCaptureBytes = 64u * 1024u * 1024u;
+        bool cbRej = false;
+        const bool ok = runHiddenToolStream(exe, args, timeoutMs, [&](const std::string& line) -> bool {
+            if (!outStdout) return true;
+            if (outStdout->size() + line.size() + 1 > kMaxCaptureBytes) {
+                setFail("verify_probe_overflow");
+                return false;
+            }
+            outStdout->append(line);
+            outStdout->push_back('\n');
+            return true;
+        }, cbRej, nonZeroExitReason);
+        return ok;
     };
 
     auto parseFramemd5 = [](const std::string& raw, int64_t defTbNum, int64_t defTbDen, bool allowMidSeekMmco,
@@ -351,28 +424,27 @@ bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstr
         return true;
     };
 
-    std::string pktOut;
-    const std::wstring pktArgs = QuoteArgW(probe) +
-        L" -v error -select_streams v:0 -show_packets -show_entries stream=time_base,nb_frames:packet=pts,flags -of compact " +
-        QuoteArgW(path);
-    if (!runHiddenTool(probe, pktArgs, &pktOut, 20000)) return false;
-
     struct PktMeta {
         int64_t pts = 0;
         bool hasPts = false;
     };
-    std::vector<PktMeta> pkts;
-    pkts.reserve(static_cast<size_t>(std::min<uint64_t>(expected, 65536u)));
-    std::vector<size_t> kfIndices;
+    uint64_t pktCount = 0;
+    uint64_t windowBaseIdx = 0;
+    std::vector<PktMeta> windowPkts;
+    windowPkts.reserve(static_cast<size_t>(std::min<uint64_t>(expected, 4096u)));
+    std::vector<uint64_t> kfIndices; // Retain at most the last 3 keyframe indices (O(3 GOPs) memory).
     int64_t maxAllPts = 0;
     bool hasAnyPts = false;
     int64_t tbNum = 0, tbDen = 0;
     int64_t hdrFrames = -1;
 
-    std::istringstream iss(pktOut);
-    for (std::string line; std::getline(iss, line);) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
+    const std::wstring pktArgs = QuoteArgW(probe) +
+        L" -v error -select_streams v:0 -show_packets -show_entries stream=time_base,nb_frames:packet=pts,flags -of compact " +
+        QuoteArgW(path);
+    const DWORD pktTimeoutMs = static_cast<DWORD>(std::clamp<uint64_t>(20000ull + (expected / 25000ull) * 1000ull, 20000ull, 300000ull));
+    bool pktCbRej = false;
+    const bool pktProbeOk = runHiddenToolStream(probe, pktArgs, pktTimeoutMs, [&](const std::string& line) -> bool {
+        if (line.empty()) return true;
         if (line.starts_with("packet|")) {
             PktMeta pm{};
             bool isKf = false;
@@ -393,13 +465,32 @@ bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstr
                 }
                 pos = next + 1;
             }
-            if (isKf) kfIndices.push_back(pkts.size());
+            if (isKf) {
+                kfIndices.push_back(pktCount);
+                if (kfIndices.size() > 3u) {
+                    kfIndices.erase(kfIndices.begin());
+                    const uint64_t newBase = kfIndices.front();
+                    if (newBase > windowBaseIdx) {
+                        const size_t drop = static_cast<size_t>(std::min<uint64_t>(newBase - windowBaseIdx, windowPkts.size()));
+                        windowPkts.erase(windowPkts.begin(), windowPkts.begin() + static_cast<ptrdiff_t>(drop));
+                        windowBaseIdx += drop;
+                    }
+                }
+            }
             if (pm.hasPts) {
                 if (!hasAnyPts || pm.pts > maxAllPts) maxAllPts = pm.pts;
                 hasAnyPts = true;
             }
-            pkts.push_back(pm);
-        } else if (line.starts_with("stream|")) {
+            constexpr size_t kMaxWindowPkts = 262144u;
+            if (windowPkts.size() >= kMaxWindowPkts) {
+                setFail("verify_probe_overflow");
+                return false;
+            }
+            windowPkts.push_back(pm);
+            ++pktCount;
+            return true;
+        }
+        if (line.starts_with("stream|")) {
             size_t pos = 7;
             while (pos < line.size()) {
                 size_t next = line.find('|', pos);
@@ -423,16 +514,18 @@ bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstr
                 }
                 pos = next + 1;
             }
-        } else {
-            return false;
+            return true;
         }
-    }
+        setFail("verify_probe_failed");
+        return false;
+    }, pktCbRej);
+    if (!pktProbeOk) return false;
 
-    if (pkts.size() != expected) return false;
-    if (hdrFrames > 0 && static_cast<uint64_t>(hdrFrames) != expected) return false;
-    if (tbNum <= 0 || tbDen <= 0) return false;
+    if (pktCount != expected) { setFail("decoded_frame_count_mismatch"); return false; }
+    if (hdrFrames > 0 && static_cast<uint64_t>(hdrFrames) != expected) { setFail("decoded_frame_count_mismatch"); return false; }
+    if (tbNum <= 0 || tbDen <= 0) { setFail("verify_probe_failed"); return false; }
 
-    const size_t lastKfIdx = kfIndices.empty() ? 0 : kfIndices.back();
+    const uint64_t lastKfIdx = kfIndices.empty() ? 0ull : kfIndices.back();
     if (lastKfIdx > 0) {
         std::string headOut;
         const std::wstring headArgs = QuoteArgW(ffmpeg) +
@@ -441,35 +534,37 @@ bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstr
         std::vector<int64_t> headPts;
         int64_t hNum = 0, hDen = 0;
         bool hMmco = false;
-        if (!runHiddenTool(ffmpeg, headArgs, &headOut, 15000) ||
+        if (!runHiddenTool(ffmpeg, headArgs, &headOut, 15000, "verify_decode_failed") ||
             !parseFramemd5(headOut, tbNum, tbDen, false, &headPts, &hNum, &hDen, &hMmco) ||
             headPts.size() < 2) {
+            setFail("verify_decode_failed");
             return false;
         }
     }
 
-    // Build candidate seek keyframes: try `lastKfIdx` first (fast 1-GOP path for closed-GOP streams); if Open-GOP
-    // leading RASL/MMCO B-pictures at `lastKfIdx` need warm reference frames from the prior GOP, step back one GOP
-    // (`kfIndices[-2]`, then `kfIndices[-3]` / `0`) while rejecting any hard decode error immediately!
-    std::vector<size_t> candidateKfs;
+    // Build candidate seek keyframes from retained trailing GOPs (plus 0 when the full window is still retained).
+    std::vector<uint64_t> candidateKfs;
     candidateKfs.push_back(lastKfIdx);
     if (lastKfIdx > 0) {
-        const size_t prevKf = (kfIndices.size() >= 2) ? kfIndices[kfIndices.size() - 2] : 0;
-        if (prevKf != lastKfIdx) candidateKfs.push_back(prevKf);
-        if (prevKf > 0) {
-            const size_t prev2Kf = (kfIndices.size() >= 3) ? kfIndices[kfIndices.size() - 3] : 0;
-            if (prev2Kf != prevKf) candidateKfs.push_back(prev2Kf);
+        if (kfIndices.size() >= 2 && kfIndices[kfIndices.size() - 2] != lastKfIdx) {
+            candidateKfs.push_back(kfIndices[kfIndices.size() - 2]);
         }
-        if (candidateKfs.back() != 0) candidateKfs.push_back(0);
+        if (kfIndices.size() >= 3 && kfIndices[kfIndices.size() - 3] != candidateKfs.back()) {
+            candidateKfs.push_back(kfIndices[kfIndices.size() - 3]);
+        }
+        if (windowBaseIdx == 0 && candidateKfs.back() != 0) candidateKfs.push_back(0);
     }
 
     for (size_t attempt = 0; attempt < candidateKfs.size(); ++attempt) {
-        const size_t startKfIdx = candidateKfs[attempt];
+        const uint64_t startKfIdx = candidateKfs[attempt];
+        if (startKfIdx < windowBaseIdx) { setFail("verify_decode_failed"); return false; }
         bool hasSeekPts = false;
         int64_t minSeekPts = 0;
-        for (size_t i = startKfIdx; i < pkts.size(); ++i) {
-            if (pkts[i].hasPts) {
-                if (!hasSeekPts || pkts[i].pts < minSeekPts) minSeekPts = pkts[i].pts;
+#pragma loop(no_vector)
+        for (uint64_t i = startKfIdx; i < pktCount; ++i) {
+            const PktMeta& pm = windowPkts[static_cast<size_t>(i - windowBaseIdx)];
+            if (pm.hasPts) {
+                if (!hasSeekPts || pm.pts < minSeekPts) minSeekPts = pm.pts;
                 hasSeekPts = true;
             }
         }
@@ -497,8 +592,9 @@ bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstr
         std::vector<int64_t> decPts;
         int64_t outTbNum = 0, outTbDen = 0;
         bool sawMmco = false;
-        if (!runHiddenTool(ffmpeg, tailArgs, &tailOut, 30000) ||
+        if (!runHiddenTool(ffmpeg, tailArgs, &tailOut, 30000, "verify_decode_failed") ||
             !parseFramemd5(tailOut, tbNum, tbDen, startKfIdx > 0, &decPts, &outTbNum, &outTbDen, &sawMmco)) {
+            setFail("verify_decode_failed");
             return false; // Hard decode failure or non-MMCO bitstream diagnostic -> reject immediately!
         }
 
@@ -508,9 +604,10 @@ bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstr
             continue;
         }
 
-        const size_t reqStart = (startKfIdx == 0) ? 0 : lastKfIdx;
-        if (decPts.size() < (pkts.size() - reqStart)) {
+        const uint64_t reqStart = (startKfIdx == 0) ? 0ull : lastKfIdx;
+        if (decPts.size() < static_cast<size_t>(pktCount - reqStart)) {
             if (attempt + 1 < candidateKfs.size()) continue;
+            setFail("decoded_frame_count_mismatch");
             return false;
         }
 
@@ -533,10 +630,11 @@ bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstr
                 std::sort(decScaled.begin(), decScaled.end());
 
                 std::vector<long double> reqScaled;
-                reqScaled.reserve(pkts.size() - reqStart);
+                reqScaled.reserve(static_cast<size_t>(pktCount - reqStart));
                 const long double reqScale = static_cast<long double>(tbNum) * static_cast<long double>(outTbDen);
-                for (size_t i = reqStart; i < pkts.size(); ++i) {
-                    if (pkts[i].hasPts) reqScaled.push_back(static_cast<long double>(pkts[i].pts) * reqScale);
+                for (uint64_t i = reqStart; i < pktCount; ++i) {
+                    const PktMeta& pm = windowPkts[static_cast<size_t>(i - windowBaseIdx)];
+                    if (pm.hasPts) reqScaled.push_back(static_cast<long double>(pm.pts) * reqScale);
                 }
                 std::sort(reqScaled.begin(), reqScaled.end());
 
@@ -555,9 +653,11 @@ bool EncoderPipe::VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstr
             return true;
         }
         if (attempt + 1 >= candidateKfs.size()) {
+            setFail("decoded_frame_count_mismatch");
             return false;
         }
     }
+    setFail("decoded_frame_count_mismatch");
     return false;
 }
 
@@ -565,38 +665,58 @@ DecodedVideoInfo EncoderPipe::ProbeDecodedVideo(const std::wstring& ffmpeg, cons
                                                const std::atomic<bool>* cancel) {
     if (ffmpeg.empty()) return {};
     const std::wstring probe = (std::filesystem::path(ffmpeg).parent_path() / L"ffprobe.exe").wstring();
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE read = nullptr, write = nullptr;
-    if (!CreatePipe(&read, &write, &sa, 4096)) return {};
-    SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
-    PROCESS_INFORMATION child{};
-    const auto args = QuoteArgW(probe) + L" -v error -select_streams v:0 -count_frames "
-        L"-show_entries stream=nb_read_frames,color_space,color_transfer,color_primaries,duration -of default=nw=1 " + QuoteArgW(path);
-    bool ok = SpawnPipeChildExplicitHandles(probe, args, nullptr, write, 0, child) != FALSE;
-    CloseHandle(write);
-    if (!ok) { CloseHandle(read); return {}; }
-    CloseHandle(child.hThread);
+    const DWORD probeThreads = ResolveShortProbeThreads();
+
+    auto runProbe = [&](bool useThreads, std::string& outText, DWORD& outCode) -> bool {
+        outText.clear();
+        outCode = 1;
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE read = nullptr, write = nullptr;
+        if (!CreatePipe(&read, &write, &sa, 4096)) return false;
+        SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+        PROCESS_INFORMATION child{};
+        std::wstring args = QuoteArgW(probe) + L" -v error -select_streams v:0 ";
+        if (useThreads && probeThreads > 1u) {
+            args += L"-threads " + std::to_wstring(probeThreads) + L" ";
+        }
+        args += L"-count_frames "
+                L"-show_entries stream=nb_read_frames,color_space,color_transfer,color_primaries,duration "
+                L"-of default=nw=1 " + QuoteArgW(path);
+        bool ok = SpawnPipeChildExplicitHandles(probe, args, nullptr, write, 0, child) != FALSE;
+        CloseHandle(write);
+        if (!ok) {
+            CloseHandle(read);
+            return false;
+        }
+        CloseHandle(child.hThread);
+        const auto deadline = GetTickCount64() + 900000;
+        for (;;) {
+            const DWORD state = WaitForSingleObject(child.hProcess, 20);
+            DWORD available = 0, count = 0;
+            char buf[512];
+            while (PeekNamedPipe(read, nullptr, 0, nullptr, &available, nullptr) && available &&
+                   ReadFile(read, buf, std::min<DWORD>(available, sizeof(buf)), &count, nullptr) && count) {
+                if (outText.size() < 4096) outText.append(buf, count);
+            }
+            if (state == WAIT_OBJECT_0) break;
+            if (state != WAIT_TIMEOUT || (cancel && cancel->load()) || GetTickCount64() >= deadline) {
+                TerminateProcess(child.hProcess, 1);
+                ok = false;
+                break;
+            }
+        }
+        GetExitCodeProcess(child.hProcess, &outCode);
+        CloseHandle(child.hProcess);
+        CloseHandle(read);
+        return ok;
+    };
+
     std::string output;
-    const auto deadline = GetTickCount64() + 900000;
-    for (;;) {
-        const DWORD state = WaitForSingleObject(child.hProcess, 20);
-        DWORD available = 0, count = 0;
-        char buf[512];
-        while (PeekNamedPipe(read, nullptr, 0, nullptr, &available, nullptr) && available &&
-               ReadFile(read, buf, std::min<DWORD>(available, sizeof(buf)), &count, nullptr) && count) {
-            if (output.size() < 4096) output.append(buf, count);
-        }
-        if (state == WAIT_OBJECT_0) break;
-        if (state != WAIT_TIMEOUT || (cancel && cancel->load()) || GetTickCount64() >= deadline) {
-            TerminateProcess(child.hProcess, 1);
-            ok = false;
-            break;
-        }
-    }
     DWORD code = 1;
-    GetExitCodeProcess(child.hProcess, &code);
-    CloseHandle(child.hProcess);
-    CloseHandle(read);
+    bool ok = runProbe(probeThreads > 1u, output, code);
+    if (ok && code != 0 && probeThreads > 1u && !(cancel && cancel->load()) && IsUnsupportedThreadsOptionError(output)) {
+        ok = runProbe(false, output, code);
+    }
     if (!ok || code != 0) return {};
     DecodedVideoInfo info;
     std::istringstream fields(output);
@@ -617,6 +737,10 @@ DecodedVideoInfo EncoderPipe::ProbeDecodedVideo(const std::wstring& ffmpeg, cons
 
 EncoderPipe::~EncoderPipe() {
     Stop(3000);
+    if (m_writeOvEvt) {
+        CloseHandle(m_writeOvEvt);
+        m_writeOvEvt = nullptr;
+    }
 }
 
 std::wstring EncoderPipe::ResolveTrustedFfmpegExecutable(const std::wstring& hintPath, const std::wstring& modRoot) {
@@ -640,11 +764,16 @@ std::wstring EncoderPipe::ResolveTrustedFfmpegExecutable(const std::wstring& hin
         if (!c.empty()) return c;
     }
 
+    wchar_t progFiles[MAX_PATH]{};
+    const DWORD pfLen = GetEnvironmentVariableW(L"ProgramFiles", progFiles, MAX_PATH);
+    if (pfLen > 0 && pfLen < MAX_PATH) {
+        std::wstring c = CanonicalizeLocalFfmpegPath(std::wstring(progFiles) + L"\\ffmpeg\\bin\\ffmpeg.exe");
+        if (!c.empty()) return c;
+    }
+
     const wchar_t* commonLocations[] = {
-        L"D:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
         L"C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
         L"C:\\ffmpeg\\bin\\ffmpeg.exe",
-        L"D:\\ffmpeg\\bin\\ffmpeg.exe",
         L"C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe",
     };
     for (const wchar_t* loc : commonLocations) {
@@ -846,15 +975,17 @@ std::vector<EncoderCandidate> EncoderPipe::BuildCascade(const EncoderConfig& cfg
         return c;
     };
 
+    const bool over4kEdge = (cfg.width > 4096u || cfg.height > 4096u);
     auto makeCpu = [&]() {
         EncoderCandidate c;
-        c.name = "libx264";
+        const bool useLibx265 = (cfg.encoder == "libx265") || (over4kEdge && resolvedCodec != "h264" && cfg.encoder != "libx264");
+        c.name = useLibx265 ? "libx265" : "libx264";
         c.vendorTag = "cpu";
         c.supports10BitDirect = true;
         std::string vf = isSemiPlanar
             ? (is10BitInput ? "format=yuv420p10le" : "format=yuv420p")
             : ("scale=out_color_matrix=" + outMatrix + ":out_range=tv,format=" + (is10BitInput ? "yuv420p10le" : "yuv420p"));
-        c.args = { "-vf", vf, "-c:v", "libx264", "-preset", "superfast", "-crf", qpStr, "-g", gopStr };
+        c.args = { "-vf", vf, "-c:v", c.name, "-preset", useLibx265 ? "ultrafast" : "superfast", "-crf", qpStr, "-g", gopStr };
         return c;
     };
     (void)d11Ord;
@@ -864,12 +995,15 @@ std::vector<EncoderCandidate> EncoderPipe::BuildCascade(const EncoderConfig& cfg
     const std::string qsvName = (resolvedCodec == "h264") ? "h264_qsv"   : (resolvedCodec == "av1" ? "av1_qsv"   : "hevc_qsv");
     const std::string mfName  = (resolvedCodec == "h264") ? "h264_mf"    : (resolvedCodec == "av1" ? "av1_mf"    : "hevc_mf");
 
-    if (cfg.encoder == "nvenc" || cfg.encoder == "h264_nvenc" || cfg.encoder == "hevc_nvenc" || cfg.encoder == "av1_nvenc") {
-        std::string exact = (cfg.encoder == "nvenc") ? nvName : cfg.encoder;
+    if (cfg.encoder == "nvenc" || cfg.encoder == "zerocopy" || cfg.encoder == "h264_nvenc" || cfg.encoder == "hevc_nvenc" || cfg.encoder == "av1_nvenc") {
+        std::string exact = (cfg.encoder == "nvenc" || cfg.encoder == "zerocopy") ? nvName : cfg.encoder;
+        if (over4kEdge && exact == "h264_nvenc") {
+            return list; // Fail explicitly instead of silently falling back to libx264 on explicit >4096 H.264 NVENC request.
+        }
         list.push_back(makeNvenc(exact, false));
         if (!cfg.lowVram) list.push_back(makeNvenc(exact, true));
         if (exact == "av1_nvenc") list.push_back(makeNvenc("hevc_nvenc", true));
-        list.push_back(makeCpu());
+        if (!over4kEdge || resolvedCodec != "h264") list.push_back(makeCpu());
         return list;
     }
     if (cfg.encoder == "amf" || cfg.encoder == "h264_amf" || cfg.encoder == "hevc_amf" || cfg.encoder == "av1_amf") {
@@ -887,12 +1021,27 @@ std::vector<EncoderCandidate> EncoderPipe::BuildCascade(const EncoderConfig& cfg
         list.push_back(makeCpu());
         return list;
     }
-    if (cfg.encoder == "software" || cfg.encoder == "cpu" || cfg.encoder == "libx264") {
+    if (cfg.encoder == "mf" || cfg.encoder == "h264_mf" || cfg.encoder == "hevc_mf" || cfg.encoder == "av1_mf") {
+        std::string exact = (cfg.encoder == "mf") ? mfName : cfg.encoder;
+        list.push_back(makeMf(exact));
+        if (exact == "av1_mf") list.push_back(makeMf("hevc_mf"));
+        // F-P2-12: On 10-bit input, do NOT silently skip explicit MF straight into 10-bit CPU!
+        // Let the 10-bit attempt fail cleanly so CaptureManager repacks to 8-bit NV12 and actually tries hardware MF first.
+        if (!is10BitInput) {
+            list.push_back(makeCpu());
+        }
+        return list;
+    }
+    if (cfg.encoder == "software" || cfg.encoder == "cpu" || cfg.encoder == "libx264" || cfg.encoder == "libx265") {
         list.push_back(makeCpu());
         return list;
     }
+    if (!cfg.encoder.empty() && cfg.encoder != "auto") {
+        return list; // Reject unknown explicit encoder names instead of silently falling into auto cascade.
+    }
 
     auto pushNvidiaAll = [&]() {
+        if (over4kEdge && nvName == "h264_nvenc") return;
         list.push_back(makeNvenc(nvName, false));
         if (!cfg.lowVram) list.push_back(makeNvenc(nvName, true));
         if (resolvedCodec == "av1") {
@@ -927,10 +1076,29 @@ std::vector<EncoderCandidate> EncoderPipe::BuildCascade(const EncoderConfig& cfg
         pushIntelAll();
     }
 
-    list.push_back(makeMf(mfName));
+    if (!(over4kEdge && resolvedCodec == "h264" && cfg.adapterVendorId == 0x10DE)) {
+        list.push_back(makeMf(mfName));
+    }
     if (resolvedCodec == "av1") list.push_back(makeMf("hevc_mf"));
-    list.push_back(makeCpu());
+    if (!(over4kEdge && resolvedCodec == "h264" && cfg.adapterVendorId == 0x10DE)) {
+        list.push_back(makeCpu());
+    }
     return list;
+}
+
+bool EncoderPipe::IsKnownEncoderName(const std::string& encoderName) {
+    if (encoderName.empty() || encoderName == "auto" || encoderName == "zerocopy") return true;
+    static const char* kKnown[] = {
+        "nvenc", "h264_nvenc", "hevc_nvenc", "av1_nvenc",
+        "amf", "h264_amf", "hevc_amf", "av1_amf",
+        "qsv", "h264_qsv", "hevc_qsv", "av1_qsv",
+        "mf", "h264_mf", "hevc_mf", "av1_mf",
+        "software", "cpu", "libx264", "libx265",
+    };
+    for (const char* k : kKnown) {
+        if (encoderName == k) return true;
+    }
+    return false;
 }
 
 bool EncoderPipe::MicroProbeCandidate(
@@ -942,8 +1110,13 @@ bool EncoderPipe::MicroProbeCandidate(
     LUID                    adapterLuid,
     std::string&            outProbeErr, const std::atomic<bool>* cancelled, ULONGLONG handshakeDeadline)
 {
+    struct ProbeCacheEntry {
+        std::string key;
+        bool        ok = false;
+        ULONGLONG   expireAtMs = 0; // UINT64_MAX = permanent
+    };
     static SRWLOCK s_cacheLock = SRWLOCK_INIT;
-    static std::vector<std::pair<std::string, bool>> s_probeCache;
+    static std::vector<ProbeCacheEntry> s_probeCache;
 
     // Probe at actual target dimensions (clamped to >=256x256 if smaller) or exact `(width, height)` key (`Perf #2`)!
     const uint32_t pw = width & ~1u;
@@ -962,12 +1135,16 @@ bool EncoderPipe::MicroProbeCandidate(
     if (cand.qsvChildDevice) cacheKey += "|qsv_child";
     for (const auto& a : cand.args) cacheKey += "|" + a;
 
+    const ULONGLONG nowLookup = GetTickCount64();
     AcquireSRWLockShared(&s_cacheLock);
-    for (const auto& kv : s_probeCache) {
-        if (kv.first == cacheKey) {
-            bool cachedOk = kv.second;
-            ReleaseSRWLockShared(&s_cacheLock);
-            return cachedOk;
+    for (const auto& entry : s_probeCache) {
+        if (entry.key == cacheKey) {
+            if (entry.expireAtMs == UINT64_MAX || nowLookup < entry.expireAtMs) {
+                const bool cachedOk = entry.ok;
+                ReleaseSRWLockShared(&s_cacheLock);
+                return cachedOk;
+            }
+            break;
         }
     }
     ReleaseSRWLockShared(&s_cacheLock);
@@ -1005,33 +1182,109 @@ bool EncoderPipe::MicroProbeCandidate(
 
     CloseHandle(inWr);
     const auto deadline = std::min(GetTickCount64() + 5000, handshakeDeadline ? handshakeDeadline : UINT64_MAX);
-    DWORD waitRes;
-    do {
-        waitRes = WaitForSingleObject(pi.hProcess, 25);
-    } while (waitRes == WAIT_TIMEOUT && GetTickCount64() < deadline && !(cancelled && cancelled->load()));
+    DWORD waitRes = WAIT_TIMEOUT;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        const DWORD stepMs = (now < deadline) ? static_cast<DWORD>(std::min<ULONGLONG>(25u, deadline - now)) : 0u;
+        waitRes = WaitForSingleObject(pi.hProcess, stepMs);
+        if (waitRes != WAIT_TIMEOUT || GetTickCount64() >= deadline || (cancelled && cancelled->load())) break;
+    }
     if (waitRes != WAIT_OBJECT_0) {
         TerminateProcess(pi.hProcess, 1);
-        WaitForSingleObject(pi.hProcess, 1000);
+        DWORD termWait = 1000u;
+        if (handshakeDeadline) {
+            const ULONGLONG now = GetTickCount64();
+            termWait = (now < handshakeDeadline)
+                ? static_cast<DWORD>(std::min<ULONGLONG>(1000u, handshakeDeadline - now))
+                : 0u;
+        }
+        WaitForSingleObject(pi.hProcess, termWait);
     }
     DWORD exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
 
-    char errBuf[1024]{};
-    DWORD errRead = 0;
-    PeekNamedPipe(errRd, nullptr, 0, nullptr, &errRead, nullptr);
-    if (errRead > 0) {
-        ReadFile(errRd, errBuf, std::min<DWORD>(errRead, static_cast<DWORD>(sizeof(errBuf) - 1)), &errRead, nullptr);
+    outProbeErr.clear();
+    char errBuf[4096];
+    constexpr size_t kMaxProbeErrBytes = 8192u;
+    while (outProbeErr.size() < kMaxProbeErrBytes) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(errRd, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+        const DWORD toRead = static_cast<DWORD>(std::min<size_t>(
+            std::min<size_t>(avail, sizeof(errBuf)),
+            kMaxProbeErrBytes - outProbeErr.size()));
+        DWORD got = 0;
+        if (!ReadFile(errRd, errBuf, toRead, &got, nullptr) || got == 0) break;
+        outProbeErr.append(errBuf, got);
     }
-    outProbeErr.assign(errBuf, errRead);
 
     CloseHandle(errRd);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
     const bool probeOk = (waitRes == WAIT_OBJECT_0 && exitCode == 0);
-    AcquireSRWLockExclusive(&s_cacheLock);
-    if (waitRes == WAIT_OBJECT_0) s_probeCache.emplace_back(cacheKey, probeOk);
-    ReleaseSRWLockExclusive(&s_cacheLock);
+    auto toLowerAscii = [](const std::string& raw) -> std::string {
+        std::string lo = raw;
+        for (char& c : lo) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        }
+        return lo;
+    };
+    auto isTransientProbeErr = [&](const std::string& lo) -> bool {
+        if (lo.empty()) return true;
+        static const char* kTransient[] = {
+            "out of memory", "out_of_memory", "e_outofmemory", "enomem",
+            "cannot allocate", "memory allocation", "out of video memory",
+            "commit", "too many", "concurrent", "maximum number of",
+            "busy", "temporarily", "try again", "device lost", "device removed",
+            "insufficient", "incompatible_client_key"
+        };
+        for (const char* pat : kTransient) {
+            if (lo.find(pat) != std::string::npos) return true;
+        }
+        return false;
+    };
+    auto isPermanentUnsupportedErr = [&](const std::string& lo) -> bool {
+        static const char* kPermanent[] = {
+            "unknown encoder", "not found", "no capable devices",
+            "no nvenc capable devices", "does not support", "not supported",
+            "unsupported", "invalid pix_fmt", "incompatible pixel format",
+            "cannot load nvcuda", "nvenc_old", "function not implemented",
+            "option not found", "unrecognized option"
+        };
+        for (const char* pat : kPermanent) {
+            if (lo.find(pat) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    const bool cancelledNow = (cancelled && cancelled->load());
+    ULONGLONG cacheExpireAt = 0;
+    if (waitRes == WAIT_OBJECT_0 && !cancelledNow) {
+        if (probeOk) {
+            cacheExpireAt = UINT64_MAX;
+        } else {
+            const std::string errLower = toLowerAscii(outProbeErr);
+            if (!isTransientProbeErr(errLower)) {
+                cacheExpireAt = isPermanentUnsupportedErr(errLower)
+                    ? UINT64_MAX
+                    : (GetTickCount64() + 15000u); // Short 15s TTL for unclassified negative probes
+            }
+        }
+    }
+    if (cacheExpireAt != 0) {
+        AcquireSRWLockExclusive(&s_cacheLock);
+        bool found = false;
+        for (auto& entry : s_probeCache) {
+            if (entry.key == cacheKey) {
+                entry.ok = probeOk;
+                entry.expireAtMs = cacheExpireAt;
+                found = true;
+                break;
+            }
+        }
+        if (!found) s_probeCache.push_back(ProbeCacheEntry{ cacheKey, probeOk, cacheExpireAt });
+        ReleaseSRWLockExclusive(&s_cacheLock);
+    }
     return probeOk;
 }
 
@@ -1079,15 +1332,18 @@ DWORD WINAPI EncoderPipe::StderrReaderProc(LPVOID param) {
 
 bool EncoderPipe::WritePipeAll(const void* data, size_t len, std::string& outError, ULONGLONG deadline) {
     const auto* bytes = static_cast<const uint8_t*>(data);
-    OVERLAPPED io{};
-    io.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!io.hEvent) { outError = "Encoder pipe event allocation failed"; return false; }
+    if (!m_writeOvEvt) {
+        m_writeOvEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!m_writeOvEvt) { outError = "Encoder pipe event allocation failed"; return false; }
+    }
     size_t offset = 0;
     while (offset < len && !m_cancelled.load()) {
         if (GetTickCount64() >= deadline) { TerminateCurrentChild(); break; }
         DWORD written = 0;
         DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, 4u << 20));
-        ResetEvent(io.hEvent);
+        ResetEvent(m_writeOvEvt);
+        OVERLAPPED io{};
+        io.hEvent = m_writeOvEvt;
         bool ok = WriteFile(m_stdinWrite, bytes + offset, chunk, &written, &io) != FALSE;
         if (!ok && GetLastError() == ERROR_IO_PENDING) {
             const auto now = GetTickCount64();
@@ -1102,7 +1358,6 @@ bool EncoderPipe::WritePipeAll(const void* data, size_t len, std::string& outErr
         if (!ok || written == 0) break;
         offset += written;
     }
-    CloseHandle(io.hEvent);
     if (offset == len && !m_cancelled.load()) return true;
     outError = "Encoder stdin write failed or timed out: " + GetLastStderrTail();
     m_running.store(false);
@@ -1116,8 +1371,36 @@ bool EncoderPipe::TrySpawnCandidate(
     ULONGLONG               handshakeDeadline,
     std::string&            outError)
 {
+    if (m_stderrThread) {
+        if (WaitForSingleObject(m_stderrThread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(m_stderrThread);
+            m_stderrThread = nullptr;
+            if (m_stderrRead) { CloseHandle(m_stderrRead); m_stderrRead = nullptr; }
+        } else {
+            outError = "previous_encoder_stderr_thread_still_running";
+            return false;
+        }
+    }
+    if (m_cancelled.load()) {
+        outError = "Session cancelled";
+        return false;
+    }
+    if (handshakeDeadline && GetTickCount64() >= handshakeDeadline) {
+        outError = "Frame 0 handshake deadline expired";
+        return false;
+    }
+
+    uint32_t fpsNum = cfg.fpsNum;
+    uint32_t fpsDen = cfg.fpsDen;
+    if (fpsNum == 0u || fpsDen == 0u) {
+        NormalizeFpsToRational(cfg.fps > 0.1 ? cfg.fps : 60.0, fpsNum, fpsDen);
+    }
     char fpsBuf[64]{};
-    std::snprintf(fpsBuf, sizeof(fpsBuf), "%.6f", cfg.fps > 0.1 ? cfg.fps : 60.0);
+    if (fpsDen == 1u) {
+        std::snprintf(fpsBuf, sizeof(fpsBuf), "%u", fpsNum);
+    } else {
+        std::snprintf(fpsBuf, sizeof(fpsBuf), "%u/%u", fpsNum, fpsDen);
+    }
 
     const uint32_t evenW = cfg.width & ~1u;
     const uint32_t evenH = cfg.height & ~1u;
@@ -1182,6 +1465,12 @@ bool EncoderPipe::TrySpawnCandidate(
     SetHandleInformation(inWr, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(errRd, HANDLE_FLAG_INHERIT, 0);
 
+    if (m_cancelled.load() || (handshakeDeadline && GetTickCount64() >= handshakeDeadline)) {
+        CloseHandle(inRd); CloseHandle(inWr);
+        CloseHandle(errRd); CloseHandle(errWr);
+        outError = m_cancelled.load() ? "Session cancelled" : "Frame 0 handshake deadline expired";
+        return false;
+    }
     PROCESS_INFORMATION pi{};
     BOOL ok = SpawnPipeChildExplicitHandles(ffExe, cmd, inRd, errWr, ABOVE_NORMAL_PRIORITY_CLASS, pi);
     CloseHandle(inRd);
@@ -1224,7 +1513,11 @@ bool EncoderPipe::TrySpawnCandidate(
         const auto header = MatroskaHeader(cfg);
         m_clusterPrefix.reserve(64);
         if (!WritePipeAll(header.data(), header.size(), outError, std::min(handshakeDeadline, GetTickCount64() + 5000))) {
-            Stop(500);
+            const ULONGLONG now = GetTickCount64();
+            const uint32_t rem = (now < handshakeDeadline)
+                ? static_cast<uint32_t>(std::min<ULONGLONG>(500u, handshakeDeadline - now))
+                : 0u;
+            Stop(rem, handshakeDeadline);
             return false;
         }
     }
@@ -1238,10 +1531,30 @@ bool EncoderPipe::StartAndWriteFirstFrame(
     size_t               firstFrameSize,
     int64_t              firstPtsUs,
     std::string&         outSelectedEncoder,
-    std::string&         outError)
+    std::string&         outError,
+    uint32_t             handshakeBudgetMs)
 {
-    Stop(2000);
+    const uint32_t totalBudgetMs = (handshakeBudgetMs > 0 ? handshakeBudgetMs : 12000u);
+    const ULONGLONG handshakeDeadline = GetTickCount64() + totalBudgetMs;
+    auto remainingMs = [&](uint32_t capMs) -> uint32_t {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= handshakeDeadline) return 0u;
+        const ULONGLONG rem = handshakeDeadline - now;
+        return static_cast<uint32_t>(rem < capMs ? rem : capMs);
+    };
+    Stop(remainingMs(2000u), handshakeDeadline);
+    if (m_stderrThread) {
+        if (WaitForSingleObject(m_stderrThread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(m_stderrThread);
+            m_stderrThread = nullptr;
+            if (m_stderrRead) { CloseHandle(m_stderrRead); m_stderrRead = nullptr; }
+        } else {
+            outError = "previous_encoder_stderr_thread_still_running";
+            return false;
+        }
+    }
     if (m_cancelled.load()) { outError = "Session cancelled"; return false; }
+    if (GetTickCount64() >= handshakeDeadline) { outError = "Frame 0 handshake deadline expired"; return false; }
     if (cfg.width < 16 || cfg.height < 16 || cfg.width > 8192 || cfg.height > 8192) {
         outError = "Output dimensions out of supported [16..8192] bounds";
         return false;
@@ -1255,10 +1568,15 @@ bool EncoderPipe::StartAndWriteFirstFrame(
     EnsureParentDirs(cfg.outputPath);
 
     auto cascade = BuildCascade(cfg);
+    if (cascade.empty()) {
+        outError = (cfg.codec == "h264" && (cfg.width > 4096u || cfg.height > 4096u))
+            ? "nvenc_codec_resolution_exceeded: explicit h264 exceeds NVENC 4096x4096 limit"
+            : "No compatible encoder candidate available";
+        return false;
+    }
     std::string lastErr;
     const bool is10BitDirectFmt = (cfg.pixFmt == simd::OutputPixFmt::X2BGR10LE || cfg.pixFmt == simd::OutputPixFmt::P010LE);
 
-    const ULONGLONG handshakeDeadline = GetTickCount64() + 12000;
     for (const auto& cand : cascade) {
         if (GetTickCount64() >= handshakeDeadline) { lastErr = "Frame 0 handshake deadline expired"; break; }
         if (m_cancelled.load()) { lastErr = "session cancelled"; break; }
@@ -1266,6 +1584,8 @@ bool EncoderPipe::StartAndWriteFirstFrame(
         if (!MicroProbeCandidate(ffExe, cand, cfg.pixFmt, cfg.width, cfg.height, cfg.adapterLuid, lastErr, &m_cancelled, handshakeDeadline)) {
             continue;
         }
+        if (m_cancelled.load()) { lastErr = "session cancelled"; break; }
+        if (GetTickCount64() >= handshakeDeadline) { lastErr = "Frame 0 handshake deadline expired"; break; }
         WIN32_FILE_ATTRIBUTE_DATA before{};
         const bool existed = GetFileAttributesExW(cfg.outputPath.c_str(), GetFileExInfoStandard, &before) != FALSE;
         if (!TrySpawnCandidate(ffExe, cfg, cand, handshakeDeadline, lastErr)) {
@@ -1276,27 +1596,40 @@ bool EncoderPipe::StartAndWriteFirstFrame(
         // Feed Frame 0 and confirm FFmpeg hardware encoder opened cleanly without exiting!
         if (firstFrameBytes && firstFrameSize > 0) {
             if (!WriteFrame(firstFrameBytes, firstFrameSize, firstPtsUs, lastErr, handshakeDeadline)) {
-                Stop(500);
+                Stop(remainingMs(500u), handshakeDeadline);
                 continue;
             }
             // Buffered encoders can require more inputs before producing a packet. In that case
             // require the exact-size probe plus a healthy running child and a clean diagnostic stream.
             const auto deadline = std::min(handshakeDeadline, GetTickCount64() + 200);
             bool healthy = true;
-            do {
-                if (m_cancelled.load() || WaitForSingleObject(m_procHandle, 10) != WAIT_TIMEOUT) { healthy = false; break; }
+            for (;;) {
+                const ULONGLONG now = GetTickCount64();
+                const DWORD stepMs = (now < deadline) ? static_cast<DWORD>(std::min<ULONGLONG>(10u, deadline - now)) : 0u;
+                if (m_cancelled.load() || WaitForSingleObject(m_procHandle, stepMs) != WAIT_TIMEOUT) { healthy = false; break; }
                 WIN32_FILE_ATTRIBUTE_DATA attr{};
                 if (GetFileAttributesExW(cfg.outputPath.c_str(), GetFileExInfoStandard, &attr) &&
                     (attr.nFileSizeHigh || attr.nFileSizeLow) &&
                     (!existed || attr.nFileSizeLow != before.nFileSizeLow || attr.nFileSizeHigh != before.nFileSizeHigh ||
                      CompareFileTime(&attr.ftLastWriteTime, &before.ftLastWriteTime) != 0)) break;
-            } while (GetTickCount64() < deadline);
+                if (GetTickCount64() >= deadline) break;
+            }
             const auto diag = GetLastStderrTail();
-            if (!healthy || diag.find("Error") != std::string::npos || diag.find("failed") != std::string::npos) {
-                lastErr = "Encoder exited on Frame 0 (" + cand.name + "): " + GetLastStderrTail();
-                Stop(500);
+            if (!healthy || m_cancelled.load() || GetTickCount64() >= handshakeDeadline ||
+                diag.find("Error") != std::string::npos || diag.find("failed") != std::string::npos)
+            {
+                lastErr = (GetTickCount64() >= handshakeDeadline && healthy)
+                    ? "Frame 0 handshake deadline expired"
+                    : ("Encoder exited on Frame 0 (" + cand.name + "): " + GetLastStderrTail());
+                Stop(remainingMs(500u), handshakeDeadline);
+                if (m_stderrThread) break;
                 continue;
             }
+        }
+        if (m_cancelled.load() || GetTickCount64() >= handshakeDeadline) {
+            lastErr = m_cancelled.load() ? "session cancelled" : "Frame 0 handshake deadline expired";
+            Stop(remainingMs(500u), handshakeDeadline);
+            break;
         }
 
         outSelectedEncoder = cand.name;
@@ -1322,7 +1655,12 @@ bool EncoderPipe::WriteFrame(const uint8_t* bytes, size_t byteCount, int64_t pts
         if (m_inputFormat == simd::OutputPixFmt::P010LE) {
             if (byteCount != m_framePixels * 3) { outError = "Invalid P010 plane size"; return false; }
             const auto* src = reinterpret_cast<const uint16_t*>(bytes);
-            m_planarInput.resize(byteCount / 2);
+            try {
+                m_planarInput.resize(byteCount / 2);
+            } catch (const std::bad_alloc&) {
+                outError = "Planar encoder scratch buffer allocation failed (out of system memory)";
+                return false;
+            }
             auto* y = m_planarInput.data();
             auto* u = y + m_framePixels;
             auto* v = u + m_framePixels / 4;
@@ -1335,7 +1673,12 @@ bool EncoderPipe::WriteFrame(const uint8_t* bytes, size_t byteCount, int64_t pts
         } else if (m_inputFormat == simd::OutputPixFmt::X2BGR10LE) {
             if (byteCount != m_framePixels * 4) { outError = "Invalid RGB10 plane size"; return false; }
             const auto* src = reinterpret_cast<const uint32_t*>(bytes);
-            m_planarInput.resize(m_framePixels * 3);
+            try {
+                m_planarInput.resize(m_framePixels * 3);
+            } catch (const std::bad_alloc&) {
+                outError = "Planar encoder scratch buffer allocation failed (out of system memory)";
+                return false;
+            }
             for (size_t i = 0; i < m_framePixels; ++i) {
                 m_planarInput[i] = (src[i] >> 10) & 1023;
                 m_planarInput[m_framePixels+i] = (src[i] >> 20) & 1023;
@@ -1374,7 +1717,44 @@ void EncoderPipe::TerminateCurrentChild() {
     ReleaseSRWLockShared(&m_procLock);
 }
 
-bool EncoderPipe::Stop(uint32_t timeoutMs) {
+void EncoderPipe::WarmupProbeCache(
+    const EncoderConfig&     cfg,
+    const std::wstring&      modRoot,
+    uint32_t                 budgetMs,
+    const std::atomic<bool>* cancelled)
+{
+    if (cfg.width < 16 || cfg.height < 16 || cfg.width > 8192 || cfg.height > 8192) return;
+    const std::wstring ffExe = ResolveTrustedFfmpegExecutable(cfg.ffmpegPath, modRoot);
+    if (ffExe.empty()) return;
+    EncoderConfig effCfg = cfg;
+    const bool explicitMf = (effCfg.encoder == "mf" || effCfg.encoder == "h264_mf" || effCfg.encoder == "hevc_mf" || effCfg.encoder == "av1_mf");
+    if (explicitMf && (effCfg.pixFmt == simd::OutputPixFmt::X2BGR10LE || effCfg.pixFmt == simd::OutputPixFmt::P010LE)) {
+        effCfg.pixFmt    = simd::OutputPixFmt::NV12;
+        effCfg.isHdr10Pq = false;
+    }
+    const auto cascade = BuildCascade(effCfg);
+    if (cascade.empty()) return;
+    const ULONGLONG deadline = GetTickCount64() + (budgetMs > 0 ? budgetMs : 4000u);
+    const bool is10BitDirectFmt = (effCfg.pixFmt == simd::OutputPixFmt::X2BGR10LE || effCfg.pixFmt == simd::OutputPixFmt::P010LE);
+    std::string probeErr;
+    for (const auto& cand : cascade) {
+        if (GetTickCount64() >= deadline) break;
+        if (cancelled && cancelled->load(std::memory_order_acquire)) break;
+        if (is10BitDirectFmt && !cand.supports10BitDirect) continue;
+        if (MicroProbeCandidate(ffExe, cand, effCfg.pixFmt, effCfg.width, effCfg.height, effCfg.adapterLuid, probeErr, cancelled, deadline)) {
+            break; // First passing candidate is now cached in `s_probeCache`.
+        }
+    }
+}
+
+bool EncoderPipe::Stop(uint32_t timeoutMs, ULONGLONG hardDeadlineMs) {
+    auto boundedWait = [&](uint32_t capMs) -> DWORD {
+        if (!hardDeadlineMs) return capMs;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= hardDeadlineMs) return 0u;
+        const ULONGLONG rem = hardDeadlineMs - now;
+        return static_cast<DWORD>(rem < capMs ? rem : capMs);
+    };
     AcquireSRWLockExclusive(&m_procLock);
     HANDLE stdinToClose = m_stdinWrite;
     m_stdinWrite = nullptr;
@@ -1387,10 +1767,10 @@ bool EncoderPipe::Stop(uint32_t timeoutMs) {
 
     bool cleanExit = true;
     if (procToWait) {
-        DWORD w = WaitForSingleObject(procToWait, timeoutMs);
+        DWORD w = WaitForSingleObject(procToWait, boundedWait(timeoutMs));
         if (w == WAIT_TIMEOUT) {
             TerminateProcess(procToWait, 1);
-            WaitForSingleObject(procToWait, 1000);
+            WaitForSingleObject(procToWait, boundedWait(1000u));
             m_lastExitCode.store(-1, std::memory_order_release);
             cleanExit = false;
         } else {
@@ -1407,10 +1787,10 @@ bool EncoderPipe::Stop(uint32_t timeoutMs) {
     }
 
     if (m_stderrThread) {
-        DWORD wt = WaitForSingleObject(m_stderrThread, 1000);
+        DWORD wt = WaitForSingleObject(m_stderrThread, boundedWait(1000u));
         if (wt == WAIT_TIMEOUT && m_stderrRead) {
             CancelSynchronousIo(m_stderrThread);
-            wt = WaitForSingleObject(m_stderrThread, 1500);
+            wt = WaitForSingleObject(m_stderrThread, boundedWait(hardDeadlineMs ? 250u : 1500u));
         }
         if (wt == WAIT_OBJECT_0) {
             CloseHandle(m_stderrThread);
@@ -1432,6 +1812,7 @@ bool EncoderPipe::Stop(uint32_t timeoutMs) {
     if (procToWait && cleanExit && !m_outputPath.empty() && m_framesWritten.load(std::memory_order_acquire) > 0) {
         bool fileReady = false;
         for (int attempt = 0; attempt < 50; ++attempt) {
+            if (hardDeadlineMs && GetTickCount64() >= hardDeadlineMs) break;
             HANDLE hf = CreateFileW(m_outputPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hf != INVALID_HANDLE_VALUE) {
                 LARGE_INTEGER fsz{};
@@ -1442,11 +1823,18 @@ bool EncoderPipe::Stop(uint32_t timeoutMs) {
                     break;
                 }
             }
-            Sleep(20);
+            const DWORD nap = boundedWait(20u);
+            if (nap == 0u) break;
+            Sleep(nap);
         }
         if (!fileReady) cleanExit = false;
     }
 
+    if (m_planarInput.capacity() * sizeof(uint16_t) > (8u << 20)) {
+        std::vector<uint16_t>().swap(m_planarInput);
+    } else {
+        m_planarInput.clear();
+    }
     m_running.store(false, std::memory_order_release);
     return cleanExit;
 }

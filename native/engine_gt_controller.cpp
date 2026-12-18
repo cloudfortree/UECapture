@@ -196,6 +196,17 @@ void EngineGtController::MergeSavedIntoDeferredLockedOnGt() {
             m_deferredRestore.activeSetResCmd = st.activeSetResCmd;
             m_deferredRestore.resolutionRoute = st.resolutionRoute;
         }
+        if (st.origGusDisplay.valid && !m_deferredRestore.origGusDisplay.valid) {
+            m_deferredRestore.origGusDisplay = st.origGusDisplay;
+        }
+        if (st.tempWinW > 0 && st.tempWinH > 0 && m_deferredRestore.tempWinW == 0) {
+            m_deferredRestore.tempWinW = st.tempWinW;
+            m_deferredRestore.tempWinH = st.tempWinH;
+        }
+        if (st.origWinW > 0 && st.origWinH > 0 && m_deferredRestore.origWinW == 0) {
+            m_deferredRestore.origWinW = st.origWinW;
+            m_deferredRestore.origWinH = st.origWinH;
+        }
         for (const auto& c : st.origCameraCuts) {
             m_deferredRestore.origCameraCuts.push_back(c);
         }
@@ -219,16 +230,32 @@ void EngineGtController::MergeSavedIntoDeferredLockedOnGt() {
 void EngineGtController::OnReflectionDetaching(IEngineReflectionApi* expectedOwner) {
     if (expectedOwner && m_refl != expectedOwner) return;
     MergeSavedIntoDeferredLockedOnGt();
+    std::vector<std::shared_ptr<RestoreIdleSignal>> droppedDoneSigs;
+    uint32_t droppedSyncGusCount = 0u;
     {
         std::lock_guard lock(m_queueMu);
         for (auto it = m_workQueue.begin(); it != m_workQueue.end(); ) {
             if (it->action != GtWorkItem::Action::Restore) {
+                if (it->action == GtWorkItem::Action::SyncGusDisplay) {
+                    ++droppedSyncGusCount;
+                }
+                if (it->doneSignal) droppedDoneSigs.push_back(it->doneSignal);
                 it = m_workQueue.erase(it);
             } else {
                 ++it;
             }
         }
         m_hasQueuedWorkAtomic.store(!m_workQueue.empty(), std::memory_order_release);
+    }
+    // F-P2-09: Promote guard & sync atomic flags BEFORE decrementing m_pendingSyncGusCount and
+    // signaling dropped doneSignals, so concurrent waiters NEVER observe a transient non-pending gap!
+    if (m_postRestoreGusGuard.snap.valid) {
+        if ((!m_postRestoreGusGuard.lastWriteOk || droppedSyncGusCount > 0u) &&
+            !m_unloadAbortCurrentGtOp && !m_deferredExitRestorePending)
+        {
+            PromotePostRestoreGusGuardToDeferredOnGt();
+        }
+        ClearPostRestoreGusGuard();
     }
     ResetPendingHandshakeState();
     m_lastStampKind     = StampKind::None;
@@ -240,6 +267,15 @@ void EngineGtController::OnReflectionDetaching(IEngineReflectionApi* expectedOwn
     m_frameContext = {};
     m_refl              = nullptr;
     SyncAtomicFlags();
+    if (droppedSyncGusCount > 0u) {
+        std::lock_guard lock(m_queueMu);
+        const uint32_t cur = m_pendingSyncGusCount.load(std::memory_order_relaxed);
+        m_pendingSyncGusCount.store(cur > droppedSyncGusCount ? (cur - droppedSyncGusCount) : 0u, std::memory_order_release);
+    }
+    SyncAtomicFlags();
+    for (const auto& sig : droppedDoneSigs) {
+        if (sig && sig->hEvt) SetEvent(static_cast<HANDLE>(sig->hEvt));
+    }
 }
 
 std::shared_ptr<RestoreIdleSignal> EngineGtController::ArmRestoreIdleSignal() {
@@ -249,7 +285,7 @@ std::shared_ptr<RestoreIdleSignal> EngineGtController::ArmRestoreIdleSignal() {
         std::lock_guard lock(m_queueMu);
         m_restoreSignals.push_back(sig);
     }
-    if (!m_hasSavedOrDeferredAtomic.load(std::memory_order_acquire)) {
+    if (!HasSavedOrDeferredState()) {
         SetEvent(static_cast<HANDLE>(sig->hEvt));
     }
     return sig;
@@ -268,7 +304,9 @@ void EngineGtController::ClearRestoreIdleSignal(const std::shared_ptr<RestoreIdl
 }
 
 void EngineGtController::SyncAtomicFlags() {
-    const bool pending = m_hasSavedState || m_hasDeferredRestore;
+    const bool pending = m_hasSavedState || m_hasDeferredRestore ||
+                         (m_postRestoreGusGuard.snap.valid && !m_postRestoreGusGuard.lastWriteOk) ||
+                         (m_pendingSyncGusCount.load(std::memory_order_acquire) > 0u);
     m_hasSavedOrDeferredAtomic.store(pending, std::memory_order_release);
     m_worldGenAtomic.store(m_worldGen, std::memory_order_release);
     if (!pending) {
@@ -289,9 +327,14 @@ void EngineGtController::ResetAllState() {
     std::vector<std::shared_ptr<RestoreIdleSignal>> oldSigs;
     {
         std::lock_guard lock(m_queueMu);
+        for (const auto& item : m_workQueue) {
+            if (item.doneSignal) oldSigs.push_back(item.doneSignal);
+        }
         m_workQueue.clear();
+        m_pendingSyncGusCount.store(0u, std::memory_order_release);
         m_hasQueuedWorkAtomic.store(false, std::memory_order_release);
-        oldSigs.swap(m_restoreSignals);
+        for (auto& s : m_restoreSignals) oldSigs.push_back(std::move(s));
+        m_restoreSignals.clear();
     }
     for (const auto& sig : oldSigs) {
         if (sig && sig->hEvt) {
@@ -303,6 +346,7 @@ void EngineGtController::ResetAllState() {
     m_savedState         = EngineOverrideState{};
     m_hasDeferredRestore = false;
     m_deferredRestore    = EngineOverrideState{};
+    ClearPostRestoreGusGuard();
     ResetPendingHandshakeState();
     m_lastStampKind      = StampKind::None;
     m_hasLastStamp       = false;
@@ -313,11 +357,111 @@ void EngineGtController::ResetAllState() {
     m_worldGen           = 1;
     m_lastObservedWorld  = WeakObjectHandle{};
     m_frameContext = {};
+    ClearUserDisplayTakeover();
     if (m_gtOpDepth == 0) {
         m_deferredExitRestorePending = false;
         m_unloadAbortCurrentGtOp     = false;
     }
     SyncAtomicFlags();
+}
+
+void EngineGtController::RecordUserDisplayTakeover(uint64_t sessionId, const GusDisplaySnapshot& cur) {
+    if (!cur.valid) return;
+    std::lock_guard lock(m_queueMu);
+    m_userDisplayTakeover.active    = true;
+    m_userDisplayTakeover.resX      = (cur.resX > 0) ? static_cast<uint32_t>(cur.resX) : 0u;
+    m_userDisplayTakeover.resY      = (cur.resY > 0) ? static_cast<uint32_t>(cur.resY) : 0u;
+    m_userDisplayTakeover.mode      = cur.mode;
+    m_userDisplayTakeover.sessionId = sessionId;
+}
+
+void EngineGtController::ClearUserDisplayTakeover() {
+    std::lock_guard lock(m_queueMu);
+    m_userDisplayTakeover = UserDisplayTakeover{};
+}
+
+EngineGtController::UserDisplayTakeover EngineGtController::ConsumeUserDisplayTakeover(uint64_t sessionId) {
+    std::lock_guard lock(m_queueMu);
+    UserDisplayTakeover out{};
+    if (m_userDisplayTakeover.active &&
+        (sessionId == 0 || m_userDisplayTakeover.sessionId == 0 || m_userDisplayTakeover.sessionId == sessionId))
+    {
+        out = m_userDisplayTakeover;
+        m_userDisplayTakeover = UserDisplayTakeover{};
+    }
+    return out;
+}
+
+void EngineGtController::ClearPostRestoreGusGuard() {
+    m_postRestoreGusGuard = PostRestoreGusGuard{};
+    m_hasPostRestoreGusGuardAtomic.store(false, std::memory_order_release);
+}
+
+void EngineGtController::PromotePostRestoreGusGuardToDeferredOnGt() {
+    if (!m_postRestoreGusGuard.snap.valid) return;
+    m_deferredRestore.origGusDisplay = m_postRestoreGusGuard.snap;
+    if (m_postRestoreGusGuard.tempW > 0 && m_postRestoreGusGuard.tempH > 0) {
+        m_deferredRestore.tempWinW = m_postRestoreGusGuard.tempW;
+        m_deferredRestore.tempWinH = m_postRestoreGusGuard.tempH;
+    }
+    if (m_postRestoreGusGuard.origW > 0 && m_postRestoreGusGuard.origH > 0) {
+        m_deferredRestore.origWinW = m_postRestoreGusGuard.origW;
+        m_deferredRestore.origWinH = m_postRestoreGusGuard.origH;
+    }
+    m_hasDeferredRestore = true;
+}
+
+namespace {
+bool IsLiveGusUserThirdResolution(
+    const GusDisplaySnapshot& cur,
+    const GusDisplaySnapshot& saved,
+    int tempW, int tempH,
+    int origW, int origH) noexcept
+{
+    if (!cur.valid || !saved.valid) return false;
+    const bool isSnap = (cur.resX == saved.resX && cur.resY == saved.resY);
+    const bool isTemp = (tempW > 0 && tempH > 0 && cur.resX == tempW && cur.resY == tempH);
+    const bool isOrig = (origW > 0 && origH > 0 && cur.resX == origW && cur.resY == origH);
+    const bool hasSizeFilter = (tempW > 0 && tempH > 0) || (origW > 0 && origH > 0);
+    return !isSnap && hasSizeFilter && !isTemp && !isOrig;
+}
+} // namespace
+
+bool EngineGtController::SweepPostRestoreGusGuardOnce() {
+    if (!m_postRestoreGusGuard.snap.valid || !m_refl || m_unloadAbortCurrentGtOp) return false;
+    void* gusCdo = m_refl->FindGameUserSettingsCdo();
+    if (!m_refl->IsValidObject(gusCdo)) {
+        m_postRestoreGusGuard.lastWriteOk = false;
+        SyncAtomicFlags();
+        return true;
+    }
+    const auto& g = m_postRestoreGusGuard;
+    // Check live GUS resolution first: if the user or game menu explicitly chose a third
+    // resolution unrelated to our baseline, temporary capture size, or restored live size,
+    // disarm immediately so we never overwrite a deliberate post-session menu edit.
+    GusDisplaySnapshot cur{};
+    if (m_refl->SnapshotGusDisplaySettings(gusCdo, cur) &&
+        IsLiveGusUserThirdResolution(cur, g.snap, g.tempW, g.tempH, g.origW, g.origH))
+    {
+        RecordUserDisplayTakeover(m_activeRestoreSessionId ? m_activeRestoreSessionId : m_appliedSession, cur);
+        ClearPostRestoreGusGuard();
+        SyncAtomicFlags();
+        return false;
+    }
+    bool writeOk = m_refl->RestoreGusDisplaySettings(gusCdo, g.snap);
+    if (writeOk) {
+        GusDisplaySnapshot rb{};
+        // RestoreGusDisplaySettings uses viewportResizedOnly=true (leaves FullscreenMode untouched),
+        // so readback verifies resolution & viewport-resized fields rather than FullscreenMode.
+        if (!m_refl->SnapshotGusDisplaySettings(gusCdo, rb) || !rb.valid ||
+            rb.resX != g.snap.resX || rb.resY != g.snap.resY)
+        {
+            writeOk = false;
+        }
+    }
+    m_postRestoreGusGuard.lastWriteOk = writeOk;
+    SyncAtomicFlags();
+    return true;
 }
 
 EngineGtController::ScopedGtOpDepth::~ScopedGtOpDepth() {
@@ -330,6 +474,14 @@ EngineGtController::ScopedGtOpDepth::~ScopedGtOpDepth() {
             ctrl.ResetPendingHandshakeState();
             ctrl.MergeSavedIntoDeferredLockedOnGt();
             ctrl.FlushDeferredRestore();
+            if (ctrl.m_postRestoreGusGuard.snap.valid) {
+                const bool stillArmed = ctrl.SweepPostRestoreGusGuardOnce();
+                if (stillArmed && !ctrl.m_postRestoreGusGuard.lastWriteOk) {
+                    ctrl.PromotePostRestoreGusGuardToDeferredOnGt();
+                }
+                ctrl.ClearPostRestoreGusGuard();
+            }
+            ctrl.DrainPendingSyncGusOnGt();
             ctrl.SyncAtomicFlags();
             --ctrl.m_gtOpDepth;
         }
@@ -361,9 +513,33 @@ void EngineGtController::ResetPendingHandshakeState() {
     m_lastVerifyReason.clear();
 }
 
+void EngineGtController::DrainPendingSyncGusOnGt() {
+    std::vector<std::shared_ptr<RestoreIdleSignal>> doneSigs;
+    {
+        std::lock_guard lock(m_queueMu);
+        for (auto it = m_workQueue.begin(); it != m_workQueue.end(); ) {
+            if (it->action == GtWorkItem::Action::SyncGusDisplay) {
+                if (it->doneSignal) doneSigs.push_back(it->doneSignal);
+                const uint32_t cur = m_pendingSyncGusCount.load(std::memory_order_relaxed);
+                if (cur > 0u) m_pendingSyncGusCount.store(cur - 1u, std::memory_order_release);
+                it = m_workQueue.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        m_hasQueuedWorkAtomic.store(!m_workQueue.empty(), std::memory_order_release);
+    }
+    for (const auto& sig : doneSigs) {
+        if (sig && sig->hEvt) SetEvent(static_cast<HANDLE>(sig->hEvt));
+    }
+}
+
 void EngineGtController::EnqueueWork(GtWorkItem item) {
     {
         std::lock_guard lock(m_queueMu);
+        if (item.action == GtWorkItem::Action::SyncGusDisplay) {
+            m_pendingSyncGusCount.fetch_add(1u, std::memory_order_acq_rel);
+        }
         m_workQueue.push_back(std::move(item));
         m_hasQueuedWorkAtomic.store(true, std::memory_order_release);
     }
@@ -372,15 +548,25 @@ void EngineGtController::EnqueueWork(GtWorkItem item) {
 }
 
 void EngineGtController::ClearPendingWorkForSession(uint64_t sessionId) {
-    std::lock_guard lock(m_queueMu);
-    for (auto it = m_workQueue.begin(); it != m_workQueue.end(); ) {
-        if (it->sessionId == sessionId && it->action != GtWorkItem::Action::Restore) {
-            it = m_workQueue.erase(it);
-        } else {
-            ++it;
+    std::vector<std::shared_ptr<RestoreIdleSignal>> dropped;
+    {
+        std::lock_guard lock(m_queueMu);
+        for (auto it = m_workQueue.begin(); it != m_workQueue.end(); ) {
+            if (it->sessionId == sessionId &&
+                it->action != GtWorkItem::Action::Restore &&
+                it->action != GtWorkItem::Action::SyncGusDisplay)
+            {
+                if (it->doneSignal) dropped.push_back(it->doneSignal);
+                it = m_workQueue.erase(it);
+            } else {
+                ++it;
+            }
         }
+        m_hasQueuedWorkAtomic.store(!m_workQueue.empty(), std::memory_order_release);
     }
-    m_hasQueuedWorkAtomic.store(!m_workQueue.empty(), std::memory_order_release);
+    for (const auto& sig : dropped) {
+        if (sig && sig->hEvt) SetEvent(static_cast<HANDLE>(sig->hEvt));
+    }
 }
 
 bool EngineGtController::HasLiveWorld(void* obj) {
@@ -635,6 +821,9 @@ bool EngineGtController::ParseOptionsJson(const std::string& json, ParsedEngineO
     if (const auto* v = root.Get("disable_camera_cuts"); v && v->type == JsonVal::Type::Bool) o.disableCameraCuts = v->boolVal;
     if (const auto* v = root.Get("allow_unverified_delta"); v && v->type == JsonVal::Type::Bool) o.allowUnverifiedDelta = v->boolVal;
     if (const auto* v = root.Get("_det_audio"); v && v->type == JsonVal::Type::Bool) o.deterministicAudio = v->boolVal;
+    if (const auto* v = root.Get("_async_res_timeout_ms"); v && v->type == JsonVal::Type::Number && v->numVal > 0.0) {
+        o.asyncResTimeoutMs = static_cast<uint32_t>(std::clamp(v->numVal, 500.0, 60000.0));
+    }
     if (const auto* v = root.Get("one_frame_thread_lag"); v && v->AsNumber(num)) { o.hasOneFrameThreadLag = true; o.oneFrameThreadLag = num; }
     if (const auto* v = root.Get("super_realtime"); v && v->type == JsonVal::Type::String) o.superRealtime = v->strVal;
     if (const auto* v = root.Get("super_realtime_mult"); v && v->AsNumber(num)) {
@@ -797,6 +986,47 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
     m_hasSavedState       = true;
     m_savedState          = EngineOverrideState{};
     m_savedState.applySeq = m_sink ? m_sink->AllocateCrossModuleApplySeq() : 0;
+
+    const bool hasPendingWinResize = (m_sink != nullptr && m_sink->HasPendingWindowResize(m_appliedSession));
+    if (hasPendingWinResize) {
+        uint32_t pw = 0, ph = 0;
+        if (m_sink->GetPendingWindowResizeSize(m_appliedSession, pw, ph) && pw > 0u && ph > 0u) {
+            m_savedState.tempWinW = static_cast<int>(pw);
+            m_savedState.tempWinH = static_cast<int>(ph);
+        }
+    }
+    if (!setResCmd.empty() || hasPendingWinResize) {
+        if (m_hasDeferredRestore && m_deferredRestore.origGusDisplay.valid) {
+            m_savedState.origGusDisplay = m_deferredRestore.origGusDisplay;
+        } else if (m_postRestoreGusGuard.snap.valid) {
+            // Only inherit the post-restore guard if the user has not switched to a third resolution.
+            if (SweepPostRestoreGusGuardOnce() && m_postRestoreGusGuard.snap.valid) {
+                m_savedState.origGusDisplay = m_postRestoreGusGuard.snap;
+            }
+            ClearPostRestoreGusGuard();
+        }
+        if (!m_savedState.origGusDisplay.valid) {
+            void* gusCdoSnap = m_refl->FindGameUserSettingsCdo();
+            if (m_refl->IsValidObject(gusCdoSnap)) {
+                GusDisplaySnapshot snap{};
+                if (m_refl->SnapshotGusDisplaySettings(gusCdoSnap, snap) && snap.valid) {
+                    m_savedState.origGusDisplay = snap;
+                }
+            }
+        }
+    } else if (m_postRestoreGusGuard.snap.valid) {
+        // Flush once and retire before starting an unrelated session (e.g. vsync-only) so a
+        // prior session's guard can never linger paused and fire after the new session ends.
+        // If the flush fails, preserve the snapshot in `m_deferredRestore` instead of dropping it!
+        const bool stillArmed = SweepPostRestoreGusGuardOnce();
+        if (stillArmed && !m_postRestoreGusGuard.lastWriteOk &&
+            !m_unloadAbortCurrentGtOp && !m_deferredExitRestorePending)
+        {
+            PromotePostRestoreGusGuardToDeferredOnGt();
+        }
+        ClearPostRestoreGusGuard();
+        SyncAtomicFlags();
+    }
 
     if (!setResCmd.empty()) {
         if (m_hasDeferredRestore && !m_deferredRestore.origResCmd.empty()) {
@@ -1106,6 +1336,15 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
         }
     }
 
+    auto restoreGusDisplayIfSaved = [&]() {
+        if (m_savedState.origGusDisplay.valid && !m_unloadAbortCurrentGtOp) {
+            void* gusCdoNow = m_refl->FindGameUserSettingsCdo();
+            if (m_refl->IsValidObject(gusCdoNow)) {
+                (void)m_refl->RestoreGusDisplaySettings(gusCdoNow, m_savedState.origGusDisplay);
+            }
+        }
+    };
+
     if (!setResCmd.empty()) {
         if (m_savedState.origResCmd.empty()) {
             outErr = "Cannot snapshot the original display mode";
@@ -1115,13 +1354,34 @@ bool EngineGtController::PrepareDeterministicOnGameThread(
             outTransientWorldUnavailable = true;
             return false;
         }
+        if (hasPendingWinResize) {
+            std::string winErr;
+            if (!m_sink->ApplyPendingWindowResizeOnGameThread(m_appliedSession, winErr)) {
+                outErr = winErr.empty() ? "window_resize_failed" : winErr;
+                return false;
+            }
+            if (m_unloadAbortCurrentGtOp) return false;
+        }
         void* pcArg = HasLiveWorld(activePc) ? activePc : nullptr;
         if (!ApplyDisplayMode(ksl, worldCtx, pcArg, m_savedState, false)) {
             outErr = "Cannot set display mode";
             return false;
         }
+        restoreGusDisplayIfSaved();
         if (m_hasDeferredRestore) {
             m_deferredRestore.origResCmd.clear();
+            if (m_savedState.origGusDisplay.valid) m_deferredRestore.origGusDisplay = GusDisplaySnapshot{};
+        }
+    } else if (hasPendingWinResize) {
+        std::string winErr;
+        if (!m_sink->ApplyPendingWindowResizeOnGameThread(m_appliedSession, winErr)) {
+            outErr = winErr.empty() ? "window_resize_failed" : winErr;
+            return false;
+        }
+        if (m_unloadAbortCurrentGtOp) return false;
+        restoreGusDisplayIfSaved();
+        if (m_hasDeferredRestore && m_savedState.origGusDisplay.valid) {
+            m_deferredRestore.origGusDisplay = GusDisplaySnapshot{};
         }
     }
 
@@ -1363,6 +1623,22 @@ bool EngineGtController::VerifyActiveHandshake(int verifyTick, std::string& outR
                     std::string normalized;
                     void* gusCdo = m_refl->FindGameUserSettingsCdo();
                     if (m_refl->IsValidObject(gusCdo) && NormalizeSetResSpec(av.setResCmd, normalized)) {
+                        GusDisplaySnapshot curGus{};
+                        int ow = 0, oh = 0;
+                        if (!m_savedState.origResCmd.empty()) ParseWxH(m_savedState.origResCmd, ow, oh);
+                        if (m_savedState.origGusDisplay.valid &&
+                            m_refl->SnapshotGusDisplaySettings(gusCdo, curGus) &&
+                            IsLiveGusUserThirdResolution(curGus, m_savedState.origGusDisplay, reqW, reqH, ow, oh))
+                        {
+                            RecordUserDisplayTakeover(m_appliedSession, curGus);
+                            m_savedState.origGusDisplay = GusDisplaySnapshot{};
+                            m_savedState.origResCmd.clear();
+                            outReason = "user_third_resolution_takeover";
+                            return false;
+                        }
+                        if (m_savedState.origGusDisplay.valid) {
+                            (void)m_refl->RestoreGusDisplaySettings(gusCdo, m_savedState.origGusDisplay);
+                        }
                         if (m_refl->ApplyResolutionViaGus(gusCdo, normalized))
                             m_savedState.resolutionRoute = ResolutionRoute::GameSettings;
                     }
@@ -1402,10 +1678,11 @@ bool EngineGtController::VerifyActiveHandshake(int verifyTick, std::string& outR
         std::string scsOvr    = ToLowerAscii(av.opts.zcSourceCs);
         if (scsOvr == "auto") scsOvr.clear();
 
+        const bool allowEngineHdrFallback = !st.swapchainColorSpaceExplicit && (st.swapchainColorSpace == 0);
         const bool isHdr10Src = (scsOvr == "hdr10" || scsOvr == "hdr10_pq" || scsOvr == "pq") ||
-            (scsOvr.empty() && (st.swapchainColorSpace == 12 || (st.swapchainColorSpace == 0 && av.detectedHdrCs == "hdr10_pq")));
+            (scsOvr.empty() && (st.swapchainColorSpace == 12 || (allowEngineHdrFallback && av.detectedHdrCs == "hdr10_pq")));
         const bool isScrgbSrc = (scsOvr == "scrgb" || scsOvr == "linear") ||
-            (scsOvr.empty() && (st.swapchainColorSpace == 1 || (st.swapchainColorSpace == 0 && av.detectedHdrCs == "scrgb")));
+            (scsOvr.empty() && (st.swapchainColorSpace == 1 || (allowEngineHdrFallback && av.detectedHdrCs == "scrgb")));
 
         const bool effAllow10      = av.opts.zcAllow10Bit && (codecHint != "h264") && st.hw10Bit;
         const bool output10Bit     = effAllow10 && (isFp16 || isR10 || isHdr10Src || isScrgbSrc);
@@ -1507,14 +1784,123 @@ bool EngineGtController::FlushDeferredRestore() {
     }
 
     // Restore display mode BEFORE CVars (exact reverse order of `PrepareDeterministicOnGameThread`)!
+    auto resolveDisplayFilter = [&](const std::string& activeCmd, const std::string& origCmd,
+                                    int& tw, int& th, int& ow, int& oh) {
+        tw = th = ow = oh = 0;
+        if (!activeCmd.empty()) ParseWxH(activeCmd, tw, th);
+        if (tw <= 0 || th <= 0) {
+            if (st.tempWinW > 0 && st.tempWinH > 0) {
+                tw = st.tempWinW;
+                th = st.tempWinH;
+            }
+        }
+        if (!origCmd.empty()) ParseWxH(origCmd, ow, oh);
+        if ((ow <= 0 || oh <= 0) && st.origWinW > 0 && st.origWinH > 0) {
+            ow = st.origWinW;
+            oh = st.origWinH;
+        }
+    };
+    auto checkUserThirdResBeforeRestore = [&](const std::string& activeCmd, const std::string& origCmd, GusDisplaySnapshot* outCur = nullptr) -> bool {
+        if (!st.origGusDisplay.valid || !m_refl || m_unloadAbortCurrentGtOp) return false;
+        void* gusCdoNow = m_refl->FindGameUserSettingsCdo();
+        if (!m_refl->IsValidObject(gusCdoNow)) return false;
+        GusDisplaySnapshot cur{};
+        if (!m_refl->SnapshotGusDisplaySettings(gusCdoNow, cur) || !cur.valid) return false;
+        int tw = 0, th = 0, ow = 0, oh = 0;
+        resolveDisplayFilter(activeCmd, origCmd, tw, th, ow, oh);
+        if (IsLiveGusUserThirdResolution(cur, st.origGusDisplay, tw, th, ow, oh)) {
+            if (outCur) *outCur = cur;
+            return true;
+        }
+        return false;
+    };
+    auto restoreAndArmGusDisplay = [&](int guardTicks, uint64_t guardMs, const std::string& activeCmd, const std::string& origCmd) -> bool {
+        if (!st.origGusDisplay.valid) return true;
+        GusDisplaySnapshot thirdCur{};
+        if (checkUserThirdResBeforeRestore(activeCmd, origCmd, &thirdCur)) {
+            RecordUserDisplayTakeover(m_activeRestoreSessionId ? m_activeRestoreSessionId : m_appliedSession, thirdCur);
+            st.origGusDisplay = GusDisplaySnapshot{};
+            ClearPostRestoreGusGuard();
+            return true;
+        }
+        const GusDisplaySnapshot savedSnap = st.origGusDisplay;
+        bool gusRestoredOk = false;
+        void* gusCdoRes = m_refl->FindGameUserSettingsCdo();
+        if (m_refl->IsValidObject(gusCdoRes)) {
+            gusRestoredOk = m_refl->RestoreGusDisplaySettings(gusCdoRes, savedSnap);
+            if (gusRestoredOk) {
+                GusDisplaySnapshot rb{};
+                // RestoreGusDisplaySettings uses viewportResizedOnly=true (leaves FullscreenMode untouched).
+                if (!m_refl->SnapshotGusDisplaySettings(gusCdoRes, rb) || !rb.valid ||
+                    rb.resX != savedSnap.resX || rb.resY != savedSnap.resY)
+                {
+                    gusRestoredOk = false;
+                }
+            }
+        }
+        if (gusRestoredOk) {
+            st.origGusDisplay = GusDisplaySnapshot{};
+        }
+        if (gusRestoredOk && !m_unloadAbortCurrentGtOp && !m_deferredExitRestorePending && !m_hasSavedState) {
+            m_postRestoreGusGuard                = PostRestoreGusGuard{};
+            m_postRestoreGusGuard.snap           = savedSnap;
+            int tw = 0, th = 0, ow = 0, oh = 0;
+            resolveDisplayFilter(activeCmd, origCmd, tw, th, ow, oh);
+            m_postRestoreGusGuard.tempW          = tw;
+            m_postRestoreGusGuard.tempH          = th;
+            m_postRestoreGusGuard.origW          = ow;
+            m_postRestoreGusGuard.origH          = oh;
+            m_postRestoreGusGuard.remainingTicks = guardTicks;
+            m_postRestoreGusGuard.deadlineMs     = GetTickCount64() + guardMs;
+            m_postRestoreGusGuard.lastWriteOk    = true;
+            m_hasPostRestoreGusGuardAtomic.store(true, std::memory_order_release);
+        }
+        return gusRestoredOk;
+    };
     if (!st.origResCmd.empty()) {
+        GusDisplaySnapshot thirdCurRes{};
         if (m_hasSavedState && !m_savedState.activeSetResCmd.empty() && !m_savedState.origResCmd.empty()) {
             st.origResCmd.clear();
+            if (m_savedState.origGusDisplay.valid) st.origGusDisplay = GusDisplaySnapshot{};
+        } else if (checkUserThirdResBeforeRestore(st.activeSetResCmd, st.origResCmd, &thirdCurRes)) {
+            // User deliberately switched to a third resolution before restore (during Recording/Draining):
+            // preserve both live resolution and GUS settings without arming post-restore overwrite guard.
+            RecordUserDisplayTakeover(m_activeRestoreSessionId ? m_activeRestoreSessionId : m_appliedSession, thirdCurRes);
+            st.origResCmd.clear();
+            st.origGusDisplay = GusDisplaySnapshot{};
+            ClearPostRestoreGusGuard();
         } else if (HasLiveWorld(worldCtx) && m_refl->IsValidObject(ksl)) {
             void* pcArg = HasLiveWorld(activePc) ? activePc : nullptr;
             if (ApplyDisplayMode(ksl, worldCtx, pcArg, st, true)) {
+                const std::string restoredActive = st.activeSetResCmd;
+                const std::string restoredOrig   = st.origResCmd;
+                // F-P2-09: Preserve original live and temporary dimensions BEFORE clearing origResCmd so
+                // if the subsequent GUS display restore fails, retries do NOT misclassify the restored
+                // live resolution as a user third-resolution edit when menu != live resolution!
+                int origLiveW = 0, origLiveH = 0;
+                if (ParseWxH(restoredOrig, origLiveW, origLiveH) && origLiveW > 0 && origLiveH > 0) {
+                    st.origWinW = origLiveW;
+                    st.origWinH = origLiveH;
+                }
+                int actTmpW = 0, actTmpH = 0;
+                if (ParseWxH(restoredActive, actTmpW, actTmpH) && actTmpW > 0 && actTmpH > 0) {
+                    st.tempWinW = actTmpW;
+                    st.tempWinH = actTmpH;
+                }
                 st.origResCmd.clear();
+                (void)restoreAndArmGusDisplay(8, 5000u, restoredActive, restoredOrig);
             }
+        }
+    } else if (st.origGusDisplay.valid) {
+        GusDisplaySnapshot thirdCurRes{};
+        if (m_hasSavedState && m_savedState.origGusDisplay.valid) {
+            st.origGusDisplay = GusDisplaySnapshot{};
+        } else if (checkUserThirdResBeforeRestore(st.activeSetResCmd, st.origResCmd, &thirdCurRes)) {
+            RecordUserDisplayTakeover(m_activeRestoreSessionId ? m_activeRestoreSessionId : m_appliedSession, thirdCurRes);
+            st.origGusDisplay = GusDisplaySnapshot{};
+            ClearPostRestoreGusGuard();
+        } else {
+            (void)restoreAndArmGusDisplay(6, 4000u, st.activeSetResCmd, "");
         }
     }
     if (m_unloadAbortCurrentGtOp) {
@@ -1681,9 +2067,28 @@ bool EngineGtController::HandoffCameraCutsFromOlderLayerOnGt(
 
 bool EngineGtController::RestoreEngineStateSyncOnGameThread() {
     ScopedGtOpDepth opGuard(*this);
-    if (!m_hasSavedState && !m_hasDeferredRestore) return true;
+    if (!m_hasSavedState && !m_hasDeferredRestore) {
+        if (m_postRestoreGusGuard.snap.valid) {
+            const bool stillArmed = SweepPostRestoreGusGuardOnce();
+            if (stillArmed && !m_postRestoreGusGuard.lastWriteOk &&
+                !m_unloadAbortCurrentGtOp && !m_deferredExitRestorePending)
+            {
+                PromotePostRestoreGusGuardToDeferredOnGt();
+                ClearPostRestoreGusGuard();
+                DrainPendingSyncGusOnGt();
+                SyncAtomicFlags();
+                return false;
+            }
+        }
+        DrainPendingSyncGusOnGt();
+        SyncAtomicFlags();
+        return true;
+    }
     MergeSavedIntoDeferredLockedOnGt();
     const bool done = FlushDeferredRestore();
+    if (done) {
+        DrainPendingSyncGusOnGt();
+    }
     SyncAtomicFlags();
     return done;
 }
@@ -1831,6 +2236,7 @@ void EngineGtController::ProcessQueuedWork(bool allowVerify) {
         }
 
         if (work.action == GtWorkItem::Action::Restore) {
+            m_activeRestoreSessionId = work.sessionId;
             if (m_sink && !m_sink->BeforeEngineRestoreOnGameThread(work.sessionId)) {
                 if (m_hasSavedState || m_hasDeferredRestore) {
                     MergeSavedIntoDeferredLockedOnGt();
@@ -1844,6 +2250,22 @@ void EngineGtController::ProcessQueuedWork(bool allowVerify) {
             } else if (m_hasDeferredRestore) {
                 FlushDeferredRestore();
             }
+        } else if (work.action == GtWorkItem::Action::SyncGusDisplay) {
+            if (m_postRestoreGusGuard.snap.valid && !m_hasSavedState && !m_hasDeferredRestore) {
+                if (SweepPostRestoreGusGuardOnce()) {
+                    m_postRestoreGusGuard.remainingTicks = std::max(m_postRestoreGusGuard.remainingTicks, 6);
+                    m_postRestoreGusGuard.deadlineMs     = std::max(m_postRestoreGusGuard.deadlineMs, GetTickCount64() + 1500u);
+                }
+            }
+            {
+                std::lock_guard lock(m_queueMu);
+                const uint32_t cur = m_pendingSyncGusCount.load(std::memory_order_relaxed);
+                if (cur > 0u) m_pendingSyncGusCount.store(cur - 1u, std::memory_order_release);
+            }
+            SyncAtomicFlags();
+            if (work.doneSignal && work.doneSignal->hEvt) {
+                SetEvent(static_cast<HANDLE>(work.doneSignal->hEvt));
+            }
         } else if (work.action == GtWorkItem::Action::ProbeHdr) {
             const LiveCaptureStatusSnapshot st = m_sink->QueryLiveStatus();
             if (st.state == "starting" && st.sessionId == work.sessionId) {
@@ -1851,9 +2273,10 @@ void EngineGtController::ProcessQueuedWork(bool allowVerify) {
                 m_sink->SubmitEngineAck(work.sessionId, true, "", detHdr);
             }
         } else if (work.action == GtWorkItem::Action::Apply) {
-            const LiveCaptureStatusSnapshot st = m_sink->QueryLiveStatus();
-            if (st.state == "starting" && st.sessionId == work.sessionId) {
+            if (m_sink->IsSessionStarting(work.sessionId)) {
                 ResetPendingHandshakeState();
+                ClearUserDisplayTakeover();
+                m_activeRestoreSessionId = 0;
                 m_appliedSession = work.sessionId;
                 ParsedEngineOptions opts{};
                 if (!ParseOptionsJson(work.optionsJson, opts)) {
@@ -1869,6 +2292,9 @@ void EngineGtController::ProcessQueuedWork(bool allowVerify) {
                     m_activeVerify       = std::move(av);
                     m_hasPendingVerify   = true;
                     m_pendingVerifyTicks = 0;
+                    m_verifyDeadlineMs   = (m_activeVerify.opts.asyncResTimeoutMs > 0)
+                        ? (GetTickCount64() + m_activeVerify.opts.asyncResTimeoutMs)
+                        : 0;
                     m_skipConfirmTicks   = allowVerify ? 0 : 1;
                     m_lastVerifyReason.clear();
                     appliedThisTick      = true;
@@ -1890,8 +2316,7 @@ void EngineGtController::ProcessQueuedWork(bool allowVerify) {
     // Retry deferred `apply` when worldCtx was transiently nil mid-map-load (up to 8 ticks).
     if (m_unloadAbortCurrentGtOp) return;
     if (allowVerify && m_hasPendingApply && !appliedThisTick) {
-        const LiveCaptureStatusSnapshot st = m_sink->QueryLiveStatus();
-        if (!(st.state == "starting" && st.sessionId == m_appliedSession)) {
+        if (!m_sink->IsSessionStarting(m_appliedSession)) {
             RestoreEngineStateSyncOnGameThread();
             ResetPendingHandshakeState();
         } else {
@@ -1905,6 +2330,9 @@ void EngineGtController::ProcessQueuedWork(bool allowVerify) {
                 m_activeVerify       = std::move(av);
                 m_hasPendingVerify   = true;
                 m_pendingVerifyTicks = 0;
+                m_verifyDeadlineMs   = (m_activeVerify.opts.asyncResTimeoutMs > 0)
+                    ? (GetTickCount64() + m_activeVerify.opts.asyncResTimeoutMs)
+                    : 0;
                 m_lastVerifyReason.clear();
                 appliedThisTick      = true;
             } else if (transientWorld && m_pendingApplyTicks < 8) {
@@ -1927,6 +2355,30 @@ void EngineGtController::ProcessQueuedWork(bool allowVerify) {
             ++m_pendingVerifyTicks;
             std::string reason;
             if (VerifyActiveHandshake(m_pendingVerifyTicks, reason)) {
+                // Undo any deferred `UGameEngine::OnViewportResized` write into `UGameUserSettings` as soon
+                // as the resized SwapChain is verified (keeping `origGusDisplay` intact for stop-time restore too).
+                if (m_hasSavedState && m_savedState.origGusDisplay.valid && !m_unloadAbortCurrentGtOp) {
+                    void* gusCdoNow = m_refl->FindGameUserSettingsCdo();
+                    if (m_refl->IsValidObject(gusCdoNow)) {
+                        GusDisplaySnapshot cur{};
+                        int tw = 0, th = 0, ow = 0, oh = 0;
+                        if (!m_savedState.activeSetResCmd.empty()) ParseWxH(m_savedState.activeSetResCmd, tw, th);
+                        if ((tw <= 0 || th <= 0) && m_savedState.tempWinW > 0 && m_savedState.tempWinH > 0) {
+                            tw = m_savedState.tempWinW;
+                            th = m_savedState.tempWinH;
+                        }
+                        if (!m_savedState.origResCmd.empty()) ParseWxH(m_savedState.origResCmd, ow, oh);
+                        if (m_refl->SnapshotGusDisplaySettings(gusCdoNow, cur) &&
+                            IsLiveGusUserThirdResolution(cur, m_savedState.origGusDisplay, tw, th, ow, oh))
+                        {
+                            RecordUserDisplayTakeover(m_appliedSession, cur);
+                            m_savedState.origGusDisplay = GusDisplaySnapshot{};
+                            m_savedState.origResCmd.clear();
+                        } else {
+                            (void)m_refl->RestoreGusDisplaySettings(gusCdoNow, m_savedState.origGusDisplay);
+                        }
+                    }
+                }
                 auto lagVer = m_refl->ReadCvarFloat(m_refl->FindKismetSystemLibraryCdo(), L"r.OneFrameThreadLag");
                 const bool lagOk = lagVer.has_value() ? (std::fabs(*lagVer) <= 0.001) : m_activeVerify.oneFrameLagZeroVerified;
                 m_oneFrameLagZeroVerifiedAtomic.store(lagOk, std::memory_order_release);
@@ -1942,10 +2394,39 @@ void EngineGtController::ProcessQueuedWork(bool allowVerify) {
                 }
             } else {
                 m_lastVerifyReason = reason.empty() ? "verification_failed" : reason;
-                if (m_pendingVerifyTicks >= 8) {
+                const bool useMonotonicResDeadline =
+                    (m_verifyDeadlineMs > 0 && m_lastVerifyReason == "swapchain_res_pending");
+                const bool timedOut = useMonotonicResDeadline
+                    ? (GetTickCount64() >= m_verifyDeadlineMs)
+                    : (m_pendingVerifyTicks >= 8);
+                if (timedOut) {
                     m_sink->SubmitEngineAck(m_appliedSession, false, m_lastVerifyReason, "");
                     RestoreEngineStateSyncOnGameThread();
                     ResetPendingHandshakeState();
+                }
+            }
+        }
+    }
+
+    // Brief post-restore sweep to undo any delayed `UGameEngine::OnViewportResized` fired after
+    // `ApplyDisplayMode` restore or `CaptureWindowSession::EndSession()`. Zero overhead once expired.
+    if (!m_unloadAbortCurrentGtOp && m_postRestoreGusGuard.snap.valid &&
+        !m_hasSavedState && !m_hasDeferredRestore)
+    {
+        if (SweepPostRestoreGusGuardOnce()) {
+            if (allowVerify) {
+                --m_postRestoreGusGuard.remainingTicks;
+            }
+            if (m_postRestoreGusGuard.remainingTicks <= 0 || GetTickCount64() >= m_postRestoreGusGuard.deadlineMs) {
+                if (m_unloadAbortCurrentGtOp || m_deferredExitRestorePending) {
+                    // F-P2-09: Re-entrant unload coincided with final guard sweep; keep m_postRestoreGusGuard
+                    // intact so ScopedGtOpDepth::~ScopedGtOpDepth() sweeps and promotes it cleanly on unwind!
+                } else {
+                    if (!m_postRestoreGusGuard.lastWriteOk) {
+                        PromotePostRestoreGusGuardToDeferredOnGt();
+                    }
+                    ClearPostRestoreGusGuard();
+                    SyncAtomicFlags();
                 }
             }
         }
@@ -1964,7 +2445,8 @@ bool EngineGtController::OnGameThreadCallback(bool authoritativeFrameTick, doubl
     ScopedGtOpDepth opGuard(*this);
     const bool forceDrain = m_forceImmediateDrain.exchange(false, std::memory_order_acq_rel);
     const bool urgent = forceDrain || m_hasQueuedWorkAtomic.load(std::memory_order_acquire);
-    const bool fullResolve = urgent || m_hasDeferredRestore || m_hasPendingApply || m_hasPendingVerify;
+    const bool fullResolve = urgent || m_hasDeferredRestore || m_hasPendingApply ||
+                             m_hasPendingVerify || m_postRestoreGusGuard.snap.valid;
     if (authoritativeFrameTick && !fullResolve && !m_hasSavedState && !m_sink->HasActiveCaptureSession())
     {
         // Idle authoritative EngineTick/ViewportTick: skip UE4SS reflection scans while keeping `game_ticks` live.

@@ -83,18 +83,32 @@ $DllOut = Join-Path $Root "Mods\UECapture\dlls\main.dll"
 Write-Host "[UECapture] Built pure C++ UE4SS Mod: $DllOut ($((Get-Item $DllOut).Length) bytes)" -ForegroundColor Green
 
 if ($RunBench) {
-    $PyExe = (Get-Command python -ErrorAction Stop).Source
-    Invoke-HiddenTool $PyExe ('-X utf8 "' + (Join-Path $Root "tests\verify_pe_and_abi.py") + '" --expect-profile "' + $AbiProfile + '"')
-
-    $GtExe = Join-Path $BuildDir "bin\verify_game_thread_cpp.exe"
-    Invoke-HiddenTool $GtExe ''
-
-    $DetAudExe = Join-Path $BuildDir "bin\verify_deterministic_audio_cpp.exe"
-    if (Test-Path $DetAudExe) {
-        Invoke-HiddenTool $DetAudExe ('"{0}" "{1}"' -f $DllOut, (Join-Path $BuildDir "det_audio_out"))
+    $ResolveBinExe = {
+        param([string]$ExeName)
+        $candidates = @(
+            (Join-Path $BuildDir (Join-Path "bin" (Join-Path $Config $ExeName))),
+            (Join-Path $BuildDir (Join-Path "bin" $ExeName))
+        )
+        foreach ($cand in $candidates) {
+            if (Test-Path -LiteralPath $cand) { return $cand }
+        }
+        throw "Required test executable '$ExeName' not found under '$BuildDir\bin' (Config=$Config)."
     }
 
-    $BenchExe = Join-Path $BuildDir "bin\synthetic_swapchain_bench.exe"
+    if ($Config -eq 'Release') {
+        $PyExe = (Get-Command python -ErrorAction Stop).Source
+        Invoke-HiddenTool $PyExe ('-X utf8 "' + (Join-Path $Root "tests\verify_pe_and_abi.py") + '" --expect-profile "' + $AbiProfile + '"')
+    } else {
+        Write-Host "[UECapture] Skipping verify_pe_and_abi.py for non-Release config '$Config' (Release CRT ABI check)." -ForegroundColor Yellow
+    }
+
+    $GtExe = & $ResolveBinExe "verify_game_thread_cpp.exe"
+    Invoke-HiddenTool $GtExe ''
+
+    $DetAudExe = & $ResolveBinExe "verify_deterministic_audio_cpp.exe"
+    Invoke-HiddenTool $DetAudExe ('"{0}" "{1}"' -f $DllOut, (Join-Path $BuildDir "det_audio_out"))
+
+    $BenchExe = & $ResolveBinExe "synthetic_swapchain_bench.exe"
     $OutDir   = Join-Path $BuildDir "test_outputs"
     $benchArgs = '"{0}" "{1}"' -f $DllOut, $OutDir
     if ($Lightweight) { $benchArgs += ' --lightweight' }

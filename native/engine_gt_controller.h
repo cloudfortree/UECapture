@@ -69,6 +69,7 @@ struct LiveCaptureStatusSnapshot {
     uint32_t    swapchainHeight     = 0;
     std::string swapchainFormat;    // e.g. "B8G8R8A8_UNORM", "R10G10B10A2_UNORM", "R16G16B16A16_FLOAT"
     int         swapchainColorSpace = 0;
+    bool        swapchainColorSpaceExplicit = false;
     bool        hw10Bit             = true;
     bool        uavBgra8            = true;
     double      vramMib             = 0.0;
@@ -78,14 +79,39 @@ struct LiveCaptureStatusSnapshot {
 
 struct GtWorkItem {
     enum class Action : uint8_t {
-        Apply    = 1,
-        ProbeHdr = 2,
-        Restore  = 3
+        Apply          = 1,
+        ProbeHdr       = 2,
+        Restore        = 3,
+        SyncGusDisplay = 4
     };
-    Action      action      = Action::Restore;
-    uint64_t    sessionId   = 0;
-    uint64_t    worldGen    = 0;
-    std::string optionsJson; // For Apply: normalized engine_capture_options JSON (with _zc_hints)
+    Action                             action      = Action::Restore;
+    uint64_t                           sessionId   = 0;
+    uint64_t                           worldGen    = 0;
+    std::string                        optionsJson; // For Apply: normalized engine_capture_options JSON (with _zc_hints)
+    std::shared_ptr<RestoreIdleSignal> doneSignal;  // Optional completion signal (e.g. post-EndSession SyncGusDisplay)
+};
+
+// In-memory `UGameUserSettings` display/menu snapshot captured BEFORE any temporary window/resolution
+// change so deferred `UGameEngine::OnViewportResized` writes in `EWindowMode::Windowed` (which
+// `UGameEngine::PreExit()` later flushes via `SaveSettings()`) can never persist to `GameUserSettings.ini`.
+struct GusDisplaySnapshot {
+    static constexpr size_t kIntFieldCount = 14;
+    struct IntField {
+        const wchar_t* name  = nullptr;
+        int32_t        value = 0;
+        bool           saved = false;
+    };
+    bool     valid     = false;
+    int32_t  resX      = 0;
+    int32_t  resY      = 0;
+    int32_t  mode      = -1; // 0=f, 1=wf, 2=w
+    IntField fields[kIntFieldCount]{};
+    bool     haveHdr   = false;
+    bool     hdr       = false;
+    bool     haveScale = false;
+    double   scale     = 0.0;
+    double   minScale  = 0.0;
+    double   maxScale  = 0.0;
 };
 
 // Pure abstract GameThread-only Unreal reflection contract.
@@ -137,6 +163,9 @@ public:
     virtual bool ReadOriginalResCmd(void* gusCdo, std::string& outResCmd) = 0;
     // Apply a normalized r.SetRes command without committing the user's menu settings.
     virtual bool ApplyResolutionViaGus(void* gusCdo, const std::string& normalizedCmd) = 0;
+    // Snapshot/restore in-memory `UGameUserSettings` display/menu fields WITHOUT calling `Apply*` or `SaveSettings`.
+    virtual bool SnapshotGusDisplaySettings(void* /*gusCdo*/, GusDisplaySnapshot& /*outSnap*/) { return false; }
+    virtual bool RestoreGusDisplaySettings(void* /*gusCdo*/, const GusDisplaySnapshot& /*snap*/) { return false; }
     virtual bool ReadGameUserSettingCvar(void* gusCdo, const std::string& cvarName, double& outVal) {
         (void)gusCdo; (void)cvarName; (void)outVal;
         return false;
@@ -198,9 +227,17 @@ public:
     virtual void NotifyGameTick() = 0;
     virtual bool HasActiveCaptureSession() const { return true; }
     virtual LiveCaptureStatusSnapshot QueryLiveStatus() = 0;
+    // Lightweight session/state probe without DXGI VRAM budget queries (`PERF-06`).
+    virtual bool IsSessionStarting(uint64_t sessionId) {
+        const LiveCaptureStatusSnapshot st = QueryLiveStatus();
+        return st.state == "starting" && st.sessionId == sessionId;
+    }
     virtual bool SubmitEngineAck(uint64_t sessionId, bool applied, const std::string& error, const std::string& detectedColorSpace) = 0;
     virtual uint64_t AllocateCrossModuleApplySeq() { return 0; }
     virtual bool BeforeEngineRestoreOnGameThread(uint64_t /*sessionId*/) { return true; }
+    virtual bool HasPendingWindowResize(uint64_t /*sessionId*/) const { return false; }
+    virtual bool GetPendingWindowResizeSize(uint64_t /*sessionId*/, uint32_t& /*outW*/, uint32_t& /*outH*/) const { return false; }
+    virtual bool ApplyPendingWindowResizeOnGameThread(uint64_t /*sessionId*/, std::string& /*outErr*/) { return true; }
     virtual bool TryHandoffCameraCutToNewerLayer(
         const WeakObjectHandle& /*seqPlayer*/, uint64_t /*engApplySeq*/, bool /*origWasDisabled*/)
     {
@@ -257,7 +294,19 @@ public:
 
     // Thread-safe atomic snapshots (safe to read from Pipe/Uninstall threads without touching GT-only fields!).
     uint64_t GetCurrentWorldGeneration() const { return m_worldGenAtomic.load(std::memory_order_acquire); }
-    bool HasSavedOrDeferredState() const { return m_hasSavedOrDeferredAtomic.load(std::memory_order_acquire); }
+    bool HasSavedOrDeferredState() const {
+        return m_hasSavedOrDeferredAtomic.load(std::memory_order_acquire) ||
+               m_pendingSyncGusCount.load(std::memory_order_acquire) > 0u;
+    }
+    bool HasPostRestoreGusGuard() const { return m_hasPostRestoreGusGuardAtomic.load(std::memory_order_acquire); }
+    struct UserDisplayTakeover {
+        bool     active    = false;
+        uint32_t resX      = 0;
+        uint32_t resY      = 0;
+        int32_t  mode      = -1; // 0=f, 1=wf, 2=w
+        uint64_t sessionId = 0;
+    };
+    UserDisplayTakeover ConsumeUserDisplayTakeover(uint64_t sessionId = 0);
     bool IsOneFrameThreadLagZeroVerified(uint64_t sessionId) const {
         return m_oneFrameLagZeroVerifiedAtomic.load(std::memory_order_acquire) &&
                (sessionId == 0 || m_oneFrameLagVerifiedSidAtomic.load(std::memory_order_acquire) == sessionId);
@@ -286,14 +335,19 @@ private:
         std::vector<SavedCameraCut> origCameraCuts;
         std::string                 origResCmd;
         std::string                 activeSetResCmd;
+        int                         tempWinW        = 0;
+        int                         tempWinH        = 0;
+        int                         origWinW        = 0;
+        int                         origWinH        = 0;
         ResolutionRoute             resolutionRoute = ResolutionRoute::Console;
+        GusDisplaySnapshot          origGusDisplay{};
         WeakObjectHandle            hud{};
         bool                        wasHudVisible       = true;
         CameraFadeSnapshot          cameraFade{};
 
         bool HasPending() const {
             return hadGe || hadTimeDilation || !origCvars.empty() || !origResCmd.empty() ||
-                   !origCameraCuts.empty() || !hud.IsNull() || cameraFade.hadState;
+                   origGusDisplay.valid || !origCameraCuts.empty() || !hud.IsNull() || cameraFade.hadState;
         }
     };
 
@@ -322,6 +376,7 @@ private:
         bool                        disableCameraCuts   = false;
         bool                        allowUnverifiedDelta= false;
         bool                        deterministicAudio  = false;
+        uint32_t                    asyncResTimeoutMs   = 0; // Monotonic deadline for async source_size convergence (`Stage B3`)
         bool                        hasOneFrameThreadLag= false;
         double                      oneFrameThreadLag   = 0.0;
         std::string                 superRealtime;
@@ -394,6 +449,12 @@ private:
     void DispatchGtTick(bool isNewFrame);
     void ProcessQueuedWork(bool allowVerify);
     void MergeSavedIntoDeferredLockedOnGt();
+    void RecordUserDisplayTakeover(uint64_t sessionId, const GusDisplaySnapshot& cur);
+    void ClearUserDisplayTakeover();
+    void ClearPostRestoreGusGuard();
+    bool SweepPostRestoreGusGuardOnce();
+    void PromotePostRestoreGusGuardToDeferredOnGt();
+    void DrainPendingSyncGusOnGt();
     void SyncAtomicFlags();
 
     struct ScopedGtOpDepth {
@@ -410,9 +471,13 @@ private:
     std::mutex                                      m_queueMu;
     std::deque<GtWorkItem>                          m_workQueue;
     std::vector<std::shared_ptr<RestoreIdleSignal>> m_restoreSignals;
+    UserDisplayTakeover                             m_userDisplayTakeover{};
+    uint64_t                                        m_activeRestoreSessionId = 0;
     std::atomic<bool>                  m_forceImmediateDrain{ false };
     std::atomic<bool>                  m_hasQueuedWorkAtomic{ false };
+    std::atomic<uint32_t>              m_pendingSyncGusCount{ 0 };
     std::atomic<bool>                  m_hasSavedOrDeferredAtomic{ false };
+    std::atomic<bool>                  m_hasPostRestoreGusGuardAtomic{ false };
     std::atomic<uint64_t>              m_worldGenAtomic{ 1 };
     std::atomic<bool>                  m_oneFrameLagZeroVerifiedAtomic{ false };
     std::atomic<uint64_t>              m_oneFrameLagVerifiedSidAtomic{ 0 };
@@ -423,6 +488,17 @@ private:
     bool                  m_hasDeferredRestore = false;
     EngineOverrideState   m_deferredRestore{};
 
+    struct PostRestoreGusGuard {
+        GusDisplaySnapshot snap{};
+        int32_t            tempW          = 0;
+        int32_t            tempH          = 0;
+        int32_t            origW          = 0;
+        int32_t            origH          = 0;
+        int                remainingTicks = 0;
+        uint64_t           deadlineMs     = 0;
+        bool               lastWriteOk    = true;
+    } m_postRestoreGusGuard{};
+
     uint64_t              m_appliedSession     = 0;
     bool                  m_hasPendingApply    = false;
     ParsedEngineOptions   m_pendingApplyOpts{};
@@ -431,6 +507,7 @@ private:
     bool                  m_hasPendingVerify   = false;
     ActiveVerification    m_activeVerify{};
     int                   m_pendingVerifyTicks = 0;
+    uint64_t              m_verifyDeadlineMs   = 0;
     int                   m_skipConfirmTicks   = 0;
     std::string           m_lastVerifyReason;
 

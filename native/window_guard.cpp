@@ -1,4 +1,5 @@
 #include "window_guard.h"
+#include "background_input_guard.h"
 #include "minhook_lite.h"
 #include <dwmapi.h>
 #include <shobjidl.h>
@@ -229,7 +230,11 @@ BOOL WINAPI BackgroundShow(HWND hwnd, int cmd) {
                 SetPropW(hwnd, kMaskProp, reinterpret_cast<HANDLE>(HiddenConsole))) return FALSE;
         }
         if (cmd != SW_HIDE) PrepareFirstShow(hwnd);
-        if (cmd == SW_SHOW || cmd == SW_NORMAL || cmd == SW_RESTORE) cmd = SW_SHOWNOACTIVATE;
+        if (cmd == SW_SHOW || cmd == SW_NORMAL || cmd == SW_RESTORE ||
+            cmd == SW_SHOWMAXIMIZED || cmd == SW_SHOWDEFAULT)
+        {
+            cmd = SW_SHOWNOACTIVATE;
+        }
         if (cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED) cmd = SW_SHOWMINNOACTIVE;
     }
     return reinterpret_cast<decltype(&ShowWindow)>(g_show.original.load())(hwnd, cmd);
@@ -244,6 +249,7 @@ BOOL WINAPI BackgroundWindowPos(HWND hwnd, HWND after, int x, int y, int cx, int
 void GuardBootActivation() {
     if (!hook::PinModuleForProcessLifetime(reinterpret_cast<void*>(&BackgroundForeground))) return;
     g_bootBackground.store(true, std::memory_order_release);
+    BackgroundInputGuard::Instance().SetActive(true);
     g_style.Install(&SetWindowLongW, &BackgroundStyle);
     g_stylePtr.Install(&SetWindowLongPtrW, &BackgroundStylePtr);
     g_foreground.Install(&SetForegroundWindow, &BackgroundForeground);
@@ -434,6 +440,7 @@ BOOL CALLBACK UnmaskWindow(HWND hwnd, LPARAM result) {
 }
 
 bool DisarmMask(bool lowerMaskedBeforeUnmask = false) {
+    BackgroundInputGuard::Instance().SetActive(false);
     if (g_bootBackground.exchange(false)) {
         g_stylePtr.Remove();
         g_style.Remove();
@@ -595,6 +602,11 @@ bool BackgroundRequested() {
     return GetEnvironmentVariableW(L"UECAP_BACKGROUND", value, _countof(value)) == 1 && value[0] == L'1';
 }
 
+bool UnfocusedGuardRequested() {
+    wchar_t value[4]{};
+    return GetEnvironmentVariableW(L"UECAP_UNFOCUSED_GUARD", value, _countof(value)) == 1 && value[0] == L'1';
+}
+
 HWINEVENTHOOK WatchProcessWindows() {
     HMODULE mod = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -607,29 +619,43 @@ HWINEVENTHOOK WatchProcessWindows() {
 // The host can show its GUI while start_mod is still verifying the host ABI.
 // Cover that interval without doing any work in DllMain.
 LaunchWindowScope::LaunchWindowScope() {
-    if (!BackgroundRequested()) return;
-    Dwm();
-    m_watch = WatchProcessWindows();
-    ArmMask(nullptr, true, true);
-    GuardBootActivation();
-    m_pending = true;
+    if (BackgroundRequested()) {
+        Dwm();
+        m_watch = WatchProcessWindows();
+        ArmMask(nullptr, true, true);
+        GuardBootActivation();
+        m_pending = true;
+    }
+    if (UnfocusedGuardRequested()) {
+        BackgroundInputGuard::Instance().SetUnfocusedGuard(true);
+        m_pendingUnfocused = true;
+    }
 }
 
 LaunchWindowScope::~LaunchWindowScope() {
     if (m_watch) UnhookWinEvent(m_watch);
     if (m_pending && BackgroundRequested()) DisarmMask(); // rejected before Initialize
+    if (m_pendingUnfocused && UnfocusedGuardRequested()) {
+        BackgroundInputGuard::Instance().SetUnfocusedGuard(false); // rejected before Initialize
+    }
 }
 
 void WindowGuard::Initialize() {
     Dwm();
-    if (!BackgroundRequested()) return;
-    // Direct initialization by a custom loader has no UE4SS start_mod scope.
-    if (!g_bootBackground.load(std::memory_order_acquire)) GuardBootActivation();
-    SetEnvironmentVariableW(L"UECAP_BACKGROUND", nullptr);
-    m_launchedInBackground = true;
-    m_stickyIncludeSiblings = true;
-    m_stickyBottomActive.store(true, std::memory_order_release);
-    ArmMask(nullptr, true, true);
+    if (BackgroundRequested()) {
+        // Direct initialization by a custom loader has no UE4SS start_mod scope.
+        if (!g_bootBackground.load(std::memory_order_acquire)) GuardBootActivation();
+        SetEnvironmentVariableW(L"UECAP_BACKGROUND", nullptr);
+        m_launchedInBackground = true;
+        m_stickyIncludeSiblings = true;
+        m_stickyBottomActive.store(true, std::memory_order_release);
+        BackgroundInputGuard::Instance().SetActive(true);
+        ArmMask(nullptr, true, true);
+    }
+    if (UnfocusedGuardRequested()) {
+        SetEnvironmentVariableW(L"UECAP_UNFOCUSED_GUARD", nullptr);
+        BackgroundInputGuard::Instance().SetUnfocusedGuard(true);
+    }
 }
 
 void WindowGuard::UpdateEventHookOnWorker(bool shutdown) {
@@ -703,7 +729,9 @@ WindowStatus WindowGuard::ApplyMode(
             doHide          = !m_wasVisible && !m_wasIconic;
         }
         m_changedZOrder = false;
+        m_changedZOrderAtomic.store(false, std::memory_order_release);
         m_hasSavedState = false;
+        m_hasSavedStateAtomic.store(false, std::memory_order_release);
         m_savedFromBackground = false;
         m_savedHwnd = nullptr;
 
@@ -728,6 +756,7 @@ WindowStatus WindowGuard::ApplyMode(
     }
 
     bool actionOk      = true;
+    bool modifiedAny   = false;
     bool zorderApplied = false;
     if (effMode == "unocclude_bottom" || effMode == "unocclude_noactivate") {
         const DWORD selfPid   = GetCurrentProcessId();
@@ -741,19 +770,23 @@ WindowStatus WindowGuard::ApplyMode(
             m_wasIconic     = curIconic;
             m_wasVisible    = curVisible;
             m_hasSavedState = true;
+            m_hasSavedStateAtomic.store(true, std::memory_order_release);
             m_savedFromBackground = m_launchedInBackground;
         }
         if (effMode == "unocclude_bottom" && (!isFg || forceEvenIfForeground) && !m_changedZOrder) {
             m_precedingWindow = PrecedingWindowGroup(hwnd);
             m_wasTopmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
             m_changedZOrder = true;
+            m_changedZOrderAtomic.store(true, std::memory_order_release);
         }
 
         if (effMode == "unocclude_bottom" && enableStickyBottom && (!isFg || forceEvenIfForeground)) {
             actionOk = ArmMask(hwnd, includeSiblingWindows);
+            if (actionOk) modifiedAny = true;
         }
         const bool sameThread = (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId());
         if (curIconic || !curVisible) {
+            modifiedAny = true;
             if (sameThread) {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             } else {
@@ -764,9 +797,10 @@ WindowStatus WindowGuard::ApplyMode(
             const UINT swpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW |
                                   (sameThread ? 0u : SWP_ASYNCWINDOWPOS);
             if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
-                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, swpFlags);
+                if (SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, swpFlags)) modifiedAny = true;
             }
             const BOOL swpOk = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, swpFlags);
+            if (swpOk) modifiedAny = true;
             if (swpOk && !sameThread) {
                 for (int i = 0; i < 30; ++i) {
                     if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) break;
@@ -795,6 +829,7 @@ WindowStatus WindowGuard::ApplyMode(
                 }
                 m_stickyLastCheckMs = 0;
                 m_stickyBottomActive.store(true, std::memory_order_release);
+                BackgroundInputGuard::Instance().SetActive(true);
             }
         } else if (curIconic || !curVisible) {
             if (!sameThread) {
@@ -810,7 +845,40 @@ WindowStatus WindowGuard::ApplyMode(
     if (!actionOk && enableStickyBottom && !IsStickyBottomActive()) DisarmMask();
     WindowStatus st = PopulateWindowStatus(hwnd, effMode, IsStickyBottomActive());
     st.actionOk      = actionOk;
+    st.modifiedAny   = modifiedAny;
     st.zorderApplied = zorderApplied;
+    return st;
+}
+
+WindowStatus WindowGuard::RollbackSessionOverlay(bool disarmSticky, bool undoZOrderIfAdded) {
+    std::lock_guard guard(m_operations);
+    const bool wasBgLaunch = m_launchedInBackground || m_savedFromBackground;
+    bool clean = true;
+    if (disarmSticky) {
+        clean = DisarmLocked(wasBgLaunch);
+    }
+    HWND saved = nullptr;
+    DWORD ownerPid = 0;
+    if (m_savedHwnd) GetWindowThreadProcessId(m_savedHwnd, &ownerPid);
+    if (m_hasSavedState && ownerPid == GetCurrentProcessId()) {
+        saved = m_savedHwnd;
+    }
+    if (undoZOrderIfAdded && m_changedZOrder) {
+        const HWND previous = m_precedingWindow;
+        const bool wasTopmost = m_wasTopmost;
+        m_changedZOrder = false;
+        m_changedZOrderAtomic.store(false, std::memory_order_release);
+        if (saved && IsWindow(saved) && !wasBgLaunch) {
+            constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            if (wasTopmost) SetWindowPos(saved, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            const bool sameBand = IsWindow(previous) &&
+                ((GetWindowLongPtrW(previous, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) == wasTopmost;
+            SetWindowPos(saved, sameBand ? previous : (wasTopmost ? HWND_TOPMOST : HWND_TOP), 0, 0, 0, 0, flags);
+        }
+    }
+    HWND queryHwnd = saved ? saved : ResolveTargetWindow(nullptr, 0);
+    auto st = PopulateWindowStatus(queryHwnd, "rollback_overlay", IsStickyBottomActive());
+    st.actionOk = clean;
     return st;
 }
 

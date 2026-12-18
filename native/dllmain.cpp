@@ -1,6 +1,7 @@
 #define UECAP_EXPORTS
 #include "ue_capture_api.h"
 #include "capture_manager.h"
+#include "gpu_caps.h"
 #include "ue4ss_bridge.h"
 
 #include <intrin.h>
@@ -217,6 +218,10 @@ UECAP_API void uecap_set_observed_session_mute_for_test(int muted) {
 
 UECAP_API void uecap_set_one_frame_lag_verified_for_test(int verified) {
     uecap::CaptureManager::Instance().SetTestOneFrameThreadLagVerified(verified != 0);
+}
+
+UECAP_API void uecap_set_system_memory_override_for_test(int enabled, uint64_t avail_phys_bytes, uint64_t avail_commit_bytes) {
+    uecap::SetTestSystemMemoryOverride(enabled != 0, avail_phys_bytes, avail_commit_bytes);
 }
 
 UECAP_API uint32_t uecap_get_quarantined_audio_provider_count_for_test(void) {

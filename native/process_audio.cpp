@@ -408,10 +408,7 @@ void ProcessAudioRecorder::RunCaptureLoop() {
     }
 
     const uint64_t startQpcUs = QpcUs();
-    uint64_t wavOriginUs = startQpcUs, firstPacketUs = 0, firstPosition = 0;
-    uint64_t anchorPosition = 0, anchorUs = 0;
-    bool hardwareClockSeen = false;
-    bool devicePosAdvances = false;
+    WasapiPacketAligner aligner(startQpcUs);
     uint64_t firstNonZeroUs   = 0;
     uint64_t totalFrames      = 0;
     double   peakAbs          = 0.0;
@@ -460,69 +457,26 @@ void ProcessAudioRecorder::RunCaptureLoop() {
             UINT64 devicePosition = 0, packetQpc100ns = 0;
             const HRESULT getHr = cap->GetBuffer(&pData, &numFrames, &flags, &devicePosition, &packetQpc100ns);
             if (SUCCEEDED(getHr) && numFrames > 0) {
-                const bool validStamp = packetQpc100ns && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
-                const bool discont    = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
-                if (firstPacketUs && totalFrames > 0 && !discont && devicePosition > anchorPosition) {
-                    devicePosAdvances = true;
-                }
-                const uint64_t pktDurUs = uint64_t(numFrames) * 1000000ULL / 48000ULL;
-                const uint64_t packetUs = validStamp ? (packetQpc100ns / 10ULL) :
-                    (!firstPacketUs
-                     ? (nowUs > pktDurUs ? nowUs - pktDurUs : nowUs)
-                     : (devicePosAdvances && anchorUs && devicePosition > anchorPosition
-                        ? anchorUs + (devicePosition - anchorPosition) * 1000000ULL / 48000ULL
-                        : wavOriginUs + (totalFrames * 1000000ULL) / 48000ULL));
-                if (!firstPacketUs) {
-                    wavOriginUs = firstPacketUs = packetUs;
-                    firstPosition = devicePosition;
+                const bool tsErr   = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0;
+                const bool discont = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
+                const auto aligned = aligner.ProcessPacket(
+                    numFrames, devicePosition, packetQpc100ns, tsErr, discont, nowUs, totalFrames);
+                if (aligned.isFirstPacket) {
                     AcquireSRWLockExclusive(&m_lock);
-                    m_stats.startQpcUs = wavOriginUs;
-                    m_stats.firstPacketQpcUs = validStamp ? packetUs : 0;
-                    m_stats.firstDevicePosition = firstPosition;
+                    m_stats.startQpcUs          = aligner.wavOriginUs;
+                    m_stats.firstPacketQpcUs    = (!tsErr && packetQpc100ns) ? aligned.packetUs : 0;
+                    m_stats.firstDevicePosition = aligner.firstPosition;
                     ReleaseSRWLockExclusive(&m_lock);
                 }
-                if (validStamp && !hardwareClockSeen) {
-                    // Resolve a provisional first packet marked TIMESTAMP_ERROR against the
-                    // first valid hardware stamp, using recorded sample positions.
-                    // Note: `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` reports `devicePosition == 0` on all packets,
-                    // so only trust `devicePosition - firstPosition` when `devicePosAdvances` is proven (`UC-1`).
-                    const uint64_t elapsedFrames = (devicePosAdvances && devicePosition > firstPosition && !discont)
-                        ? (devicePosition - firstPosition)
-                        : totalFrames;
-                    const uint64_t elapsedUs = elapsedFrames * 1000000ULL / 48000ULL;
-                    if (packetUs >= elapsedUs) wavOriginUs = packetUs - elapsedUs;
-                    anchorUs = packetUs;
-                    anchorPosition = devicePosition;
-                    hardwareClockSeen = true;
+                if (aligned.firstHwClock) {
                     AcquireSRWLockExclusive(&m_lock);
-                    m_stats.startQpcUs = wavOriginUs;
-                    m_stats.firstPacketQpcUs = packetUs;
+                    m_stats.startQpcUs       = aligner.wavOriginUs;
+                    m_stats.firstPacketQpcUs = aligned.packetUs;
                     ReleaseSRWLockExclusive(&m_lock);
                 }
-                if (!anchorUs || (validStamp && discont)) {
-                    anchorUs = packetUs;
-                    anchorPosition = devicePosition;
-                }
-                uint64_t target = totalFrames;
-                if (devicePosAdvances && !discont && devicePosition >= anchorPosition && anchorUs >= wavOriginUs) {
-                    target = ((anchorUs - wavOriginUs) * 48000ULL + 500000ULL) / 1000000ULL + (devicePosition - anchorPosition);
-                } else if (validStamp) {
-                    const uint64_t qpcTarget = packetUs > wavOriginUs
-                        ? ((packetUs - wavOriginUs) * 48000ULL + 500000ULL) / 1000000ULL
-                        : 0ULL;
-                    // On `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`, `devicePosition` stays 0 on every packet while
-                    // `packetUs` advances by exact packet duration during active audio and jumps across idle silence gaps.
-                    // Preserve contiguous sample delivery within ±1 ms QPC jitter (`48` frames @ 48 kHz), while padding
-                    // idle silence gaps (`qpcTarget > totalFrames + 48`) or trimming genuine timestamp overlaps (`> 96` frames).
-                    if (qpcTarget > totalFrames + 48ULL || totalFrames > qpcTarget + 96ULL) {
-                        target = qpcTarget;
-                    }
-                }
-                padTo(target);
-                const UINT32 overlap = (totalFrames > target)
-                    ? static_cast<UINT32>(std::min<uint64_t>(numFrames, totalFrames - target))
-                    : 0u;
-                const UINT32 kept = numFrames - overlap;
+                padTo(aligned.targetFrame);
+                const UINT32 overlap = aligned.overlapFrames;
+                const UINT32 kept    = aligned.keptFrames;
                 if (pData) pData += static_cast<size_t>(overlap) * 8;
                 if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !pData) {
                     UINT32 rem = kept;
@@ -541,7 +495,7 @@ void ProcessAudioRecorder::RunCaptureLoop() {
                         const double v = std::fabs(static_cast<double>(fSamples[k]));
                         if (v > peakAbs) peakAbs = v;
                         if (firstNonZeroUs == 0 && v > 1e-5) {
-                            firstNonZeroUs = packetUs + (overlap + k / 2) * 1000000 / 48000;
+                            firstNonZeroUs = aligned.packetUs + (overlap + k / 2) * 1000000 / 48000;
                         }
                         sumSq += v * v;
                     }
@@ -570,8 +524,8 @@ void ProcessAudioRecorder::RunCaptureLoop() {
     }
 
     const uint64_t endQpcUs      = QpcUs();
-    if (SUCCEEDED(streamHr) && writeOk && endQpcUs > wavOriginUs) {
-        padTo((endQpcUs - wavOriginUs) * 48000 / 1000000);
+    if (SUCCEEDED(streamHr) && writeOk && endQpcUs > aligner.wavOriginUs) {
+        padTo((endQpcUs - aligner.wavOriginUs) * 48000 / 1000000);
     }
 
     client->Stop();

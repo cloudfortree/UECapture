@@ -24,6 +24,8 @@ struct NvZeroCopyConfig {
     uint32_t     height           = 1080;
     DXGI_FORMAT  inputFormat      = DXGI_FORMAT_B8G8R8A8_UNORM;
     double       fps              = 60.0;
+    uint32_t     fpsNum           = 0;          // Canonical rational FPS numerator (0 = derive from fps)
+    uint32_t     fpsDen           = 1;          // Canonical rational FPS denominator
     const std::atomic<double>* liveSubmitFps = nullptr;        // Actual accepted session frame rate on bound swapchain (`Perf #1`)!
     int          qp               = 20;
     bool         allow10Bit       = true;
@@ -102,6 +104,7 @@ public:
     uint64_t GetEncodedPackets() const { return m_packetsLocked.load(std::memory_order_relaxed); }
     uint64_t GetMuxedPackets() const { return m_packetsMuxed.load(std::memory_order_relaxed); }
     uint64_t GetCompressedBytes() const { return m_compressedBytes.load(std::memory_order_relaxed); }
+    uint32_t GetMuxQueueHighWatermark() const { return m_muxQueueHighWatermark.load(std::memory_order_relaxed); }
     int         GetActiveSplitMode() const { return m_activeSplitMode.load(std::memory_order_relaxed); }
     uint32_t    GetSplitReconfigAttempts() const { return m_splitReconfigAttempts.load(std::memory_order_relaxed); }
     uint32_t    GetSplitReconfigSuccesses() const { return m_splitReconfigSuccesses.load(std::memory_order_relaxed); }
@@ -144,8 +147,9 @@ private:
 
     bool ProcessSingleCompletedPacket(PendingPacket& pkt);
     bool EnqueueMuxChunk(const void* data, size_t len, int64_t ptsUs, bool isFramePacket);
+    bool EnqueueMuxChunkMove(std::vector<uint8_t>& buf, size_t len, int64_t ptsUs, bool isFramePacket);
     bool SpawnCopyMuxer(const std::wstring& ffmpegExe, const NvZeroCopyConfig& cfg, const std::string& resolvedCodec, std::string& outErr);
-    bool WriteMuxPipeRaw(const void* data, size_t len);
+    bool WriteMuxPipeRaw(const void* data, size_t len, HANDLE reusableOvEvt = nullptr);
     void EnqueueIvfFileHeader(const char fourcc[4], uint32_t w, uint32_t h, uint32_t tbNum, uint32_t tbDen);
 
     static DWORD WINAPI CompletionThreadProc(LPVOID param);
@@ -201,6 +205,7 @@ private:
     HANDLE                       m_pendingSpaceEvt   = nullptr;
     HANDLE                       m_stopAbortEvt      = nullptr; // Manual-reset abort event
     HANDLE                       m_completionThread  = nullptr;
+    std::vector<uint8_t>         m_completionScratchPkt; // Owned exclusively by CompletionThreadProc for O(1) swap into MuxRing (`PERF-02`)
     std::atomic<bool>            m_eosRequested{ false };
     std::atomic<bool>            m_completionFailed{ false };
     std::atomic<bool>            m_anySlotQuarantined{ false };
@@ -211,6 +216,7 @@ private:
     uint32_t                     m_muxWriteIdx       = 0;
     uint32_t                     m_muxReadIdx        = 0;
     uint32_t                     m_muxReadyCount     = 0;
+    std::atomic<uint32_t>        m_muxQueueHighWatermark{ 0 };
     HANDLE                       m_muxWakeEvt        = nullptr;
     HANDLE                       m_muxSpaceEvt       = nullptr;
     HANDLE                       m_muxThread         = nullptr;

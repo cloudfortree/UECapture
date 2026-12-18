@@ -3,7 +3,7 @@
 > 语言：[English](CLI_REFERENCE.md) | **简体中文**  
 > 对应控制端：[host/uecap_agent.py](../host/uecap_agent.py) ｜ 标准示例脚本：[examples/standard_capture.py](../examples/standard_capture.py)
 
-本文档按当前源码精确整理全部 CLI 全局参数、18 个子命令、JSON 结构字段、命名管道 RPC 专属字段、退出码、关键遥测字段与调用方高频避坑清单。编写自动化脚本或由 AI Agent 调用时，**推荐直接使用或复用 [examples/standard_capture.py](../examples/standard_capture.py)**，避免重复踩中传参、静音、窗口闪现或后台审计误杀等常见坑。
+本文档按当前源码精确整理全部 CLI 全局参数、19 个子命令、JSON 结构字段、命名管道 RPC 专属字段、退出码、关键遥测字段与调用方高频避坑清单。编写自动化脚本或由 AI Agent 调用时，**推荐直接使用或复用 [examples/standard_capture.py](../examples/standard_capture.py)**，避免重复踩中传参、静音、窗口闪现或后台审计误杀等常见坑。
 
 ---
 
@@ -12,7 +12,7 @@
 1. [快速决策矩阵](#1-快速决策矩阵)
 2. [标准示例脚本速用](#2-标准示例脚本速用)
 3. [全局参数（必须写在子命令之前）](#3-全局参数必须写在子命令之前)
-4. [18 个子命令总览与控制类参数](#4-18-个子命令总览与控制类参数)
+4. [19 个子命令总览与控制类参数](#4-19-个子命令总览与控制类参数)
 5. [`start` / `record` 录制参数详解](#5-start--record-录制参数详解)
 6. [`stop` / `wait` 收尾参数](#6-stop--wait-收尾参数)
 7. [`--engine-opts-json` 字段与 5 套内置 Profile](#7---engine-opts-json-字段与-5-套内置-profile)
@@ -109,6 +109,7 @@ python -X utf8 .\examples\standard_capture.py `
 | `--launch-mode` | `attach` \| `background` \| `foreground` | `attach` | `attach` 附加已有进程；`background` 无抢焦冷启动（需 `--exe`）；`foreground` 正常前台启动（需 `--exe`）。 |
 | `--exe` | `str` | 无 | 待启动的游戏可执行文件。**请直接指向 `*-Win64-Shipping.exe`**，不要指向外层启动器。 |
 | `--launch-args` | `str` | `""` | 作为**单个字符串**传给 UE 的启动参数（含空格的值保留双引号，如 `-basedir="C:\My Game\..."`；宿主会自动展开可解析的绝对 8.3 `-basedir`）。避免 `-UseFixedTimeStep`。 |
+| `--unfocused-guard` | flag | `False` | 启动 `--exe` 时注入 `UECAP_UNFOCUSED_GUARD=1`（前台启动配合 `SW_SHOWNOACTIVATE`），阻止失焦游戏抢焦、锁鼠或强移光标；若 DLL 不支持或挂钩覆盖率为 `none` 则 fail-closed 报错。 |
 | `--launch-env` | `KEY=VALUE`（可重复） | `[]` | 仅在 `background`/`foreground` + `--exe` 时生效。按顺序赋值，同名键（不区分大小写）以最后一次为准；`KEY=` 设为空串。`doctor` / `mute-process` 拒绝此参数。 |
 | `--launch-unset-env` | `KEY`（可重复） | `[]` | 在应用 `--launch-env` 之前移除继承的环境变量。先删后设。 |
 | `--steam-app-id` | `str` | `""` | 显式覆盖 `SteamAppId` / `SteamGameId` / `SteamOverlayGameId`（未传时尝试自动探测）。 |
@@ -120,14 +121,15 @@ python -X utf8 .\examples\standard_capture.py `
 
 ---
 
-## 4. 18 个子命令总览与控制类参数
+## 4. 19 个子命令总览与控制类参数
 
 | 子命令 | 作用 | 专属参数（默认值） |
 |---|---|---|
 | `doctor` | 体检 GPU 显存、DXGI 预算、硬件编码器、CLI 与 `Engine.ini` | 无 |
 | `status` | 查询实时 SwapChain RHI、尺寸、格式、FPS 与采集计数 | 无（注意：即使历史会话为 `failed` 导致 `ok: false`，CLI 仍输出 JSON 到 stdout 并返回 `0`） |
 | `probe` | 探测可用硬件编码器（NVENC / AMF / QSV / MF / CPU） | 无（RPC 超时 `20s`） |
-| `window-ctl` | 无抢焦查询或调整窗口遮挡/隐藏状态 | `--mode`：`query`(默认) \| `keep` \| `unocclude_bottom` \| `unocclude_noactivate` \| `restore`；`--force-if-foreground`（附加时强制压底前台树） |
+| `monitors` | 枚举活动显示器拓扑、虚拟桌面矩形、物理分辨率、刷新率、DPI 与 HDR 状态 | 无（RPC 超时 `5s`；DLL 不支持时 fail-closed 报错） |
+| `window-ctl` | 无抢焦查询/调整窗口遮挡状态或失焦输入守护 | `--mode`：`query`(默认) \| `keep` \| `unocclude_bottom` \| `unocclude_noactivate` \| `restore`；`--force-if-foreground`；`--unfocused-guard` / `--no-unfocused-guard`（默认 `None`，运行期开关失焦守护） |
 | `mute-process` | 查询、应用或还原进程树 WASAPI 静音（按 PID 命名互斥 + 原子写） | `--mode`：`query`(默认) \| `mute` \| `unmute` \| `restore` |
 | `audio-start` | 启动独立 Tier 3 进程树回环 WAV 录制（Win11/Server 2022 `20348+`） | `-o/--output`（必填）；`--duration`（`3600.0`）；`--start-timeout`（默认 `30s`） |
 | `audio-stop` | 停止独立进程树回环 WAV 录制并返回 QPC 同步统计 | 无 |
@@ -162,6 +164,10 @@ python -X utf8 .\examples\standard_capture.py `
 | `--faststart` | flag | `False` | 输出 `+faststart` MP4（默认输出抗崩溃的 fragmented MP4）。 |
 | `--contact-sheet` | flag | `False` | `record` 验收后生成联系表。分步录制请在 `stop` 或 `wait` 上指定。`start` 接受此参数但不生成联系表。 |
 | `--start-timeout` | `float`（秒） | `>= 60.0` | `start` RPC 等待超时（含冷启动预热预算）。 |
+| `--source-size` | `str`（`WxH`） | `""` | 要求实际 SwapChain 采集源尺寸（`64..8192` 偶数且总面积 ≤ `8192×4320`，如 `3840x2160`、`5120x2880`）；不改系统桌面分辨率实现超桌面窗口化采集，fail-closed 校验 `source.source_size_verified`，停录自动还原原窗口几何。 |
+| `--monitor` | `str` | `auto` | 显示器路由目标：`auto` \| `current` \| `<monitor_id>` \| `\\.\DISPLAYx`（非 `auto`/`current` 时预检 `capabilities.monitor_routing`）。 |
+| `--engine-ack-timeout-ms` | `int`（毫秒） | `None`（默认 `5000`；传 `--source-size` 时 `15000`） | GameThread / `source_size` 握手超时（钳制至 `100–60000`）。 |
+| `--request-id` | `str` | `""` | 可选调用方生成的 `request_id`，用于幂等启动与 ACK 前所有权对账。 |
 
 ### 5.2 编码器、画质、色度与色彩空间
 
@@ -187,7 +193,7 @@ python -X utf8 .\examples\standard_capture.py `
 | `--preserve-hdr10` | flag | `False` | 当源被判为 HDR10 且 10-bit 编码器初始化成功时，保留 ST.2084 PQ (`BT.2020`)。 |
 | `--source-color-space` | `auto` \| `sdr` \| `hdr10_pq` \| `scrgb` | `auto` | 源交换链色彩空间覆盖；`auto` 严格按 `SetColorSpace1 → 引擎 HDR 探测 → 格式默认值` 判定。 |
 
-`auto` 和 `nvenc` 在未禁用零拷贝时允许 NVENC Zero-Copy。原生 RPC 还识别 `zerocopy`。回读路径中 `nvenc`、`amf`、`qsv` 选择对应候选族，精确识别 `h264_nvenc`、`hevc_nvenc`、`av1_nvenc`、`h264_amf`、`hevc_amf`、`av1_amf`、`h264_qsv`、`hevc_qsv`、`av1_qsv`。AV1 可回退至 HEVC，硬件候选可回退至 CPU。`software`、`cpu`、`libx264` 选择 libx264。`mf` 及其他未识别字符串进入按显卡厂商排序的回读候选链，之后再尝试 Media Foundation 和 CPU。任意 FFmpeg 编码器名不会原样透传。
+`auto`、`zerocopy` 和 `nvenc` 在未禁用零拷贝时允许 NVENC Zero-Copy。CLI 会在发包前校验 `--encoder` 必须属于受支持集合（`auto`、`zerocopy`、`nvenc`、`amf`、`qsv`、`mf`、`software`、`cpu`、`h264/hevc/av1_{nvenc,amf,qsv,mf}`、`libx264`、`libx265`），未识别值直接报 `unsupported_encoder`。AV1 可回退至 HEVC，硬件候选可回退至 CPU。任意 FFmpeg 编码器名不会原样透传。
 
 ### 5.3 窗口与静音控制
 
@@ -208,7 +214,7 @@ python -X utf8 .\examples\standard_capture.py `
 | `--audio-delivery` | `wav` \| `mux` \| `both` | `wav` | `wav` 仅保留独立 `.wav` + `.audio.json`；`mux` 混流后删临时 `.wav`；`both` 二者均保留。 |
 | `--audio-codec` | `str` | `""` | `--audio-delivery` 为 `mux`/`both` 时**必填**（如 `aac`、`flac`、`alac`、`pcm_s24le`、`pcm_f32le`）。 |
 | `--audio-mix-policy` | `native_tracks` \| `explicit_mix` | `native_tracks` | 多流策略：`native_tracks` 无损分轨；`explicit_mix` 经抗混叠 FIR 混成单轨。 |
-| `--audio-mix-rate` / `--audio-mix-channels` | `int` | `0` | `explicit_mix` 目标采样率 / 声道数。 |
+| `--audio-mix-rate` / `--audio-mix-channels` | `int` | `0` | `explicit_mix` 目标采样率 / 声道数（`--audio-mix-channels` 支持 `0`、`1`、`2`、`4`、`6`、`8`）。 |
 | `--no-suppress-speakers` | flag | `False` | 确定性采集期间保留本机物理扬声器监听（默认静默扬声器但仍捕获上游样本）。 |
 | `--allow-video-only-on-audio-unavailable` | flag | `False` | 确定性音频路径无活跃渲染流时允许 `video_only` 回退，三种交付模式均核验 sidecar 并返回 `audio_muxed=false`。 |
 | `--allow-session-mute` | flag | `False` | 允许 `--mute-boot` / 会话静音与上游确定性采集同用（仍会审计 `silent_due_to_session_mute`）。 |
@@ -304,7 +310,8 @@ python -X utf8 .\examples\standard_capture.py `
 
 | 字段 | 类型 / 范围 | 说明 |
 |---|---|---|
-| `request_id` / `client_request_id` | `str`（≤ 4096 B） | 会话所有权标识；拒绝含 `\u0000` 或畸形转义的 JSON 字符串。 |
+| `request_id` / `client_request_id` | `str`（≤ 4096 B） | 会话所有权标识；拒绝含 `\u0000` 或畸形转义的 JSON 字符串（`request_id` 现亦支持 CLI `--request-id`）。 |
+| `source_width` / `source_height` | `int` | `source_size`（`"WxH"`）的数值拆写形式；与 `source_size` 冲突时拒绝。 |
 | `ffmpeg_path` | `str` | 显式覆盖游戏进程内 `ffmpeg.exe` 路径。 |
 | `output_width` / `output_height` | `int` | 同时指定编码画布宽高，0 表示自动，不改变 SwapChain。解析钳制至 0–16384，启动时单边超过 8192 或总面积超过 `8192 × 4320` 像素均拒绝。 |
 | `motion_threshold` | `float`（`0.05–255.0`） | `trigger_on_motion` 的运动 MAD 阈值（默认 `1.2`）。 |
@@ -315,7 +322,7 @@ python -X utf8 .\examples\standard_capture.py `
 | `probe_engine_hdr` | `bool` | 是否启用引擎 HDR CVar 探测。 |
 | `allow_late_queue_heuristic` / `require_proven_queue` / `disable_dxgi_witness` | `bool` | D3D12 双队列见证严格度控制。 |
 | `audio_max_step_lookahead` / `audio_step_progress_timeout_ms` | `int` | 确定性音频步进前瞻与超时阈值。 |
-| `engine_ack_timeout_ms` / `game_tick_timeout_ms` | `int` | GameThread 握手 ACK 超时 / Tick 停滞超时（毫秒）。 |
+| `engine_ack_timeout_ms` / `game_tick_timeout_ms` | `int` | GameThread 握手 ACK 超时 / Tick 停滞超时（毫秒；`engine_ack_timeout_ms` 现亦可通过 `--engine-ack-timeout-ms` 传入）。 |
 
 ---
 
@@ -327,9 +334,11 @@ python -X utf8 .\examples\standard_capture.py `
 - **`2`** 可能是 argparse 语法错误（usage 文本）、交付失败（带 `verification_error` 的终态 JSON），也可能是 `wait` 轮询区间到期。仅在 `session_id`、`request_id`、`output_path` 全部吻合且响应为有效的 `starting`、`recording` 或 `draining` 活动态时继续轮询。终态校验失败立即结束。示例脚本清理失败也返回非零。
 
 ### 关键遥测字段（`status` / 终态 JSON）
-- **活性与就绪**：`service_ok`（插件服务在线）、`capture_ready`（SwapChain 与队列证明就绪、空闲可开录）、`bridge_level`（`0/1/2`）、`state`（`idle`/`starting`/`recording`/`draining`/`completed`/`failed`）。
-- **画幅与编码**：`swapchain_width` / `swapchain_height`（游戏实际后缓冲）、`output_width` / `output_height`（成片尺寸）、`active_encoder`、`zero_copy_active`、`active_ring_slots`（后端实际工作槽数）、`requested_chroma` / `effective_chroma` / `chroma_fallback_reason`。
-- **帧率与性能**：`encoded_frames`、`dropped_frames`、`ring_skips`、`tick_delta_mismatches`（仅计已提交帧，含降级后 `tick_delta=0`）、`first_tick_mismatch`、`present_hook_cost_avg_us` / `present_hook_cost_max_us` / `present_hook_cost_samples`、`orig_present_total_us` / `orig_present_max_us` / `orig_present_samples`、`split_encode_mode` / `split_reconfig_attempts` / `split_reconfig_successes` / `split_reconfig_last_status`。*（注：`luma_mean`、`motion_mad`、`present_hook_cost_us` 为最近单帧瞬时值。）*
+- **活性与能力声明**：`service_ok`（插件服务在线）、`capture_ready`（SwapChain 与队列证明就绪、空闲可开录）、`bridge_level`（`0/1/2`）、`state`（`idle`/`starting`/`recording`/`draining`/`completed`/`failed`）、`capabilities`（`source_size`、`monitor_routing`、`background_input_guard`、`two_stage_startup`）。
+- **源尺寸与多屏窗口会话（`source` 对象）**：`requested`、`actual`、`client`、`phase`、`route`（`already_matched`/`secondary_monitor`/`oversized_windowed`/`unchanged`）、`monitor`、`requested_monitor`、`monitor_verified`、`monitor_matched`、`dpi`、`used_popup_fallback`、`source_size_verified`、`first_source_width`/`height`、`last_source_width`/`height`、`source_size_mismatch_count`、`unexpected_scaling_count`、`first_mismatch_frame`、`restore_pending`。
+- **后台/失焦输入守护（`background_input` 对象）**：`active`、`active_effective`、`unfocused_guard`、`unfocused_guard_requested`、`unfocused_guard_effective`、`unfocused_guard_persistent`、`unfocused_guard_session`、`scope`、`installed`、`coverage`（`none`/`partial`）、`blocked_focus_steals`、`blocked_clip_requests`、`blocked_cursor_moves`、`blocked_capture_requests`。
+- **画幅、编码与显存预算**：`swapchain_width` / `swapchain_height`（游戏实际后缓冲）、`output_width` / `output_height`（成片尺寸）、`active_encoder`、`zero_copy_active`、`active_ring_slots`（后端实际工作槽数）、`requested_chroma` / `effective_chroma` / `chroma_fallback_reason`，以及 `gpu_capabilities`（`vram_mib`、`vram_budget_mib`、`vram_usage_mib`、`vram_tier`、`uma`、`uma_known`）。
+- **帧率与性能**：`encoded_frames`、`dropped_frames`、`ring_skips`、`tick_delta_mismatches`（仅计已提交帧，含降级后 `tick_delta=0`）、`first_tick_mismatch`、`present_hook_cost_avg_us` / `present_hook_cost_max_us` / `present_hook_cost_samples`、`orig_present_total_us` / `orig_present_max_us` / `orig_present_samples`、`perf_diag`（`startup_ms`、`first_frame_gap_ms`、`first_10_max_gap_ms`、`steady_capture_fps`、`present_cpu_p50_us`/`p95`/`p99`、`ctrl_lock_wait_*`、`ring_wait_*`、`mux_queue_high_watermark`、`drain_ms`、`verify_ms`、`delivery_ms`）、`split_encode_mode` / `split_reconfig_attempts` / `split_reconfig_successes` / `split_reconfig_last_status`。*（注：`luma_mean`、`motion_mad`、`present_hook_cost_us` 为最近单帧瞬时值。）*
 - 原生交付与还原字段包括 `deliverable_ready`、`video_finalized`、`audio_finalized`、`host_restored`、`engine_restore_pending`、`stop_reason`、`last_error`。`host_deadline_reached` 与 `verification_error` 由宿主或示例脚本视情况补充。
 - **音频（`audio` 对象）**：`ok`、`backend`（`virtual_wasapi`/`c_abi_provider`/`process_loopback`/`video_only`）、`tier`、`silent_due_to_session_mute`、`output_path`、`sidecar_path`、`last_error`（若中止且 `.audio.json` 写入失败，会保留首错并追加 `; sidecar_write_failed: ...`）。
 

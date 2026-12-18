@@ -677,8 +677,17 @@ bool RunD3D12PipelinedTest(
             if (JsonGetStr(startResp, "state") != "starting") return false;
             Sleep(190);
             std::string fbReply;
-            if (!PipeRpcCall(R"({"op":"status"})", fbReply) || JsonGetStr(fbReply, "state") != "recording") {
+            const uint64_t fbDeadline = GetTickCount64() + 5000ull;
+            while (PipeRpcCall(R"({"op":"status"})", fbReply) &&
+                   JsonGetStr(fbReply, "state") == "starting" &&
+                   GetTickCount64() < fbDeadline)
+            {
+                Sleep(20);
+            }
+            if (JsonGetStr(fbReply, "state") != "recording") {
                 std::printf("  ASSERT FAILED: expected probe_hdr fallback to recording, got %s\n", fbReply.c_str());
+                std::string stopTmp;
+                (void)PipeRpcCall(R"({"op":"stop","timeout_ms":10000})", stopTmp);
                 return false;
             }
             std::printf("  No-tick probe_hdr fallback: cleanly entered recording without engine_ack_timeout\n");

@@ -138,12 +138,15 @@ python -X utf8 .\host\uecap_agent.py status
 
 ### 4. D3D12/D3D11 硬件编码与色彩空间判定
 - **显存内 NVENC 零拷贝（NVIDIA）**：要求 **NVENC API `13.0+`** 及对应设备/编解码/共享资源能力与实时 DXGI 显存预算；原始画面留在显存内（仍可能执行 GPU 内复制与格式转换），支持 `AV1`、`HEVC 10-bit`、`H.264`（`4:2:0`，以及显卡与编解码器支持时的 `4:2:2` / `4:4:4`；`AV1` 零拷贝与半平面 `NV12`/`P010` 回读管线均输出 `4:2:0`，可通过 `status` 中的 `requested_chroma`、`effective_chroma`、`chroma_fallback_reason` 核对）。
+- **显存与系统内存双预算门控**：结合实时 DXGI 显存预算（`gpu_capabilities` 中的 `vram_budget_mib`、`vram_usage_mib`）、UMA 架构探测（`uma`、`uma_known`）与系统物理/提交内存快照动态规划零拷贝及回读环形槽位，并将编码器准备移出控制锁外以降低 Present 抖动。
 - **按厂商排序的回读回退链**：零拷贝不可用或关闭时，回读管线按当前显卡厂商排序探测 FFmpeg 硬件编码器（NVIDIA 仍优先尝试 FFmpeg NVENC，其余厂商对应 AMD AMF / Intel QSV / Media Foundation），软件兜底为 `libx264`。
 - **双活跃 `DIRECT` 队列见证（DLSS-G Streamline / FSR3）**：优先基于创建、`ResizeBuffers1` 或实时 `Present` 见证绑定呈现队列；若无法安全证明归属，则诚实返回 `ambiguous_multi_active_direct_queues`。
 - **HDR10 与 10-bit SDR 判定优先级**：严格按 `手动 --source-color-space → 已观测 SetColorSpace1 → 引擎 HDR 探测（可用时）→ 像素格式默认值` 判定。`--preserve-hdr10` 仅在源被判为 HDR10 且 10-bit 编码器成功启动时保留 ST.2084 PQ（`BT.2020`）（回读 10-bit 初始化失败可回落至 NV12 SDR）。
 
 ### 5. 后台非侵入自动化、导演控制与可逆 LIFO 还原
 - **后台启动与窗口控制。** 使用配套 CLI 和 DLL，以 `--launch-mode background --exe <path>` 启动。DLL 通过 DWM 隐藏游戏和调试窗口，游戏仍可提交画面。插件在首次显窗前抑制任务栏按钮，显式还原时恢复原有任务栏样式位。附加时若主窗已在前台，`--window-mode unocclude_bottom` 会跳过整棵树。Level 2 会话可设置 `t.IdleWhenNotForeground=0` 以减少后台限帧。
+- **失焦防抢焦与防锁鼠守护（`--unfocused-guard`）**：基于主模块 IAT 隔离的 `BackgroundInputGuard`（可在启动时通过 `--unfocused-guard` / `UECAP_UNFOCUSED_GUARD=1` 启用，或在运行期通过 `window-ctl --unfocused-guard` / `--no-unfocused-guard` 切换），在游戏处于失焦状态时阻止抢占前台焦点、锁定或强移光标（`ClipCursor` / `SetCursorPos`）及捕获鼠标；当用户主动切回游戏前台时完全透明放行（状态见 `background_input` 遥测）。
+- **超桌面分辨率采集与多显示器路由（`--source-size`、`--monitor`、`monitors`）**：可通过 `monitors` 查询当前活动显示器拓扑，用 `--monitor auto|current|<id>|\\.\DISPLAYx` 指定窗口路由目标，并用 `--source-size WxH` 进行严格超桌面分辨率录制（如 2K 桌面录原生 4K、4K 桌面录原生 5K，全程不调用 `ChangeDisplaySettings` 修改系统桌面分辨率）。插件在窗口所属 GUI 线程安全放宽 `WM_GETMINMAXINFO` 并在需要时按需启用 `WS_POPUP` 回退，按 fail-closed 契约校验实际 SwapChain 尺寸（`source_size_verified` / `source_size_mismatch`），停录时无条件还原原始窗口样式与位置（若录制中途用户手动切到第三分辨率，则保留用户几何）。
 - **镜头与 Sequencer 导演控制（`Level 2`）**：支持 `tripod`（自带防切镜）、`wide`、`fixed`、`follow`、分段关键帧插值与可选 `ease` 缓动，以及 `LevelSequence` 的 `[start_frame, end_frame)` 区间裁剪（通过 `filter` / `sequence` / `actor_name` / `asset_name` 匹配，同时作用于当前匹配播放器及开启 `on_new_play: true` 后的后续播放）。会话级 `--camera-ctl-json` / `--sequence-ranges-json` 随会话结束自动还原；独立 `camera-ctl` / `sequence-ctl` 覆盖持续至显式还原。
 - **可逆 LIFO 状态还原**：在游戏主线程仍在线时，停录或 `restore-all` 按 LIFO 顺序还原 EngineGT 与镜头/序列覆盖（`restore-all` 返回镜头与序列状态并在未完全还原时报错 `restore_all_incomplete`；会话级的 `host_restored`、`engine_restore_pending`、`camseq_restore_failed` 可通过 `status` 查看；`clear_camera_fade: "force_clear"` 可调用 `StopCameraFade` 并依赖改前可读反射字段回滚）。窗口状态与宿主保存的 WASAPI 进程静音分别由 `window-ctl --mode restore` 与 `mute-process --mode restore` 还原。
 
@@ -219,8 +222,8 @@ UECapture 坚持**诚实遥测、不掩盖边界**原则。使用前请了解当
 6. **HUD / 自定义 Slate 浮层**：
    - 采集点位于最终 SwapChain 后缓冲。请求 `hide_hud: true` 要求游戏存在可读的标准 `AHUD`（缺失或不可读会导致启动失败）；绕过 `AHUD::bShowHUD` 的自定义 Slate/UMG 界面仍会出现在画面中。
 7. **超桌面分辨率与零售控制台白名单**
-   - UECapture 采集游戏主 SwapChain，不创建离屏 `SceneCapture`。例如在 `2560×1600` 桌面上，`WindowedFullscreen` 通常跟随当前桌面尺寸，普通窗口也可能受游戏或窗口管理器的尺寸上限约束。要录原生 4K，请先选用支持的 4K 显示模式，或确认游戏支持超桌面窗口。UECapture 不修改系统桌面分辨率。
-   - 远程桌面自动调整分辨率时，桌面可能在 2K 和 4K 之间切换，触发 SwapChain 调整或重建。录制全程请固定桌面尺寸。若主 SwapChain 始终未达到请求尺寸，启动握手会以 `swapchain_res_pending` 失败。
+   - UECapture 采集游戏主 SwapChain（不创建离屏 `SceneCapture`），且不调用 `ChangeDisplaySettings` 修改系统桌面分辨率。需要高于当前桌面的原生采集尺寸（例如 2K 桌面录 4K 或 4K 桌面录 5K）时，可传入 `--source-size WxH`（配合可选 `--monitor`），由 `CaptureWindowSession` 在 GUI 线程放宽窗口尺寸上限、严格核验实际后缓冲尺寸并在停录后自动还原原窗口几何。若个别游戏或显示模式在放宽后仍强制钳制 SwapChain 尺寸，握手会诚实以 `source_size_timeout` / `source_size_mismatch` / `swapchain_res_pending` 失败；目标分辨率仍须受物理显存容量约束。
+   - 远程桌面自动调整分辨率时，桌面可能在 2K 和 4K 之间切换，触发 SwapChain 调整或重建。录制全程请固定桌面尺寸。
    - 部分 Shipping 版本会静默丢弃控制台命令。预设中的 Lumen 等可选调优项允许只读或钳制，预设必需项仍可能触发 `cvar_mismatch`。建议从[下方精简参数](#分辨率与零售控制台参数)开始，逐项增加覆盖设置。
 
 ---
@@ -294,10 +297,11 @@ python -X utf8 .\host\uecap_agent.py `
 5. **在进入菜单和录制期间核验。** 用 `window-ctl --mode query` 确认 `sticky_bottom` 与 `cloaked` 为真，同时 `visible: true`、`iconic: false`。检查 `total_presents` 持续增加、累计 `occluded_presents` 保持不变，且目标窗口均未取得前台。录音时确认 `silent_due_to_session_mute` 为假。注意 `luma_mean`、`motion_mad` 与 `present_hook_cost_us` 为最近一次采样值；核对会话级统计请看 `present_hook_cost_avg_us` / `present_hook_cost_max_us` / `present_hook_cost_samples` 及 `orig_present_total_us` / `orig_present_max_us`。
 6. **启动前先核对冲突与主机余量，失败后立即止损（Fail-Fast）。** 修改共享配置或模组前，先确认没有同目标游戏进程正在运行；同时排查后台高 CPU / 内存占用任务（如仓库后台打包、编译、归档等），这类负载会拖慢早期加载器初始化，在剩余提交内存不足时甚至导致空崩溃转储。若 `--launch-mode` 启动命令返回非零退出码，请立即中止并先检查 `stderr` JSON、目标进程存活状态与加载器日志，不要继续串行调用 `window-ctl` 或 `status`（默认单次 RPC 最多阻塞 `15 s`）。若报错提示管道始终未报告活动 SwapChain（尤其是伴随原生窗口回滚 `RPC deadline expired`），通常说明目标进程卡在早期加载器或引擎初始化阶段而非录制器本身；另无需为绕过空格强行将 `-basedir` 改为 8.3 短路径，宿主已会自动展开可解析的 8.3 绝对 `-basedir` 路径。
 
-### 2. 环境体检与硬件编码器探测
+### 2. 环境体检、显示器拓扑与硬件编码器探测
 ```powershell
 python -X utf8 .\host\uecap_agent.py doctor
 python -X utf8 .\host\uecap_agent.py status
+python -X utf8 .\host\uecap_agent.py monitors
 python -X utf8 .\host\uecap_agent.py probe
 ```
 
@@ -313,6 +317,7 @@ python -X utf8 .\host\uecap_agent.py record `
 
 | 目标 | 参数与核对方式 |
 |---|---|
+| 严格超桌面 / 跨屏源尺寸采集 | 在 `start` / `record` 传入 `--source-size 3840x2160`（可配合 `--monitor auto\|current\|m2\|\\.\DISPLAY2`）。不改系统桌面分辨率，自动管理超桌面窗口缩放、fail-closed 校验 `source.source_size_verified == true`，并在停录时还原原窗口几何。 |
 | 指定游戏分辨率 | `"res_cmd":"r.SetRes 1920x1080w"` 请求窗口化。`wf` 表示无边框桌面全屏，`f` 表示全屏。若要单独请求 4K 窗口、跳过画质预设，可用 `{"fixed_fps":60,"res_cmd":"r.SetRes 3840x2160w"}`。 |
 | 沿用当前尺寸并使用 4K 预设 | `{"profile":"master_4k_native","set_res_4k":false,"fixed_fps":60}` 关闭预设默认的 `r.SetRes 3840x2160w` 请求。显式 `res_cmd` 优先，其他预设项仍生效。 |
 | 允许调优项被钳制 | `"strict_cvars":false` 放宽调用方 `cvars` 映射中符合条件的项。预设必需项和 `max_fps` 等专用参数仍须匹配。请求线程延迟或禁用插帧时仍严格核验。若 `t.MaxFPS` 被锁定，请省略 `max_fps` 和预设。 |
@@ -438,7 +443,7 @@ else:
     raise TimeoutError(f"等待会话 {sid} 超时")
 ```
 
-核心 RPC 指令包括：`status`、`probe_encoders`、`start`、`wait`、`stop`、`window_ctl`、`camera_ctl`、`camera_status`、`sequence_ctl`、`trigger_timeline`、`restore_camera`、`restore_all`、`audio_start`、`audio_stop`、`audio_status`。
+核心 RPC 指令包括：`status`、`monitors`、`probe_encoders`、`start`、`wait`、`stop`、`window_ctl`、`camera_ctl`、`camera_status`、`sequence_ctl`、`trigger_timeline`、`restore_camera`、`restore_all`、`audio_start`、`audio_stop`、`audio_status`。
 
 ---
 

@@ -34,6 +34,7 @@ public:
     bool WarmupDevice(ID3D11Device* dev, ComputeResources& staged);
     void PublishWarmup(ID3D11Device* dev, ComputeResources& staged);
     bool BeginSession(const D3D12SessionOptions& opts, const PrewarmSwapChainHint* prewarmHint, HANDLE sessionStopEvt);
+    bool PrepareZeroCopyEncoder(const PrewarmSwapChainHint& prewarmHint);
     bool EndSession(bool trimIdlePool = true);
     void SetSwapChainColorSpace(IDXGISwapChain* swapChain, DXGI_COLOR_SPACE_TYPE colorSpace);
     bool HasExplicitSwapChainColorSpace(IDXGISwapChain* swapChain) const;
@@ -59,14 +60,19 @@ public:
     uint64_t    GetZeroCopyCompressedBytes() const { return m_nvZeroCopy.GetCompressedBytes(); }
 
     bool EnqueuePresentAndHarvestLagged(
-        IDXGISwapChain* swapChain,
-        uint64_t        frameIndex,
-        int64_t         captureQpcUs,
-        bool            strictNoDrop,
-        HANDLE          workerWakeEvt,
-        uint64_t&       outPresentWorkUs,
-        char*           errBuf,
-        size_t          errCap);
+        IDXGISwapChain*        swapChain,
+        uint64_t               frameIndex,
+        int64_t                captureQpcUs,
+        bool                   strictNoDrop,
+        HANDLE                 workerWakeEvt,
+        uint64_t&              outPresentWorkUs,
+        char*                  errBuf,
+        size_t                 errCap,
+        EnqueueSourceFeedback* outSourceFeedback = nullptr);
+
+    uint64_t GetResizeGeneration() const;
+    bool IsResizing() const;
+    void ResetPrewarmedZeroCopyIfIdle();
 
     uint32_t FlushAllStagingFrames();
 
@@ -88,10 +94,15 @@ public:
     bool HasCapabilities() const { return m_hasCaps.load(std::memory_order_acquire); }
     bool ProbeCapabilitiesFromSwapChain(IDXGISwapChain* sc);
     uint64_t GetRingSkips() const { return m_ringSkips.load(std::memory_order_relaxed); }
+    uint64_t GetRingWaitTotalUs() const { return m_ringWaitSumUs.load(std::memory_order_relaxed); }
+    uint64_t GetRingWaitMaxUs() const { return m_ringWaitMaxUs.load(std::memory_order_relaxed); }
+    uint32_t GetZeroCopyMuxQueueHighWatermark() const { return m_nvZeroCopy.GetMuxQueueHighWatermark(); }
     HRESULT  GetLastDeviceRemovedReason() const { return m_deviceRemovedHr.load(std::memory_order_relaxed); }
+    std::string GetLastHarvestError() const;
 
 private:
     bool m_harvestFailed = false;
+    std::string m_lastHarvestError;
     struct StagingSlot {
         ID3D11Texture2D*      tex        = nullptr;
         uint32_t              width      = 0;
@@ -105,8 +116,9 @@ private:
     };
 
     struct ZeroCopySlot11 {
-        ID3D11Texture2D* tex               = nullptr;
-        ID3D11Buffer*    telStagingBuf     = nullptr;
+        ID3D11Texture2D*          tex               = nullptr;
+        ID3D11ShaderResourceView* srv               = nullptr; // Cached SRV for `tex` (`PERF-04`)
+        ID3D11Buffer*             telStagingBuf     = nullptr;
         uint32_t         width             = 0;
         uint32_t         height            = 0;
         DXGI_FORMAT      format            = DXGI_FORMAT_UNKNOWN;
@@ -163,19 +175,21 @@ private:
     uint64_t               m_nextInFv       = 0;
     uint64_t               m_nextRelFv      = 0;
 
-    ID3D11Texture2D*       m_msaaResolve    = nullptr;
-    uint32_t               m_resolveW       = 0;
-    uint32_t               m_resolveH       = 0;
-    DXGI_FORMAT            m_resolveFmt     = DXGI_FORMAT_UNKNOWN;
+    ID3D11Texture2D*            m_msaaResolve      = nullptr;
+    ID3D11ShaderResourceView*   m_msaaResolveSrv   = nullptr;
+    uint32_t                    m_resolveW         = 0;
+    uint32_t                    m_resolveH         = 0;
+    DXGI_FORMAT                 m_resolveFmt       = DXGI_FORMAT_UNKNOWN;
 
     // D3D11 `cs_5_0` Compute Prepass & `8x8` GPU Telemetry (`Correctness #1, #2, #3`)
-    bool                        m_csInitAttempted = false;
-    ID3D11ComputeShader*        m_csConvert       = nullptr;
-    ID3D11ComputeShader*        m_csTelemetry     = nullptr;
-    ID3D11Buffer*               m_csConstBuf      = nullptr;
-    ID3D11Buffer*               m_telUavBuf       = nullptr;
-    ID3D11UnorderedAccessView*  m_telUav          = nullptr;
-    ID3D11Texture2D*            m_srcSrvScratch   = nullptr;
+    bool                        m_csInitAttempted  = false;
+    ID3D11ComputeShader*        m_csConvert        = nullptr;
+    ID3D11ComputeShader*        m_csTelemetry      = nullptr;
+    ID3D11Buffer*               m_csConstBuf       = nullptr;
+    ID3D11Buffer*               m_telUavBuf        = nullptr;
+    ID3D11UnorderedAccessView*  m_telUav           = nullptr;
+    ID3D11Texture2D*            m_srcSrvScratch    = nullptr;
+    ID3D11ShaderResourceView*   m_srcSrvScratchSrv = nullptr;
     uint32_t                    m_srcSrvW         = 0;
     uint32_t                    m_srcSrvH         = 0;
     DXGI_FORMAT                 m_srcSrvFmt       = DXGI_FORMAT_UNKNOWN;
@@ -217,6 +231,7 @@ private:
     mutable SRWLOCK        m_cpuLock        = SRWLOCK_INIT;
     HANDLE                 m_cpuSpaceEvt    = nullptr;
     CpuFrameSlot           m_cpuRing[kCpuQueueSlots]{};
+    uint32_t               m_activeCpuSlots = kCpuQueueSlots;
     uint32_t               m_cpuWrite       = 0;
     uint32_t               m_cpuRead        = 0;
     uint32_t               m_cpuReady       = 0;
@@ -228,6 +243,8 @@ private:
     std::string            m_zcSummary;
     std::string            m_zcFallbackReason;
     std::atomic<uint64_t>  m_ringSkips{ 0 };
+    std::atomic<uint64_t>  m_ringWaitSumUs{ 0 };
+    std::atomic<uint64_t>  m_ringWaitMaxUs{ 0 };
     std::atomic<HRESULT>   m_deviceRemovedHr{ S_OK };
 };
 

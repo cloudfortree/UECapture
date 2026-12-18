@@ -290,6 +290,16 @@ class StandardCaptureTests(unittest.TestCase):
             self.assertEqual(rc, 0, rec)
             self.assertIn("wait", seen)  # verified even when start finished synchronously
 
+            # F-P2-18: sync-complete MUST be rejected when --trigger-cmd was required.
+            cfg_trig = self._parse([
+                "--pid", "88", "--workflow", "start-wait", "--max-frames", "1",
+                "--trigger-cmd", "echo should_not_skip", "-o", str(out_mp4),
+            ])
+            rc_t, rec_t = sc.execute_workflow(cfg_trig, runner=fake_runner, sleep_fn=lambda _s: None)
+            self.assertNotEqual(rc_t, 0, rec_t)
+            self.assertIn("trigger_not_executed", rec_t.get("error", ""), rec_t)
+            self.assertIs(rec_t.get("trigger_executed"), False, rec_t)
+
             # record exit code 2 with host_deadline_reached surfaces guidance.
             cfg_rec = self._parse(["--pid", "88", "--workflow", "record", "--duration", "10", "-o", str(out_mp4)])
             def fake_rec(_p: Path, args: list[str], **_k: object) -> sc.AgentCallResult:
@@ -610,6 +620,138 @@ class StandardCaptureTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("argument parsing", rec["error"])
         self.assertNotIn("verification_failed", rec["error"])
+
+    def test_r2_canonical_fps_and_pre_ack_request_id_ownership(self) -> None:
+        # F-P2-13: slow-render auto-derived fixed_fps aligns with native rational 24000/1001.
+        cfg_fps = self._parse(["--pid", "99", "--recipe", "slow-render", "--fps", "23.977", "-o", "clip.mp4"])
+        self.assertAlmostEqual(cfg_fps.engine_opts["fixed_fps"], 24000.0 / 1001.0, places=9)
+
+        # F-P2-17: Pre-ack interruption MUST NOT stop a foreign session sharing the same output path,
+        # and MUST stop ONLY a session matching this caller's pre-bound `--request-id`.
+        with tempfile.TemporaryDirectory() as td:
+            out_mp4 = Path(td) / "shared.mp4"
+            cfg = self._parse(["--pid", "99", "--workflow", "start-wait", "-o", str(out_mp4)])
+            # Case A: foreign client active with same output_path -> NO stop call!
+            stops_foreign: list[list[str]] = []
+            def runner_foreign(_p: Path, args: list[str], **_k: object) -> sc.AgentCallResult:
+                if "status" in args:
+                    return _make_res(args, 0, {
+                        "ok": True, "service_ok": True, "capture_ready": True, "pid": 99,
+                        "state": "recording", "session_id": 55, "request_id": "foreign-other-req",
+                        "output_path": str(out_mp4),
+                    })
+                if "start" in args:
+                    self.assertIn("--request-id", args)
+                    raise KeyboardInterrupt("user_cancel_before_ack")
+                if "stop" in args:
+                    stops_foreign.append(args)
+                    return _make_res(args, 0, {"ok": True, "state": "completed"})
+                raise AssertionError(args)
+
+            receipt_a: dict = {"pre_status": {"session_id": 10}, "cleanup": {}, "cleanup_ok": True}
+            with self.assertRaises(KeyboardInterrupt):
+                sc._start_and_wait(
+                    cfg, receipt_a,
+                    lambda a, **k: runner_foreign(Path("agent"), a, **k),
+                    ["--pid", "99"], ["--pid", "99", "start", "-o", str(out_mp4)],
+                )
+            self.assertEqual(stops_foreign, [], "pre-ack reconciliation stopped foreign client session!")
+            self.assertTrue(receipt_a.get("owner_mismatch"), "foreign active session must set owner_mismatch")
+            self.assertFalse(receipt_a.get("cleanup_ok"), "foreign active session must mark cleanup_ok=False")
+
+            # Case B: active session matches caller's pre-bound --request-id -> MUST stop with matching id!
+            seen_req_id: list[str] = []
+            stops_own: list[list[str]] = []
+            def runner_own(_p: Path, args: list[str], **_k: object) -> sc.AgentCallResult:
+                if "start" in args:
+                    idx = args.index("--request-id")
+                    seen_req_id.append(args[idx + 1])
+                    raise KeyboardInterrupt("user_cancel_after_send")
+                if "status" in args:
+                    return _make_res(args, 0, {
+                        "ok": True, "service_ok": True, "capture_ready": True, "pid": 99,
+                        "state": "recording", "session_id": 56, "request_id": seen_req_id[0],
+                        "output_path": str(out_mp4),
+                    })
+                if "stop" in args:
+                    stops_own.append(args)
+                    return _make_res(args, 0, {"ok": True, "state": "completed", "recording": False})
+                raise AssertionError(args)
+
+            receipt_b: dict = {"pre_status": {"session_id": 10}, "cleanup": {}, "cleanup_ok": True}
+            with self.assertRaises(KeyboardInterrupt):
+                sc._start_and_wait(
+                    cfg, receipt_b,
+                    lambda a, **k: runner_own(Path("agent"), a, **k),
+                    ["--pid", "99"], ["--pid", "99", "start", "-o", str(out_mp4)],
+                )
+            self.assertEqual(len(stops_own), 1)
+            self.assertIn(seen_req_id[0], stops_own[0])
+            self.assertTrue(receipt_b["cleanup_ok"])
+
+            # Case C (F-P2-17 R3): Synchronous native `start` still running after parent KeyboardInterrupt ->
+            # initial status probes fail/timeout, later status returns matching active session -> MUST retry & stop!
+            seen_req_c: list[str] = []
+            stops_c: list[list[str]] = []
+            status_calls_c = {"n": 0}
+            def runner_delayed(_p: Path, args: list[str], **_k: object) -> sc.AgentCallResult:
+                if "start" in args:
+                    idx = args.index("--request-id")
+                    seen_req_c.append(args[idx + 1])
+                    raise KeyboardInterrupt("user_cancel_while_native_start_busy")
+                if "status" in args:
+                    status_calls_c["n"] += 1
+                    if status_calls_c["n"] <= 2:
+                        return _make_res(args, 1, None, "pipe_busy_timeout")
+                    return _make_res(args, 0, {
+                        "ok": True, "service_ok": True, "capture_ready": True, "pid": 99,
+                        "state": "recording", "session_id": 57, "request_id": seen_req_c[0],
+                        "output_path": str(out_mp4),
+                    })
+                if "stop" in args:
+                    stops_c.append(args)
+                    return _make_res(args, 0, {"ok": True, "state": "completed", "recording": False})
+                raise AssertionError(args)
+
+            receipt_c: dict = {"pre_status": {"session_id": 10}, "cleanup": {}, "cleanup_ok": True}
+            with self.assertRaises(KeyboardInterrupt):
+                sc._start_and_wait(
+                    cfg, receipt_c,
+                    lambda a, **k: runner_delayed(Path("agent"), a, **k),
+                    ["--pid", "99"], ["--pid", "99", "start", "-o", str(out_mp4)],
+                    _reconcile_timeout_s=5.0, _reconcile_poll_s=0.01,
+                )
+            self.assertEqual(status_calls_c["n"], 3)
+            self.assertEqual(len(stops_c), 1)
+            self.assertIn(seen_req_c[0], stops_c[0])
+            self.assertTrue(receipt_c["cleanup_ok"])
+
+            # Case D (F-P2-17 R4): Healthy pipe status reporting valid failed terminal state (`state="failed", ok=False, service_ok=True`)
+            # MUST finish reconciliation immediately in 1 poll with cleanup_ok=True (no 45-60s spin)!
+            status_calls_d = {"n": 0}
+            def runner_failed_terminal(_p: Path, args: list[str], **_k: object) -> sc.AgentCallResult:
+                if "start" in args:
+                    raise KeyboardInterrupt("user_cancel_after_failed_start")
+                if "status" in args:
+                    status_calls_d["n"] += 1
+                    return _make_res(args, 0, {
+                        "ok": False, "service_ok": True, "capture_ready": True, "pid": 99,
+                        "state": "failed", "session_id": 58, "request_id": "",
+                        "host_restored": True, "output_path": str(out_mp4),
+                    })
+                raise AssertionError(args)
+
+            receipt_d: dict = {"pre_status": {"session_id": 10}, "cleanup": {}, "cleanup_ok": True}
+            with self.assertRaises(KeyboardInterrupt):
+                sc._start_and_wait(
+                    cfg, receipt_d,
+                    lambda a, **k: runner_failed_terminal(Path("agent"), a, **k),
+                    ["--pid", "99"], ["--pid", "99", "start", "-o", str(out_mp4)],
+                    _reconcile_timeout_s=5.0, _reconcile_poll_s=0.01,
+                )
+            self.assertEqual(status_calls_d["n"], 1)
+            self.assertTrue(receipt_d["cleanup_ok"])
+            self.assertFalse(receipt_d.get("owner_mismatch"))
 
 
 if __name__ == "__main__":

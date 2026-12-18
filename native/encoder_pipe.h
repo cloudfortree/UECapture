@@ -19,6 +19,8 @@ struct EncoderConfig {
     uint32_t     width            = 1920;   // Must be even
     uint32_t     height           = 1080;   // Must be even
     double       fps              = 60.0;
+    uint32_t     fpsNum           = 0;      // Canonical rational FPS numerator (0 = derive from fps)
+    uint32_t     fpsDen           = 1;      // Canonical rational FPS denominator
     int          qp               = 20;
     bool         lowVram          = false;
     bool         crashSafeMp4     = true;
@@ -81,7 +83,14 @@ public:
         size_t               firstFrameSize,
         int64_t              firstPtsUs,
         std::string&         outSelectedEncoder,
-        std::string&         outError);
+        std::string&         outError,
+        uint32_t             handshakeBudgetMs = 12000u);
+
+    static void WarmupProbeCache(
+        const EncoderConfig&     cfg,
+        const std::wstring&      modRoot,
+        uint32_t                 budgetMs = 4000u,
+        const std::atomic<bool>* cancelled = nullptr);
 
     bool Start(const EncoderConfig& cfg, const std::wstring& modRoot, std::string& outSelectedEncoder, std::string& outError);
     bool WriteFrame(const uint8_t* bytes, size_t byteCount, int64_t ptsUs, std::string& outError, ULONGLONG deadline = 0);
@@ -90,8 +99,10 @@ public:
     static bool EnsureParentDirs(const std::wstring& path);
     static DecodedVideoInfo ProbeDecodedVideo(const std::wstring& ffmpeg, const std::wstring& path,
                                               const std::atomic<bool>* cancel = nullptr);
-    bool VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstring& path, uint64_t expected);
-    bool Stop(uint32_t timeoutMs = 8000);
+    static bool IsKnownEncoderName(const std::string& encoderName);
+    bool VerifyDecodedCount(const std::wstring& ffmpeg, const std::wstring& path, uint64_t expected,
+                            std::string* outFailureReason = nullptr);
+    bool Stop(uint32_t timeoutMs = 8000, ULONGLONG hardDeadlineMs = 0);
 
     bool IsRunning() const { return m_running.load(std::memory_order_acquire); }
     int  GetLastExitCode() const { return m_lastExitCode.load(std::memory_order_acquire); }
@@ -128,6 +139,7 @@ private:
     size_t                m_framePixels = 0;
     mutable SRWLOCK       m_procLock     = SRWLOCK_INIT;
     HANDLE                m_stdinWrite   = nullptr;
+    HANDLE                m_writeOvEvt   = nullptr; // Reusable manual-reset OVERLAPPED event (`PERF-03`)
     HANDLE                m_stderrRead   = nullptr;
     HANDLE                m_procHandle   = nullptr;
     HANDLE                m_stderrThread = nullptr;
