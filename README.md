@@ -147,12 +147,12 @@ Confirm `"capture_ready": true` and check `"bridge_level"` (`2` = full control, 
 
 - **Silent Background Execution**: Launching with `--launch-mode background --exe <path>` cloaks game and debug windows via DWM and suppresses taskbar buttons while keeping rendering active; call `window-ctl --mode restore` when handing the window back to the user. When attaching to a running process whose main window is already in the foreground, `--window-mode unocclude_bottom` preserves foreground focus by default (override with `window-ctl --force-if-foreground`).
 - **Unfocused Input & Focus Guard (`--unfocused-guard`)**: Enable at launch via `--unfocused-guard` (or `UECAP_UNFOCUSED_GUARD=1`) or toggle at runtime with `window-ctl --unfocused-guard` / `--no-unfocused-guard`. Prevents unfocused games from stealing foreground focus or confining/warping the cursor (`ClipCursor` / `SetCursorPos`), while passing input through transparently whenever the user focuses the game.
-- **Opt-In Process Muting**: Audio muting is disabled by default. Single commands support `--mute-boot` (mute through exit and restore) or `--mute-until-record` (mute during startup, unmute before recording). Multi-step workflows support `--keep-boot-mute` and `mute-process`; strictly video-only runs can pass `--no-sound`.
+- **Opt-In Process Muting**: Audio muting is disabled by default. Single commands support `--mute-boot` (mute through exit and restore) or `--mute-until-record` (mute during startup, unmute before recording). For multi-step workflows, prefer [examples/standard_capture.py](examples/standard_capture.py) (`--mute-mode wasapi --close-on-exit`) or a long-lived `WasapiMuteWatcher`, which tracks lazily created sessions via Windows event callbacks and restores Windows Volume Mixer via held COM handles *after* `WM_CLOSE` exits (avoiding shutdown audio bursts); standalone short-lived CLI commands support `--mute-boot --keep-boot-mute` plus pre-close `mute-process --mode restore`, and strictly video-only runs can pass `--no-sound`.
 
 ### 5. Oversized Source Capture & Multi-Monitor Routing
 
 - Enumerate displays with `monitors`, select a target display via `--monitor auto|current|<id>|\\.\DISPLAYx`, and request native capture dimensions larger than the desktop via `--source-size WxH` (such as 4K on a 2K display or 5K on a 4K display).
-- UECapture adjusts windowed size limits for the session, strictly verifies actual SwapChain dimensions (`source_size_verified`), and restores original window style and geometry on stop or error—preserving user geometry if the user manually selects a different resolution mid-session.
+- UECapture adjusts windowed size limits for the session without changing the Windows desktop resolution (raising the default handshake budget to `--engine-ack-timeout-ms 15000` when `--source-size` is set), verifies actual captured frames fail-closed (`source.source_size_verified == true`, `source.source_size_mismatch_count == 0`, matching `first/last_source_width/height`, and `ffprobe` stream dimensions across `record`, `stop`, `wait`, and `examples/standard_capture.py`), and restores original window style and geometry on stop or error—preserving user geometry if the user manually selects a different resolution mid-session.
 
 ### 6. Camera & Sequencer Control with Reversible Restore (`Level 2`)
 
@@ -205,7 +205,7 @@ sequenceDiagram
 ## Usage & CLI Examples
 
 > [!TIP]
-> **Reference Script & Full Parameter Guide**: For automation and AI agents, consider starting from [examples/standard_capture.py](examples/standard_capture.py) (stdlib-only wrapper handling hidden subprocesses, JSON file arguments, process keepalive, and cleanup). All CLI subcommands and flags are documented in [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) ([简体中文](docs/CLI_REFERENCE.zh-CN.md)).
+> **Reference Script & Full Parameter Guide**: For automation and AI agents, consider starting from [examples/standard_capture.py](examples/standard_capture.py) (stdlib-only wrapper handling hidden subprocesses, JSON file arguments, process keepalive, event-driven WASAPI muting with post-exit restore, `--source-size` verification, and cleanup). All CLI subcommands and flags are documented in [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) ([简体中文](docs/CLI_REFERENCE.zh-CN.md)).
 
 > [!NOTE]
 > **Shell Quoting & Flag Order**:
@@ -227,6 +227,7 @@ python -X utf8 .\host\uecap_agent.py `
 ```
 
 - Launch the `Shipping` game executable directly when possible (outer launchers may ignore hidden window flags or open visible windows before the plugin loads). With Steam titles, pass `--steam-app-id <AppId>` or rely on auto-detection.
+- **Do not rely on `-ResX/-ResY` alone for 4K or above-desktop capture**: Launch flags only provide an initial window hint; many games re-apply borderless settings or clamp the window back to the active desktop size (for example, `2560×1600`) after menu or level loads. Pass `--source-size 3840x2160` explicitly on `record` / `start` (or `examples/standard_capture.py`) whenever exact native 4K capture is required regardless of desktop resolution.
 - To customize per-launch environment variables, repeat `--launch-env "KEY=VALUE"` and `--launch-unset-env KEY` before the subcommand.
 - Keep the game cloaked across background takes and omit `window-ctl --mode restore` right before exiting to avoid a brief window flash; invoke `restore` only when handing a running window back to the user.
 
@@ -243,13 +244,14 @@ python -X utf8 .\host\uecap_agent.py `
   ```powershell
   python -X utf8 .\host\uecap_agent.py --pid <PID> record `
     -o ".\captures\bg_slowrender_4k60.mp4" `
+    --source-size 3840x2160 `
     --pacing game_tick --fps 60 --duration 15 `
     --codec hevc --qp 20 --faststart `
     --window-mode unocclude_bottom `
     --capture-audio --audio-mode deterministic --audio-delivery mux --audio-codec aac `
     --engine-opts-json '{"fixed_fps":60,"max_fps":0,"vsync":0,"unfocused_fps_limit":0,"optional_cvars":{"t.IdleWhenNotForeground":0}}'
   ```
-  *(Omit `--capture-audio` and `--audio-*` for video-only capture; `--pid <PID>` may be omitted when only one UE game is running. You can also combine launch flags and `record` into one command.)*
+  *(Pass `--source-size 3840x2160` when exact native 4K is required regardless of desktop size, or omit it to record at the game's current SwapChain resolution. Omit `--capture-audio` and `--audio-*` for video-only capture; `--pid <PID>` may be omitted when only one UE game is running. You can also combine launch flags and `record` into one command.)*
 
 ### 2. Health Check, Display Enumeration & Encoder Probe
 
@@ -267,6 +269,7 @@ Requires active UE4SS `Level 2`, `--pacing game_tick`, and a virtualizable WASAP
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\cinematic_4k60.mp4" `
+  --source-size 3840x2160 `
   --pacing game_tick --fps 60 --duration 20 `
   --codec av1 --quality-mode master_uhq --cq 18 `
   --capture-audio --audio-mode deterministic --audio-delivery mux --audio-codec aac `
@@ -283,16 +286,22 @@ Capture strict native 4K on a 2K display (optionally targeting a specific monito
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\oversized_4k60.mp4" `
-  --source-size 3840x2160 --monitor auto `
+  --source-size 3840x2160 --monitor auto --engine-ack-timeout-ms 15000 `
   --pacing realtime --fps 60 --duration 15 `
   --codec hevc --qp 20 --faststart
+
+# Equivalent reference runner invocation (safe when pre-capture desktop is 2560x1600)
+python -X utf8 .\examples\standard_capture.py `
+  --pid <PID> --recipe slow-render --duration 10 `
+  --source-size 3840x2160 --expect-width 3840 --expect-height 2160 `
+  -o ".\captures\oversized_4k60.mp4"
 ```
 
 Resolution control quick reference:
 
 | Goal | Configuration & Verification |
 |---|---|
-| Strict oversized / exact source size | Pass `--source-size 3840x2160` (and optional `--monitor auto\|current\|m2\|\\.\DISPLAY2`) on `start` / `record`; verify `source.source_size_verified == true`. |
+| Strict oversized / exact source size | Pass `--source-size 3840x2160` (and optional `--monitor auto\|current\|m2\|\\.\DISPLAY2`, `--engine-ack-timeout-ms 15000`) on `start` / `record` or `examples/standard_capture.py`; verify `source.source_size_verified == true`, `source.source_size_mismatch_count == 0`, and delivered `ffprobe` stream dimensions (checked automatically by `record`, `stop`, and `wait`). |
 | Set windowed resolution via engine | Pass `"res_cmd":"r.SetRes 1920x1080w"` inside `--engine-opts-json` (`w` windowed, `wf` borderless, `f` fullscreen). |
 | Apply 4K quality profile at current size | Pass `{"profile":"master_4k_native","set_res_4k":false,"fixed_fps":60}`. |
 | Allow optional CVars to be clamped | Pass `"strict_cvars":false` to relax eligible caller `cvars` entries (required options remain strictly checked). |
@@ -361,10 +370,13 @@ PIPE = r"\\.\pipe\ue4ss_capture_12345"  # Replace with target game PID
 
 st = pipe_rpc(PIPE, {"op": "status"})
 assert st.get("capture_ready"), f"Plugin not ready: {st}"
+assert (st.get("capabilities") or {}).get("source_size") is True, f"DLL lacks source_size capability: {st}"
 
 start = pipe_rpc(PIPE, {
     "op": "start",
     "output_path": str(Path("rpc_4k60.mp4").resolve()),
+    "source_size": "3840x2160",
+    "engine_ack_timeout_ms": 15000,
     "fps": 60.0,
     "codec": "hevc",
     "pacing": "game_tick",
@@ -388,7 +400,14 @@ while time.monotonic() < deadline:
         raise RuntimeError(f"Session {sid} replaced by {cur.get('session_id')}: {cur}")
     state = cur.get("state")
     if state == "completed" and cur.get("ok"):
-        print(cur)
+        src = cur.get("source") or {}
+        if (
+            src.get("source_size_verified") is not True
+            or src.get("source_size_mismatch_count") != 0
+            or (cur.get("output_width"), cur.get("output_height")) != (3840, 2160)
+        ):
+            raise RuntimeError(f"Native 4K source/output verification failed: {cur}")
+        print(cur)  # Also verify delivered file streams with ffprobe when archiving.
         break
     if state in ("failed", "idle") or (state == "completed" and not cur.get("ok")):
         raise RuntimeError(f"Capture session {sid} did not succeed: {cur}")
@@ -416,11 +435,12 @@ Supported RPC operations: `status`, `monitors`, `probe_encoders`, `start`, `wait
 | Symptom / Error Code | Cause | Resolution |
 |---|---|---|
 | `source_size_timeout` / `source_size_mismatch` / `swapchain_res_pending` | The game or display mode hard-clamps window or SwapChain dimensions below the `--source-size` target. | Ensure windowed mode and sufficient VRAM, or select a lower target resolution. System desktop resolution does not need to be changed. |
+| 4K capture silently drops to desktop size (e.g., `2560×1600`) | Only `-ResX/-ResY` launch arguments were passed; the game clamped the window or borderless SwapChain back to desktop size after menu or map loads. | Pass `--source-size 3840x2160` explicitly on `record` / `start` (or `examples/standard_capture.py`) and verify `source.source_size_verified == true` plus `ffprobe` stream dimensions. |
 | `cvar_mismatch` or console resolution ignored | Shipping builds may strip console commands or lock specific CVars (such as `t.MaxFPS`). | Configure base resolution/FPS in-game first and start from minimal options `{"fixed_fps":60,"strict_cvars":false}`; omit locked `max_fps` or profiles. Avoid `-SaveWinPos` when dynamically resizing windows if you do not want Unreal to save window coordinates. |
 | Unexpected SwapChain resize or interrupted capture | Desktop or display resolution changed mid-session (e.g., remote desktop dynamic scaling or display switch). | Keep desktop resolution and DPI scaling fixed throughout the recording. |
 | `total_presents` stops advancing while rendering continues | Third-party graphics hooks or overlays are interfering with the DXGI presentation chain. | Disable third-party overlays or exclude the game executable from external graphics hooking, then relaunch. |
 | Brief window flash on exit or rising `occluded_presents` | `window-ctl --mode restore` was called right before termination, or the game ran on an inactive Windows desktop (`DXGI_STATUS_OCCLUDED`). | Leave background-launched windows cloaked until exit without calling `restore`, and run on the active Windows desktop. |
-| Game stays muted after exit or `silent_due_to_session_mute` | WASAPI process mute was not restored before exit, or the game lazily opened a new audio stream. | Call `mute-process --mode restore` before exiting multi-step sessions; never pass `--no-sound` / `-nosound` when capturing audio; use `--mute-until-record` for audio takes. |
+| Game stays muted after exit, leaks brief shutdown audio, or reports `silent_due_to_session_mute` | WASAPI process mute was not restored, was restored before `WM_CLOSE` (leaving a close window), or the game lazily opened a new audio stream. | Prefer `examples/standard_capture.py --mute-mode wasapi --close-on-exit` (holds COM handles across `WM_CLOSE` and restores Windows Volume Mixer post-exit); for standalone CLI scripts, call `mute-process --mode restore` before exit; never pass `--no-sound` / `-nosound` when capturing audio, and use `--mute-until-record` for audio takes. |
 | Start fails with `--clear-camera-fade` | Some Shipping builds lack `UPROPERTY` reflection metadata on `PlayerCameraManager` fade fields. | Omit `--clear-camera-fade` by default; pass `--clear-camera-fade force_clear` only when a fade actually obscures footage. |
 | `ambiguous_multi_active_direct_queues` | Frame Generation (DLSS-G / FSR3) created multiple active `DIRECT` queues whose presentation owner cannot be proven safely. | Disable Frame Generation in-game (or pass `"disable_frame_gen":true` at `Level 2`) and retry. |
 | `host_deadline_reached` on long slow-render takes | `record` enforces an automatic ~`15×` target-duration wall-clock wait limit. | Use `start` followed by repeated `wait` polling for very long or low-FPS captures. |

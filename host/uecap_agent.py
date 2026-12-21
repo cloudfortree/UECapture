@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import _winapi
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 from ctypes import wintypes
 from fractions import Fraction
@@ -22,8 +22,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
 import winreg
 
@@ -133,6 +134,13 @@ class _Guid(ctypes.Structure):
         for i in range(8):
             g.Data4[i] = raw[i]
         return g
+
+
+class _PropertyKey(ctypes.Structure):
+    _fields_ = [
+        ("fmtid", _Guid),
+        ("pid", wintypes.DWORD),
+    ]
 
 
 class _ProcessEntry32W(ctypes.Structure):
@@ -1346,7 +1354,8 @@ class _LaunchTree:
 
 
 def _spawn_launch_process(command: str, *, cwd: str, env: dict[str, str],
-                          startupinfo: subprocess.STARTUPINFO, creationflags: int) -> _LaunchTree:
+                          startupinfo: subprocess.STARTUPINFO, creationflags: int,
+                          _on_before_resume: Callable[[int], None] | None = None) -> _LaunchTree:
     # Popen closes the primary thread handle. Keep it until assignment so a fast launcher
     # cannot spawn an unobserved descendant before joining our unnamed, non-killing job.
     tree = _LaunchTree(0)
@@ -1363,6 +1372,8 @@ def _spawn_launch_process(command: str, *, cwd: str, env: dict[str, str],
         if tree.job and not k.AssignProcessToJobObject(tree.job, hp):
             k.CloseHandle(tree.job)
             tree.job = None  # e.g. a parent job disallows nesting. Use pinned Toolhelp observations.
+        if _on_before_resume is not None:
+            _on_before_resume(pid)
         if k.ResumeThread(ht) == 0xFFFFFFFF:
             raise ctypes.WinError(ctypes.get_last_error())
         resumed = True
@@ -1375,6 +1386,9 @@ def _spawn_launch_process(command: str, *, cwd: str, env: dict[str, str],
                 _winapi.TerminateProcess(hp, 1)
             finally:
                 tree.close()
+
+
+_REAL_SPAWN_LAUNCH_PROCESS = _spawn_launch_process
 
 
 def _process_tree(root_pid: int) -> list[int]:
@@ -1428,6 +1442,12 @@ class _ComWasapiBackend:
     def _vtbl_fn(com_ptr: int, index: int, restype, *argtypes):
         vtbl = ctypes.cast(ctypes.c_void_p.from_address(com_ptr).value, ctypes.POINTER(ctypes.c_void_p))
         return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
+
+    @classmethod
+    def _addref(cls, com_ptr: int | None) -> int:
+        if com_ptr:
+            return int(cls._vtbl_fn(com_ptr, 1, wintypes.ULONG)(com_ptr))
+        return 0
 
     @classmethod
     def _release(cls, com_ptr: int | None) -> None:
@@ -1623,12 +1643,14 @@ class _ComWasapiBackend:
 
     def apply_mute(self, target_pids: set[int], mute: bool, snapshot: dict[tuple[str, str, int], bool]) -> list[dict[str, Any]]:
         changed: list[dict[str, Any]] = []
+        succeeded: set[_MuteKey] = set()
 
         def _cb(dev_id: str, inst_id: str, pid: int, g, s, _is_cross: bool, _anc_creator: bool) -> None:
             orig = bool(g())
             key = (dev_id, inst_id, pid)
             snapshot.setdefault(key, orig)
             s(bool(mute))
+            succeeded.add(key)
             changed.append({
                 "device_id": dev_id,
                 "session_instance_id": inst_id,
@@ -1637,11 +1659,16 @@ class _ComWasapiBackend:
                 "muted": bool(mute),
             })
 
-        self._visit_render_sessions(target_pids, _cb, include_cross_proc_ancestors=False)
+        try:
+            self._visit_render_sessions(target_pids, _cb, include_cross_proc_ancestors=False)
+        except CaptureError as exc:
+            setattr(exc, "_mutated_mute_keys", set(succeeded))
+            raise
         return changed
 
     def restore_mute(self, target_pids: set[int], snapshot: dict[tuple[str, str, int], bool]) -> dict[str, Any]:
         stats: dict[str, Any] = {"restored": 0, "preserved_muted": 0, "skipped_untracked": 0, "sessions": []}
+        restored_map: dict[_MuteKey, bool] = {}
 
         def _cb(dev_id: str, inst_id: str, pid: int, _g, s, _is_cross: bool, _anc_creator: bool) -> None:
             key = (dev_id, inst_id, pid)
@@ -1650,6 +1677,7 @@ class _ComWasapiBackend:
                 return
             orig = bool(snapshot[key])
             s(orig)
+            restored_map[key] = orig
             if orig:
                 stats["preserved_muted"] += 1
             else:
@@ -1661,11 +1689,16 @@ class _ComWasapiBackend:
                 "restored_muted": orig,
             })
 
-        self._visit_render_sessions(target_pids, _cb, include_cross_proc_ancestors=False)
+        try:
+            self._visit_render_sessions(target_pids, _cb, include_cross_proc_ancestors=False)
+        except CaptureError as exc:
+            setattr(exc, "_restored_mute_keys", dict(restored_map))
+            raise
         return stats
 
 
 _DEFAULT_WASAPI_BACKEND = _ComWasapiBackend()
+_REAL_COM_WASAPI_BACKEND = _DEFAULT_WASAPI_BACKEND
 
 
 def query_process_audio_mute(root_pid: int, backend: Any = None, *, pids: set[int] | None = None) -> list[dict[str, Any]]:
@@ -1687,6 +1720,9 @@ def set_process_audio_mute(
     target_pids = set(pids) if pids is not None else set(_process_tree(root_pid))
     changed = be.apply_mute(target_pids, bool(mute), snap)
     return snap, changed
+
+
+_REAL_SET_PROCESS_AUDIO_MUTE = set_process_audio_mute
 
 
 def restore_process_audio_mute(
@@ -1862,17 +1898,26 @@ def _write_mute_json_locked(p: Path, payload: Any) -> Path:
     return p
 
 
-def _replace_mute_snapshot_locked(pid: int, snapshot: dict[_MuteKey, bool],
-                                  versions: dict[_MuteKey, str]) -> Path:
-    # Keep the legacy list and omit the version for untouched legacy entries.
+def _replace_mute_snapshot_locked(
+    pid: int,
+    snapshot: dict[_MuteKey, bool],
+    versions: dict[_MuteKey, str],
+    applied: dict[_MuteKey, bool] | None = None,
+) -> Path:
+    # Keep the legacy list and omit optional metadata for untouched legacy entries.
     return _write_mute_json_locked(_mute_state_file(pid), [
         {"device_id": k[0], "session_instance_id": k[1], "pid": k[2], "orig_muted": bool(v),
-         **({"version": versions[k]} if versions.get(k) else {})}
+         **({"version": versions[k]} if versions.get(k) else {}),
+         **({"applied_muted": bool(applied[k])} if (applied is not None and k in applied) else {})}
         for k, v in snapshot.items()
     ])
 
 
-def _read_mute_snapshot_locked(pid: int, versions: dict[_MuteKey, str] | None = None) -> dict[_MuteKey, bool]:
+def _read_mute_snapshot_locked(
+    pid: int,
+    versions: dict[_MuteKey, str] | None = None,
+    applied: dict[_MuteKey, bool] | None = None,
+) -> dict[_MuteKey, bool]:
     p = _mute_state_file(pid)
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
@@ -1882,6 +1927,8 @@ def _read_mute_snapshot_locked(pid: int, versions: dict[_MuteKey, str] | None = 
             out[key] = bool(item["orig_muted"])
             if versions is not None:
                 versions[key] = str(item.get("version", ""))
+            if applied is not None and isinstance(item.get("applied_muted"), bool):
+                applied[key] = bool(item["applied_muted"])
         return out
     except FileNotFoundError:
         return {}
@@ -1894,15 +1941,35 @@ def _load_mute_snapshot_file(pid: int) -> dict[tuple[str, str, int], bool]:
         return _read_mute_snapshot_locked(pid)
 
 
-def _save_mute_snapshot_file(pid: int, snapshot: dict[tuple[str, str, int], bool]) -> Path:
+def _save_mute_snapshot_file(
+    pid: int,
+    snapshot: dict[tuple[str, str, int], bool],
+    *,
+    applied: dict[_MuteKey, bool] | None = None,
+    default_applied_muted: bool | None = True,
+) -> Path:
     with _mute_state_lock(pid):
-        return _publish_mute_locked(pid, snapshot, {})
+        return _publish_mute_locked(
+            pid,
+            snapshot,
+            {},
+            applied=applied,
+            default_applied_muted=default_applied_muted,
+        )
 
 
-def _publish_mute_locked(pid: int, snapshot: dict[_MuteKey, bool], owned: dict[_MuteKey, str]) -> Path:
+def _publish_mute_locked(
+    pid: int,
+    snapshot: dict[_MuteKey, bool],
+    owned: dict[_MuteKey, str],
+    *,
+    applied: dict[_MuteKey, bool] | None = None,
+    default_applied_muted: bool | None = True,
+) -> Path:
     """Publish the first baseline before another process can observe our temporary mute."""
     versions: dict[_MuteKey, str] = {}
-    saved = _read_mute_snapshot_locked(pid, versions)
+    saved_applied: dict[_MuteKey, bool] = {}
+    saved = _read_mute_snapshot_locked(pid, versions, saved_applied)
     dirty = False
     claimed = {}
     for key, original in snapshot.items():
@@ -1911,12 +1978,19 @@ def _publish_mute_locked(pid: int, snapshot: dict[_MuteKey, bool], owned: dict[_
         if key not in saved:
             saved[key] = original
             versions[key] = uuid.uuid4().hex
+            if applied is not None and key in applied:
+                saved_applied[key] = bool(applied[key])
+            elif default_applied_muted is not None:
+                saved_applied[key] = bool(default_applied_muted)
             dirty = True
         else:
             snapshot[key] = saved[key]
+            if applied is not None and key in applied and saved_applied.get(key) != bool(applied[key]):
+                saved_applied[key] = bool(applied[key])
+                dirty = True
         claimed[key] = versions[key]
     if dirty:
-        _replace_mute_snapshot_locked(pid, saved, versions)
+        _replace_mute_snapshot_locked(pid, saved, versions, saved_applied)
     owned.update(claimed)
     return _mute_state_file(pid)
 
@@ -1931,13 +2005,14 @@ def _owned_mute_locked(pid: int, snapshot: dict[_MuteKey, bool], owned: dict[_Mu
 def _forget_restored_mute_locked(pid: int, consumed: dict[_MuteKey, bool],
                                  owned: dict[_MuteKey, str] | None = None) -> None:
     versions: dict[_MuteKey, str] = {}
-    saved = _read_mute_snapshot_locked(pid, versions)
+    saved_applied: dict[_MuteKey, bool] = {}
+    saved = _read_mute_snapshot_locked(pid, versions, saved_applied)
     remaining = {k: v for k, v in saved.items() if consumed.get(k) != v
                  or (owned is not None and owned.get(k) != versions[k])}
     if remaining == saved:
         return
     if remaining:
-        _replace_mute_snapshot_locked(pid, remaining, versions)
+        _replace_mute_snapshot_locked(pid, remaining, versions, saved_applied)
     else:
         _mute_state_file(pid).unlink(missing_ok=True)
 
@@ -2020,13 +2095,86 @@ def _prune_audio_pauses(pid: int) -> None:
                 _set_pause_locked(pid, token, None)
 
 
+def _reconcile_live_mute_restore(
+    expected: dict[_MuteKey, bool],
+    stats: Any,
+    *,
+    applied: dict[_MuteKey, bool | None] | None = None,
+) -> tuple[dict[_MuteKey, bool], list[dict[str, Any]]]:
+    """Reconcile expected snapshot entries against actual live-enumerated restores.
+
+    Returns ``(consumable_keys, unrestored_entries)`` where ``consumable_keys`` may
+    be removed from the persisted snapshot file and ``unrestored_entries`` lists
+    sessions that cannot be proved unchanged/restored and MUST stay preserved.
+    A missing entry is treated as safely consumable ONLY when both its baseline
+    ``orig_muted`` and last-applied ``applied_muted`` are ``True`` (never unmuted).
+    """
+    if not expected:
+        if isinstance(stats, dict):
+            stats.setdefault("ok", True)
+            stats.setdefault("unverified_orig_muted", 0)
+            stats.setdefault("unrestored_sessions", [])
+        return {}, []
+    if not (isinstance(stats, dict) and isinstance(stats.get("sessions"), list)):
+        return dict(expected), []
+    restored_keys: dict[_MuteKey, bool] = {}
+    for row in stats["sessions"]:
+        if not isinstance(row, dict):
+            continue
+        try:
+            key: _MuteKey = (str(row["device_id"]), str(row["session_instance_id"]), int(row["pid"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if key in expected:
+            restored_keys[key] = bool(expected[key])
+    consumable: dict[_MuteKey, bool] = dict(restored_keys)
+    unrestored: list[dict[str, Any]] = []
+    unverified_orig_muted = 0
+    for key, want_muted in expected.items():
+        if key in restored_keys:
+            continue
+        applied_val = applied.get(key) if applied is not None else None
+        if want_muted and applied_val is True:
+            unverified_orig_muted += 1
+            consumable[key] = True
+            continue
+        unrestored.append({
+            "device_id": key[0],
+            "session_instance_id": key[1],
+            "pid": key[2],
+            "want_muted": bool(want_muted),
+            "applied_muted": applied_val,
+            "reason": "session_not_found_in_live_enum",
+        })
+    stats["unverified_orig_muted"] = unverified_orig_muted
+    stats["unrestored_sessions"] = unrestored
+    stats["ok"] = len(unrestored) == 0
+    return consumable, unrestored
+
+
 def _restore_saved_mute(pid: int, *, explicit: bool = False) -> dict[str, Any] | None:
     with _mute_state_lock(pid):
-        saved = _read_mute_snapshot_locked(pid)
+        saved_applied: dict[_MuteKey, bool] = {}
+        saved = _read_mute_snapshot_locked(pid, applied=saved_applied)
         if not saved and not explicit:
             return None
         stats = restore_process_audio_mute(saved, root_pid=pid)
-        _mute_state_file(pid).unlink(missing_ok=True)
+        if not saved:
+            if isinstance(stats, dict):
+                stats.setdefault("ok", True)
+                stats.setdefault("unverified_orig_muted", 0)
+                stats.setdefault("unrestored_sessions", [])
+            return stats
+        consumable, unrestored = _reconcile_live_mute_restore(saved, stats, applied=saved_applied)
+        if consumable:
+            _forget_restored_mute_locked(pid, consumable)
+        if unrestored:
+            snap_path = _mute_state_file(pid)
+            detail = "; ".join(f"pid={u['pid']}:{u['session_instance_id']}" for u in unrestored)
+            raise CaptureError(
+                f"Failed to restore {len(unrestored)} WASAPI mute session(s) via live enumeration "
+                f"(unrestored snapshot preserved at {snap_path}): {detail}"
+            )
         return stats
 
 
@@ -2037,7 +2185,9 @@ def _change_saved_mute(pid: int, mute: bool) -> list[dict[str, Any]] | None:
         if mute and _live_pauses_locked(pid):
             return None
         versions: dict[_MuteKey, str] = {}
-        saved = _read_mute_snapshot_locked(pid, versions)
+        applied: dict[_MuteKey, bool] = {}
+        saved = _read_mute_snapshot_locked(pid, versions, applied)
+        prior_applied = dict(applied)
         # Keep the immediate rollback values separate from the original persisted baseline.
         current: dict[tuple[str, str, int], bool] = {}
         try:
@@ -2046,20 +2196,1442 @@ def _change_saved_mute(pid: int, mute: bool) -> list[dict[str, Any]] | None:
                 key = (row["device_id"], row["session_instance_id"], row["pid"])
                 row["orig_muted"] = saved.setdefault(key, current[key])
                 versions[key] = uuid.uuid4().hex
-            _replace_mute_snapshot_locked(pid, saved, versions)
+                applied[key] = bool(mute)
+            _replace_mute_snapshot_locked(pid, saved, versions, applied)
             return changed
         except CaptureError as exc:
             if current:
+                mutated_keys: set[_MuteKey] | None = getattr(exc, "_mutated_mute_keys", None)
+                rolled_back: dict[_MuteKey, bool] = {}
                 try:
-                    restore_process_audio_mute(current, root_pid=pid)
+                    rb_stats = restore_process_audio_mute(current, root_pid=pid)
+                    if isinstance(rb_stats, dict) and isinstance(rb_stats.get("sessions"), list):
+                        for row in rb_stats["sessions"]:
+                            if not isinstance(row, dict):
+                                continue
+                            try:
+                                r_key: _MuteKey = (
+                                    str(row["device_id"]), str(row["session_instance_id"]), int(row["pid"])
+                                )
+                            except (KeyError, TypeError, ValueError):
+                                continue
+                            if r_key in current:
+                                rolled_back[r_key] = bool(row.get("restored_muted", current[r_key]))
+                    rb_applied: dict[_MuteKey, bool | None] = {}
+                    for k in current:
+                        if mutated_keys is not None and k in mutated_keys:
+                            rb_applied[k] = bool(mute)
+                        else:
+                            rb_applied[k] = prior_applied.get(k)
+                    _, rb_unrestored = _reconcile_live_mute_restore(current, rb_stats, applied=rb_applied)
+                    if rb_unrestored:
+                        detail = "; ".join(f"pid={u['pid']}:{u['session_instance_id']}" for u in rb_unrestored)
+                        raise CaptureError(f"Unrestored session(s) during rollback: {detail}")
                 except CaptureError as rollback:
+                    partial_rb = getattr(rollback, "_restored_mute_keys", None)
+                    if isinstance(partial_rb, dict):
+                        for r_k, r_v in partial_rb.items():
+                            if r_k in current:
+                                rolled_back[r_k] = bool(r_v)
                     for key, original in current.items():
                         saved.setdefault(key, original)
                         versions[key] = uuid.uuid4().hex
-                    path = _replace_mute_snapshot_locked(pid, saved, versions)
+                        if key in rolled_back:
+                            applied[key] = bool(rolled_back[key])
+                        elif mutated_keys is not None and key in mutated_keys:
+                            applied[key] = bool(mute)
+                        elif key in prior_applied:
+                            applied[key] = prior_applied[key]
+                        else:
+                            applied.pop(key, None)
+                    path = _replace_mute_snapshot_locked(pid, saved, versions, applied)
                     raise CaptureError(f"{exc} (rollback failed, snapshot preserved at {path}): {rollback}") from exc
                 raise CaptureError(f"{exc} (rolled back partial mute change)") from exc
             raise
+
+
+class _ComCallbackSink:
+    """Minimal pure-ctypes COM callback object with refcount tracking."""
+
+    _IID_IUNKNOWN_BYTES = uuid.UUID("{00000000-0000-0000-C000-000000000046}").bytes_le
+    _QI_TYPE = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    _REF_TYPE = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)
+
+    def __init__(self, iid_str: str, extra_callbacks: list[Any]) -> None:
+        self._lock = threading.Lock()
+        self._refcount = 1
+        accepted = frozenset((self._IID_IUNKNOWN_BYTES, uuid.UUID(iid_str).bytes_le))
+
+        def _qi(this_ptr: int, riid_ptr: int, ppv_ptr: int) -> int:
+            if not ppv_ptr:
+                return -2147467261  # E_POINTER
+            if riid_ptr and ctypes.string_at(riid_ptr, 16) in accepted:
+                ctypes.c_void_p.from_address(ppv_ptr).value = this_ptr
+                with self._lock:
+                    self._refcount += 1
+                return 0  # S_OK
+            ctypes.c_void_p.from_address(ppv_ptr).value = 0
+            return -2147467262  # E_NOINTERFACE
+
+        def _addref(_this_ptr: int) -> int:
+            with self._lock:
+                self._refcount += 1
+                return self._refcount
+
+        def _release(_this_ptr: int) -> int:
+            with self._lock:
+                self._refcount = max(0, self._refcount - 1)
+                return self._refcount
+
+        self._callbacks = [self._QI_TYPE(_qi), self._REF_TYPE(_addref), self._REF_TYPE(_release), *extra_callbacks]
+        self._vtbl = (ctypes.c_void_p * len(self._callbacks))(
+            *[ctypes.cast(cb, ctypes.c_void_p).value for cb in self._callbacks]
+        )
+        self._obj = ctypes.c_void_p(ctypes.addressof(self._vtbl))
+        self.ptr = ctypes.addressof(self._obj)
+
+
+class WasapiMuteWatcher:
+    """Event-driven CoreAudio eRender mute watcher with held-COM post-exit restore.
+
+    Registers ``IMMNotificationClient`` (for endpoint hotplug/default switches) and
+    ``IAudioSessionNotification`` on active ``eRender`` endpoints so newly created
+    or recreated sessions (e.g. boot init or Wwise ``WakeupFromSuspend``) are muted
+    when ``OnSessionCreated`` arrives, supplemented by periodic sweeps on a separate
+    transient enumerator.
+
+    Holding ``(IAudioSessionControl, ISimpleAudioVolume)`` COM references across
+    target shutdown keeps tracked WASAPI render sessions muted through ``WM_CLOSE``
+    and restores Windows Volume Mixer state *after* process exit.
+    """
+
+    _IID_IMM_NOTIFICATION_CLIENT = "{7991EEC9-7E89-4D85-8390-6C703CEC60C0}"
+    _IID_IAUDIO_SESSION_NOTIFICATION = "{641DD20B-4D41-49CC-ABA3-174B9477BB08}"
+    _SESSION_CREATED_TYPE = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)
+    _DEV_STATE_TYPE = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.LPCWSTR, wintypes.DWORD)
+    _DEV_EVENT_TYPE = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.LPCWSTR)
+    _DEV_DEFAULT_TYPE = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, wintypes.LPCWSTR)
+    _DEV_PROP_TYPE = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.LPCWSTR, _PropertyKey)
+
+    def __init__(
+        self,
+        root_pid: int | None = None,
+        *,
+        target_pids: set[int] | None = None,
+        snapshot_pid: int | None = None,
+        in_memory_snapshot: dict[_MuteKey, bool] | None = None,
+        owned_versions: dict[_MuteKey, str] | None = None,
+        confirmed_muted_keys: set[_MuteKey] | None = None,
+        persist_snapshot_file: bool = True,
+        sweep_interval_s: float = 0.5,
+    ) -> None:
+        self._root_pid: int | None = int(root_pid) if root_pid else None
+        self._root_created: int | None = _process_created(self._root_pid) if self._root_pid else None
+        self._snapshot_pid: int | None = int(snapshot_pid) if snapshot_pid else self._root_pid
+        init_pids: set[int] = set(int(p) for p in (target_pids or ()) if int(p) > 0)
+        if self._root_pid:
+            init_pids.add(self._root_pid)
+        self._target_identities: dict[int, int | None] = {p: _process_created(p) for p in init_pids}
+        self._in_memory_snapshot: dict[_MuteKey, bool] = (
+            in_memory_snapshot if in_memory_snapshot is not None else {}
+        )
+        self._owned_versions: dict[_MuteKey, str] = owned_versions if owned_versions is not None else {}
+        self._confirmed_muted_keys: set[_MuteKey] = set(confirmed_muted_keys or ())
+        self._persist_snapshot_file = bool(persist_snapshot_file)
+        self._sweep_interval_s = max(0.05, float(sweep_interval_s))
+
+        self._state_lock = threading.Lock()
+        self._snapshot_op_lock = threading.Lock()
+        self._cb_lock = threading.Lock()
+        self._cb_cond = threading.Condition(self._cb_lock)
+        self._stopping = False
+        self._inflight_callbacks = 0
+
+        self._cmd_lock = threading.Lock()
+        self._cmd_queue: list[tuple[str, Any, threading.Event, dict[str, Any]]] = []
+        self._wake_evt = threading.Event()
+        self._devices_dirty = threading.Event()
+        self._ready_evt = threading.Event()
+        self._start_error: BaseException | None = None
+
+        self._stop_requested = False
+        self._restore_on_stop = False
+        self._restore_opts: tuple[bool, bool] = (False, True)  # (owned_only, clear_snapshot_file)
+        self._restore_result: dict[str, Any] | None = None
+        self._restore_error: BaseException | None = None
+        self._thread_crashed_error: BaseException | None = None
+
+        self._held_sessions: dict[_MuteKey, tuple[int, int, bool]] = {}
+        self._thread: threading.Thread | None = None
+        self._started = False
+        self._finished = False
+
+        # Public telemetry
+        self.callback_mutes = 0
+        self.sweep_mutes = 0
+        self.apply_count = 0
+        self.paused_count = 0
+        self.endpoint_refreshes = 0
+        self.last_error = ""
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def held_session_count(self) -> int:
+        with self._state_lock:
+            return len(self._held_sessions)
+
+    def bind_external_snapshot(
+        self,
+        snapshot: dict[_MuteKey, bool],
+        versions: dict[_MuteKey, str] | None = None,
+    ) -> None:
+        with self._snapshot_op_lock:
+            with self._state_lock:
+                if snapshot is not self._in_memory_snapshot:
+                    for k, v in self._in_memory_snapshot.items():
+                        snapshot.setdefault(k, v)
+                    self._in_memory_snapshot = snapshot
+                if versions is not None and versions is not self._owned_versions:
+                    for k, v in self._owned_versions.items():
+                        versions.setdefault(k, v)
+                    self._owned_versions = versions
+
+    def start(self, timeout_s: float = 5.0) -> None:
+        if os.name != "nt":
+            raise CaptureError("WasapiMuteWatcher is only supported on Windows")
+        if self._thread is not None and self._thread.is_alive():
+            return
+        if self._finished:
+            raise CaptureError("WasapiMuteWatcher cannot be restarted after stop")
+        self._ready_evt.clear()
+        self._start_error = None
+        self._stop_requested = False
+        self._stopping = False
+        self._restore_on_stop = False
+        self._restore_result = None
+        self._restore_error = None
+        name = f"uecap-wasapi-watch-{self._root_pid or 'boot'}"
+        self._thread = threading.Thread(target=self._thread_main, name=name, daemon=True)
+        self._started = True
+        self._thread.start()
+        if not self._ready_evt.wait(timeout=max(0.5, float(timeout_s))):
+            self._stop_requested = True
+            self._wake_evt.set()
+            self._thread.join(timeout=2.0)
+            raise CaptureError(f"WasapiMuteWatcher failed to initialize within {timeout_s}s")
+        if self._start_error is not None:
+            self._thread.join(timeout=2.0)
+            if isinstance(self._start_error, CaptureError):
+                raise self._start_error
+            raise CaptureError(f"WasapiMuteWatcher failed to initialize: {self._start_error}") from self._start_error
+
+    def _run_on_thread(self, op: str, payload: Any = None, *, timeout_s: float = 5.0) -> Any:
+        if not self.is_running:
+            raise CaptureError(f"WasapiMuteWatcher is not running (op={op})")
+        done = threading.Event()
+        box: dict[str, Any] = {}
+        with self._cmd_lock:
+            self._cmd_queue.append((op, payload, done, box))
+        self._wake_evt.set()
+        if not done.wait(timeout=max(0.5, float(timeout_s))):
+            raise CaptureError(f"WasapiMuteWatcher command '{op}' timed out after {timeout_s}s")
+        if "error" in box:
+            err = box["error"]
+            if isinstance(err, CaptureError):
+                raise err
+            raise CaptureError(f"WasapiMuteWatcher command '{op}' failed: {err}") from err
+        return box.get("result")
+
+    def set_target_pids(
+        self,
+        pids: set[int],
+        *,
+        root_pid: int | None = None,
+        snapshot_pid: int | None = None,
+        sweep: bool = False,
+        timeout_s: float = 5.0,
+    ) -> None:
+        clean = {int(p) for p in pids if int(p) > 0}
+        if root_pid and int(root_pid) > 0:
+            clean.add(int(root_pid))
+        with self._state_lock:
+            prev_ids = dict(self._target_identities)
+            old_root = self._root_pid
+        new_ids: dict[int, int | None] = {}
+        for p in clean:
+            cur_c = _process_created(p)
+            if p in prev_ids and prev_ids[p] is not None and cur_c == prev_ids[p]:
+                new_ids[p] = prev_ids[p]
+            else:
+                new_ids[p] = cur_c
+        new_root_created: int | None = None
+        if root_pid is not None and int(root_pid) > 0:
+            rpid = int(root_pid)
+            new_root_created = (
+                self._root_created
+                if (old_root == rpid and self._root_created is not None and _process_created(rpid) == self._root_created)
+                else _process_created(rpid)
+            )
+        with self._state_lock:
+            changed = (set(new_ids) != set(self._target_identities))
+            self._target_identities = new_ids
+            if root_pid is not None and int(root_pid) > 0:
+                self._root_pid = int(root_pid)
+                self._root_created = new_root_created
+            if snapshot_pid is not None and int(snapshot_pid) > 0:
+                self._snapshot_pid = int(snapshot_pid)
+        if sweep and self.is_running:
+            self._run_on_thread("sweep", None, timeout_s=timeout_s)
+        elif changed and self.is_running:
+            self._wake_evt.set()
+
+    def sync_sweep(self, *, force_refresh_handles: bool = False, timeout_s: float = 5.0) -> dict[str, Any]:
+        return self._run_on_thread(
+            "sweep",
+            {"force_refresh_handles": bool(force_refresh_handles)},
+            timeout_s=timeout_s,
+        )
+
+    def prepare_for_close(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        """Refresh tree + endpoints and lock COM handles for every active target session before WM_CLOSE."""
+        return self._run_on_thread("prepare_for_close", None, timeout_s=timeout_s)
+
+    def rebind_snapshot_pid(
+        self,
+        new_pid: int,
+        *,
+        root_pid: int | None = None,
+        target_pids: set[int] | None = None,
+        timeout_s: float = 5.0,
+    ) -> None:
+        self._run_on_thread(
+            "rebind_snapshot_pid",
+            {"new_pid": int(new_pid), "root_pid": root_pid, "target_pids": target_pids},
+            timeout_s=timeout_s,
+        )
+
+    def stop(self, timeout_s: float = 5.0) -> None:
+        """Stop watcher without restoring mute (leaves process muted and snapshot persisted)."""
+        if not self._started or self._thread is None:
+            self._finished = True
+            return
+        if self._thread.is_alive():
+            self._restore_on_stop = False
+            self._stop_requested = True
+            self._wake_evt.set()
+            self._thread.join(timeout=max(0.5, float(timeout_s)))
+            if self._thread.is_alive():
+                raise CaptureError(f"WasapiMuteWatcher did not stop within {timeout_s}s")
+        self._finished = True
+
+    def restore_and_stop(
+        self,
+        timeout_s: float = 10.0,
+        *,
+        owned_only: bool = False,
+        clear_snapshot_file: bool = True,
+    ) -> dict[str, Any]:
+        """Unregister callbacks, restore all held/live sessions (works post-exit!), and stop thread."""
+        if not self._started or self._thread is None:
+            self._finished = True
+            if self._restore_result is not None:
+                return dict(self._restore_result)
+            return {
+                "ok": True,
+                "restored": 0,
+                "preserved_muted": 0,
+                "held_restored": 0,
+                "live_extra_restored": 0,
+                "skipped_untracked": 0,
+                "sessions": [],
+            }
+        if self._thread.is_alive():
+            self._restore_opts = (bool(owned_only), bool(clear_snapshot_file))
+            self._restore_on_stop = True
+            self._stop_requested = True
+            self._wake_evt.set()
+            self._thread.join(timeout=max(1.0, float(timeout_s)))
+            if self._thread.is_alive():
+                raise CaptureError(f"WasapiMuteWatcher did not finish restore_and_stop within {timeout_s}s")
+        self._finished = True
+        if self._restore_error is not None:
+            err = self._restore_error
+            if isinstance(err, CaptureError):
+                raise err
+            raise CaptureError(f"WasapiMuteWatcher restore failed: {err}") from err
+        if self._restore_result is not None:
+            return dict(self._restore_result)
+        # Watcher had previously been stopped via stop() without restore; fall back to live restore.
+        snap_pid = self._snapshot_pid or self._root_pid
+        if self._persist_snapshot_file and snap_pid and not owned_only:
+            stats = _restore_saved_mute(snap_pid, explicit=True) or {}
+            stats.setdefault("ok", True)
+            stats.setdefault("held_restored", 0)
+            stats.setdefault("live_extra_restored", int(stats.get("restored", 0)) + int(stats.get("preserved_muted", 0)))
+            self._restore_result = stats
+            return dict(stats)
+        if self._in_memory_snapshot:
+            snap_copy = dict(self._in_memory_snapshot)
+            with self._state_lock:
+                confirmed_copy = set(self._confirmed_muted_keys)
+            disk_applied_fb: dict[_MuteKey, bool] = {}
+            if self._persist_snapshot_file and snap_pid:
+                with _mute_state_lock(snap_pid):
+                    _read_mute_snapshot_locked(snap_pid, applied=disk_applied_fb)
+            stats = restore_process_audio_mute(snap_copy, root_pid=self._root_pid)
+            applied_map: dict[_MuteKey, bool | None] = {
+                k: (True if k in confirmed_copy else disk_applied_fb.get(k))
+                for k in snap_copy
+            }
+            consumable, unrestored = _reconcile_live_mute_restore(snap_copy, stats, applied=applied_map)
+            if isinstance(stats, dict):
+                stats.setdefault("ok", len(unrestored) == 0)
+                stats.setdefault("held_restored", 0)
+                stats.setdefault("live_extra_restored", int(stats.get("restored", 0)) + int(stats.get("preserved_muted", 0)))
+            for k in consumable:
+                self._in_memory_snapshot.pop(k, None)
+            self._restore_result = stats if isinstance(stats, dict) else {"ok": len(unrestored) == 0}
+            if unrestored:
+                detail = "; ".join(f"pid={u['pid']}:{u['session_instance_id']}" for u in unrestored)
+                raise CaptureError(f"Failed to restore {len(unrestored)} WASAPI mute session(s) after stop: {detail}")
+            return dict(self._restore_result)
+        if self._thread_crashed_error is not None:
+            raise CaptureError(f"WasapiMuteWatcher stopped unexpectedly: {self._thread_crashed_error}") from self._thread_crashed_error
+        return {
+            "ok": True,
+            "restored": 0,
+            "preserved_muted": 0,
+            "held_restored": 0,
+            "live_extra_restored": 0,
+            "skipped_untracked": 0,
+            "sessions": [],
+        }
+
+    # --- Internal MTA thread & COM helpers ---
+
+    @staticmethod
+    def _com_get_mute(p_vol: int) -> bool:
+        val = wintypes.BOOL(0)
+        hr = _ComWasapiBackend._vtbl_fn(p_vol, 6, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(
+            p_vol, ctypes.byref(val)
+        )
+        if hr < 0:
+            raise CaptureError(f"ISimpleAudioVolume::GetMute failed: 0x{hr & 0xFFFFFFFF:08X}")
+        return bool(val.value)
+
+    @staticmethod
+    def _com_set_mute(p_vol: int, mute: bool) -> None:
+        hr = _ComWasapiBackend._vtbl_fn(p_vol, 5, ctypes.c_long, wintypes.BOOL, ctypes.c_void_p)(
+            p_vol, wintypes.BOOL(1 if mute else 0), None
+        )
+        if hr < 0:
+            raise CaptureError(f"ISimpleAudioVolume::SetMute failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+    @staticmethod
+    def _pid_identity_alive(pid: int, expected_created: int | None) -> tuple[bool, int | None]:
+        if pid <= 0 or not _is_pid_alive(pid):
+            return False, None
+        cur = _process_created(pid)
+        if expected_created is not None and cur is not None and cur != expected_created:
+            return False, None
+        return True, (cur if cur is not None else expected_created)
+
+    def _refresh_tree_pids(self) -> set[int]:
+        with self._state_lock:
+            root_pid = self._root_pid
+            root_created = self._root_created
+            prev_ids = dict(self._target_identities)
+        live_ids: dict[int, int | None] = {}
+        roots_to_walk: list[int] = []
+
+        if root_pid:
+            r_alive, r_created = self._pid_identity_alive(root_pid, root_created)
+            if r_alive:
+                live_ids[root_pid] = r_created
+                roots_to_walk.append(root_pid)
+                if root_created is None and r_created is not None:
+                    with self._state_lock:
+                        if self._root_pid == root_pid and self._root_created is None:
+                            self._root_created = r_created
+
+        for pid, expected_c in prev_ids.items():
+            if pid in live_ids:
+                continue
+            alive, cur_c = self._pid_identity_alive(pid, expected_c)
+            if alive:
+                live_ids[pid] = cur_c
+                roots_to_walk.append(pid)
+
+        for seed in roots_to_walk:
+            try:
+                tree = _process_tree(seed)
+            except Exception:
+                continue
+            for member in tree:
+                if member in live_ids:
+                    continue
+                if member in prev_ids:
+                    alive, cur_c = self._pid_identity_alive(member, prev_ids[member])
+                    if alive:
+                        live_ids[member] = cur_c
+                elif _is_pid_alive(member):
+                    live_ids[member] = _process_created(member)
+
+        with self._state_lock:
+            self._target_identities = live_ids
+        return set(live_ids)
+
+    def _matches_pid(self, spid: int) -> bool:
+        if spid <= 0:
+            return False
+        with self._state_lock:
+            in_cache = spid in self._target_identities
+            expected_c = self._target_identities.get(spid)
+        if in_cache:
+            alive, cur_c = self._pid_identity_alive(spid, expected_c)
+            if alive:
+                if expected_c is None and cur_c is not None:
+                    with self._state_lock:
+                        if spid in self._target_identities:
+                            self._target_identities[spid] = cur_c
+                return True
+            with self._state_lock:
+                self._target_identities.pop(spid, None)
+            return False
+        return spid in self._refresh_tree_pids()
+
+    def _mute_and_hold_session(
+        self,
+        dev_id: str,
+        inst_id: str,
+        spid: int,
+        p_ctl: int,
+        p_vol: int,
+        *,
+        from_callback: bool,
+    ) -> bool:
+        key: _MuteKey = (dev_id, inst_id, spid)
+        with self._snapshot_op_lock:
+            with self._state_lock:
+                snap_pid = self._snapshot_pid
+                existing_held = self._held_sessions.get(key)
+                mem_baseline = self._in_memory_snapshot.get(key)
+            lock_cm = _mute_state_lock(snap_pid) if (self._persist_snapshot_file and snap_pid) else nullcontext()
+            with lock_cm:
+                if self._persist_snapshot_file and snap_pid and _live_pauses_locked(snap_pid):
+                    with self._state_lock:
+                        self.paused_count += 1
+                    return False
+
+                # Read persisted baseline BEFORE changing OS mute state for atomicity.
+                versions: dict[_MuteKey, str] = {}
+                saved_applied: dict[_MuteKey, bool] = {}
+                saved: dict[_MuteKey, bool] = (
+                    _read_mute_snapshot_locked(snap_pid, versions, saved_applied)
+                    if (self._persist_snapshot_file and snap_pid)
+                    else {}
+                )
+                active_vol = existing_held[1] if existing_held is not None else p_vol
+                orig = self._com_get_mute(active_vol)
+                if key in saved:
+                    baseline_orig = bool(saved[key])
+                elif mem_baseline is not None:
+                    baseline_orig = bool(mem_baseline)
+                else:
+                    baseline_orig = orig
+
+                already_persisted = (
+                    (not self._persist_snapshot_file)
+                    or (not snap_pid)
+                    or (key in saved and saved_applied.get(key) is True)
+                )
+                if existing_held is not None and orig and already_persisted and (not from_callback):
+                    with self._state_lock:
+                        self.last_error = ""
+                    return False
+
+                published_ver: str | None = None
+                if self._persist_snapshot_file and snap_pid and key not in saved:
+                    saved[key] = baseline_orig
+                    published_ver = uuid.uuid4().hex
+                    versions[key] = published_ver
+                    saved_applied[key] = True
+                    # Publish baseline to disk BEFORE SetMute(True) so snapshot I/O errors
+                    # never leave an untracked temporary mute in Windows Volume Mixer.
+                    _replace_mute_snapshot_locked(snap_pid, saved, versions, saved_applied)
+
+                try:
+                    self._com_set_mute(active_vol, True)
+                except Exception:
+                    if published_ver is not None and self._persist_snapshot_file and snap_pid:
+                        try:
+                            _forget_restored_mute_locked(snap_pid, {key: baseline_orig}, {key: published_ver})
+                        except Exception:
+                            pass
+                    raise
+
+                if self._persist_snapshot_file and snap_pid and key in saved and saved_applied.get(key) is not True:
+                    saved_applied[key] = True
+                    _replace_mute_snapshot_locked(snap_pid, saved, versions, saved_applied)
+
+                with self._state_lock:
+                    self._in_memory_snapshot[key] = baseline_orig
+                    self._confirmed_muted_keys.add(key)
+                    if published_ver is not None:
+                        self._owned_versions[key] = published_ver
+                    elif key in versions and key not in self._owned_versions:
+                        self._owned_versions[key] = versions[key]
+
+            if existing_held is None:
+                _ComWasapiBackend._addref(p_ctl)
+                _ComWasapiBackend._addref(p_vol)
+            with self._state_lock:
+                if existing_held is None:
+                    self._held_sessions[key] = (p_ctl, p_vol, baseline_orig)
+                else:
+                    self._held_sessions[key] = (existing_held[0], existing_held[1], baseline_orig)
+                if from_callback:
+                    self.callback_mutes += 1
+                else:
+                    self.sweep_mutes += 1
+                self.apply_count += 1
+                self.last_error = ""
+            return True
+
+    def _rebind_snapshot_pid_on_thread(
+        self,
+        new_pid: int,
+        root_pid: int | None,
+        target_pids: set[int] | None,
+    ) -> None:
+        with self._snapshot_op_lock:
+            with self._state_lock:
+                old_pid = self._snapshot_pid
+                snap_copy = dict(self._in_memory_snapshot)
+                old_versions = dict(self._owned_versions)
+            if self._persist_snapshot_file and old_pid and new_pid and new_pid != old_pid and snap_copy:
+                new_versions: dict[_MuteKey, str] = {}
+                with _mute_state_lock(new_pid):
+                    _publish_mute_locked(new_pid, snap_copy, new_versions)
+                with _mute_state_lock(old_pid):
+                    _forget_restored_mute_locked(old_pid, snap_copy, old_versions)
+                with self._state_lock:
+                    for k, v in snap_copy.items():
+                        self._in_memory_snapshot[k] = v
+                    self._owned_versions.clear()
+                    self._owned_versions.update(new_versions)
+            rebound_root = int(root_pid) if (root_pid and int(root_pid) > 0) else None
+            rebound_root_c = _process_created(rebound_root) if rebound_root else None
+            rebound_ids: dict[int, int | None] | None = None
+            if target_pids is not None:
+                clean = {int(p) for p in target_pids if int(p) > 0}
+                if rebound_root:
+                    clean.add(rebound_root)
+                rebound_ids = {p: _process_created(p) for p in clean}
+            with self._state_lock:
+                if new_pid > 0:
+                    self._snapshot_pid = new_pid
+                if rebound_root:
+                    self._root_pid = rebound_root
+                    self._root_created = rebound_root_c
+                if rebound_ids is not None:
+                    self._target_identities = rebound_ids
+
+    def _thread_main(self) -> None:
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+        ole32.CoCreateInstance.argtypes = [
+            ctypes.POINTER(_Guid), ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)
+        ]
+        ole32.CoCreateInstance.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+
+        hr_init = ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+        need_uninit = hr_init in (0, 1)
+        if hr_init not in (0, 1, -2147417850):
+            self._start_error = CaptureError(f"CoInitializeEx failed: 0x{hr_init & 0xFFFFFFFF:08X}")
+            self._ready_evt.set()
+            return
+
+        clsid_enum = _Guid.from_uuid_str(_ComWasapiBackend._CLSID_MMDEVICE_ENUMERATOR)
+        iid_enum = _Guid.from_uuid_str(_ComWasapiBackend._IID_IMMDEVICE_ENUMERATOR)
+        iid_mgr2 = _Guid.from_uuid_str(_ComWasapiBackend._IID_IAUDIO_SESSION_MANAGER2)
+        iid_ctl2 = _Guid.from_uuid_str(_ComWasapiBackend._IID_IAUDIO_SESSION_CONTROL2)
+        iid_vol = _Guid.from_uuid_str(_ComWasapiBackend._IID_ISIMPLE_AUDIO_VOLUME)
+
+        p_enum = ctypes.c_void_p()
+        endpoint_sink: _ComCallbackSink | None = None
+        endpoint_registered = False
+        # dev_id -> (p_mgr_ptr, session_sink)
+        endpoint_regs: dict[str, tuple[int, _ComCallbackSink]] = {}
+        retired_sinks: list[_ComCallbackSink] = []
+
+        def _make_session_sink(dev_id: str) -> _ComCallbackSink:
+            def _on_session_created(_this: int, p_new_session: int) -> int:
+                with self._cb_lock:
+                    if self._stopping:
+                        return 0
+                    self._inflight_callbacks += 1
+                p_ctl2 = ctypes.c_void_p()
+                p_vol = ctypes.c_void_p()
+                try:
+                    if not p_new_session:
+                        return 0
+                    hr_qi = _ComWasapiBackend._vtbl_fn(
+                        p_new_session, 0, ctypes.c_long, ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)
+                    )(p_new_session, ctypes.byref(iid_ctl2), ctypes.byref(p_ctl2))
+                    if hr_qi < 0 or not p_ctl2.value:
+                        return 0
+                    spid = wintypes.DWORD(0)
+                    hr_pid = _ComWasapiBackend._vtbl_fn(
+                        p_ctl2.value, 14, ctypes.c_long, ctypes.POINTER(wintypes.DWORD)
+                    )(p_ctl2.value, ctypes.byref(spid))
+                    if hr_pid < 0:
+                        return 0
+                    spid_val = int(spid.value)
+                    if not self._matches_pid(spid_val):
+                        return 0
+                    inst_ptr = ctypes.c_void_p()
+                    _ComWasapiBackend._vtbl_fn(
+                        p_ctl2.value, 13, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
+                    )(p_ctl2.value, ctypes.byref(inst_ptr))
+                    inst_id = _ComWasapiBackend._read_cotask_wstr(inst_ptr.value or 0, ole32) or f"cb:{spid_val}"
+                    hr_vol = _ComWasapiBackend._vtbl_fn(
+                        p_new_session, 0, ctypes.c_long, ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)
+                    )(p_new_session, ctypes.byref(iid_vol), ctypes.byref(p_vol))
+                    if hr_vol < 0 or not p_vol.value:
+                        return 0
+                    self._mute_and_hold_session(
+                        dev_id, inst_id, spid_val, p_new_session, p_vol.value, from_callback=True
+                    )
+                except Exception as exc:
+                    with self._state_lock:
+                        self.last_error = str(exc)
+                finally:
+                    _ComWasapiBackend._release(p_vol.value)
+                    _ComWasapiBackend._release(p_ctl2.value)
+                    with self._cb_lock:
+                        self._inflight_callbacks -= 1
+                        if self._inflight_callbacks == 0:
+                            self._cb_cond.notify_all()
+                return 0
+
+            return _ComCallbackSink(self._IID_IAUDIO_SESSION_NOTIFICATION, [self._SESSION_CREATED_TYPE(_on_session_created)])
+
+        def _make_endpoint_sink() -> _ComCallbackSink:
+            def _mark_dirty(*_args: Any) -> int:
+                self._devices_dirty.set()
+                self._wake_evt.set()
+                return 0
+
+            def _noop_prop(_this: int, _dev_id: Any, _pkey: Any) -> int:
+                return 0
+
+            return _ComCallbackSink(
+                self._IID_IMM_NOTIFICATION_CLIENT,
+                [
+                    self._DEV_STATE_TYPE(_mark_dirty),
+                    self._DEV_EVENT_TYPE(_mark_dirty),
+                    self._DEV_EVENT_TYPE(_mark_dirty),
+                    self._DEV_DEFAULT_TYPE(_mark_dirty),
+                    self._DEV_PROP_TYPE(_noop_prop),
+                ],
+            )
+
+        def _enum_active_render_devices() -> list[tuple[str, int]]:
+            """Returns list of (dev_id, p_dev_ptr) owned by caller."""
+            out: list[tuple[str, int]] = []
+            p_coll = ctypes.c_void_p()
+            try:
+                hr_e = _ComWasapiBackend._vtbl_fn(
+                    p_enum.value, 3, ctypes.c_long, wintypes.UINT, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)
+                )(p_enum.value, _ComWasapiBackend._E_RENDER, _ComWasapiBackend._DEVICE_STATE_ACTIVE, ctypes.byref(p_coll))
+                if hr_e < 0 or not p_coll.value:
+                    raise CaptureError(f"EnumAudioEndpoints(eRender) failed: 0x{hr_e & 0xFFFFFFFF:08X}")
+                dev_count = wintypes.UINT(0)
+                hr_c = _ComWasapiBackend._vtbl_fn(p_coll.value, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))(
+                    p_coll.value, ctypes.byref(dev_count)
+                )
+                if hr_c < 0:
+                    raise CaptureError(f"IMMDeviceCollection::GetCount failed: 0x{hr_c & 0xFFFFFFFF:08X}")
+                get_item = _ComWasapiBackend._vtbl_fn(
+                    p_coll.value, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
+                )
+                for di in range(int(dev_count.value)):
+                    p_dev = ctypes.c_void_p()
+                    hr_d = get_item(p_coll.value, di, ctypes.byref(p_dev))
+                    if hr_d < 0 or not p_dev.value:
+                        continue
+                    dev_id_ptr = ctypes.c_void_p()
+                    _ComWasapiBackend._vtbl_fn(p_dev.value, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                        p_dev.value, ctypes.byref(dev_id_ptr)
+                    )
+                    dev_id = _ComWasapiBackend._read_cotask_wstr(dev_id_ptr.value or 0, ole32) or f"render:{di}"
+                    out.append((dev_id, p_dev.value))
+            finally:
+                _ComWasapiBackend._release(p_coll.value)
+            return out
+
+        def _refresh_endpoints(*, initial: bool = False) -> None:
+            self._devices_dirty.clear()
+            devices = _enum_active_render_devices()
+            active_ids = {dev_id for dev_id, _ in devices}
+            try:
+                # Unregister endpoints that are no longer active.
+                for stale_id in [k for k in endpoint_regs if k not in active_ids]:
+                    p_mgr_old, sink_old = endpoint_regs.pop(stale_id)
+                    try:
+                        _ComWasapiBackend._vtbl_fn(p_mgr_old, 7, ctypes.c_long, ctypes.c_void_p)(
+                            p_mgr_old, sink_old.ptr
+                        )
+                    except Exception:
+                        pass
+                    _ComWasapiBackend._release(p_mgr_old)
+                    retired_sinks.append(sink_old)
+
+                reg_errors: list[str] = []
+                for dev_id, p_dev_ptr in devices:
+                    if dev_id in endpoint_regs:
+                        continue
+                    p_mgr = ctypes.c_void_p()
+                    p_ses_enum = ctypes.c_void_p()
+                    try:
+                        hr_act = _ComWasapiBackend._vtbl_fn(
+                            p_dev_ptr, 3, ctypes.c_long,
+                            ctypes.POINTER(_Guid), wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                        )(p_dev_ptr, ctypes.byref(iid_mgr2), _ComWasapiBackend._CLSCTX_ALL, None, ctypes.byref(p_mgr))
+                        if hr_act < 0 or not p_mgr.value:
+                            reg_errors.append(f"{dev_id}: Activate=0x{hr_act & 0xFFFFFFFF:08X}")
+                            continue
+                        sink = _make_session_sink(dev_id)
+                        hr_reg = _ComWasapiBackend._vtbl_fn(p_mgr.value, 6, ctypes.c_long, ctypes.c_void_p)(
+                            p_mgr.value, sink.ptr
+                        )
+                        if hr_reg < 0:
+                            reg_errors.append(f"{dev_id}: RegisterSessionNotification=0x{hr_reg & 0xFFFFFFFF:08X}")
+                            _ComWasapiBackend._release(p_mgr.value)
+                            continue
+                        # MSDN (RegisterSessionNotification / IAudioSessionEnumerator): call
+                        # GetSessionEnumerator() + GetCount() once to activate notifications, and
+                        # NEVER invoke GetSessionEnumerator() a second time on this notification
+                        # manager (re-calling it detaches Win11 post-exit PolicyStore write-back).
+                        hr_se = _ComWasapiBackend._vtbl_fn(
+                            p_mgr.value, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
+                        )(p_mgr.value, ctypes.byref(p_ses_enum))
+                        if hr_se < 0 or not p_ses_enum.value:
+                            try:
+                                _ComWasapiBackend._vtbl_fn(p_mgr.value, 7, ctypes.c_long, ctypes.c_void_p)(
+                                    p_mgr.value, sink.ptr
+                                )
+                            except Exception:
+                                pass
+                            reg_errors.append(f"{dev_id}: GetSessionEnumerator=0x{hr_se & 0xFFFFFFFF:08X}")
+                            _ComWasapiBackend._release(p_mgr.value)
+                            continue
+                        init_cnt = ctypes.c_int(0)
+                        hr_ic = _ComWasapiBackend._vtbl_fn(
+                            p_ses_enum.value, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int)
+                        )(p_ses_enum.value, ctypes.byref(init_cnt))
+                        _ComWasapiBackend._release(p_ses_enum.value)
+                        p_ses_enum.value = None
+                        if hr_ic < 0:
+                            try:
+                                _ComWasapiBackend._vtbl_fn(p_mgr.value, 7, ctypes.c_long, ctypes.c_void_p)(
+                                    p_mgr.value, sink.ptr
+                                )
+                            except Exception:
+                                pass
+                            reg_errors.append(f"{dev_id}: GetCount=0x{hr_ic & 0xFFFFFFFF:08X}")
+                            _ComWasapiBackend._release(p_mgr.value)
+                            continue
+                        endpoint_regs[dev_id] = (p_mgr.value, sink)
+                    finally:
+                        _ComWasapiBackend._release(p_ses_enum.value)
+                self.endpoint_refreshes += 1
+                if initial and devices and not endpoint_regs and reg_errors:
+                    raise CaptureError(f"Failed to register WASAPI session notifications: {'; '.join(reg_errors)}")
+            finally:
+                for _, p_dev_ptr in devices:
+                    _ComWasapiBackend._release(p_dev_ptr)
+
+        def _sweep_all() -> dict[str, Any]:
+            sweep_errors: list[str] = []
+            if self._devices_dirty.is_set():
+                try:
+                    _refresh_endpoints(initial=False)
+                except Exception as exc:
+                    sweep_errors.append(f"endpoint_refresh: {exc}")
+                    with self._state_lock:
+                        self.last_error = str(exc)
+
+            with self._state_lock:
+                snap_pid = self._snapshot_pid
+            if self._persist_snapshot_file and snap_pid and _pause_file(snap_pid).exists():
+                try:
+                    _prune_audio_pauses(snap_pid)
+                except Exception:
+                    pass
+
+            target_pids = self._refresh_tree_pids()
+            matched = 0
+            muted_now = 0
+            unattributed_sessions = 0
+            if not target_pids:
+                return {
+                    "ok": len(sweep_errors) == 0,
+                    "held_sessions": self.held_session_count,
+                    "live_matched": 0,
+                    "muted_now": 0,
+                    **({"errors": sweep_errors} if sweep_errors else {}),
+                }
+
+            # IMPORTANT (Win11 AudioSes.dll quirk): NEVER call GetSessionEnumerator() a second time
+            # on the same IAudioSessionManager2 that owns RegisterSessionNotification; doing so
+            # detaches post-exit PolicyStore persistence on previously handed-out session controls.
+            # Always enumerate via a dedicated transient MMDeviceEnumerator / IAudioSessionManager2.
+            p_sweep_enum = ctypes.c_void_p()
+            p_sweep_coll = ctypes.c_void_p()
+            try:
+                hr_se_ci = ole32.CoCreateInstance(
+                    ctypes.byref(clsid_enum), None, _ComWasapiBackend._CLSCTX_ALL,
+                    ctypes.byref(iid_enum), ctypes.byref(p_sweep_enum),
+                )
+                if hr_se_ci < 0 or not p_sweep_enum.value:
+                    raise CaptureError(f"CoCreateInstance(MMDeviceEnumerator/sweep) failed: 0x{hr_se_ci & 0xFFFFFFFF:08X}")
+                hr_ec = _ComWasapiBackend._vtbl_fn(
+                    p_sweep_enum.value, 3, ctypes.c_long, wintypes.UINT, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)
+                )(p_sweep_enum.value, _ComWasapiBackend._E_RENDER, _ComWasapiBackend._DEVICE_STATE_ACTIVE, ctypes.byref(p_sweep_coll))
+                if hr_ec < 0 or not p_sweep_coll.value:
+                    raise CaptureError(f"EnumAudioEndpoints(eRender/sweep) failed: 0x{hr_ec & 0xFFFFFFFF:08X}")
+                dev_count = wintypes.UINT(0)
+                hr_dc = _ComWasapiBackend._vtbl_fn(p_sweep_coll.value, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))(
+                    p_sweep_coll.value, ctypes.byref(dev_count)
+                )
+                if hr_dc < 0:
+                    raise CaptureError(f"IMMDeviceCollection::GetCount(sweep) failed: 0x{hr_dc & 0xFFFFFFFF:08X}")
+                get_dev = _ComWasapiBackend._vtbl_fn(
+                    p_sweep_coll.value, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
+                )
+
+                for di in range(int(dev_count.value)):
+                    p_dev = ctypes.c_void_p()
+                    hr_gd = get_dev(p_sweep_coll.value, di, ctypes.byref(p_dev))
+                    if hr_gd < 0 or not p_dev.value:
+                        sweep_errors.append(f"device[{di}]: Item=0x{hr_gd & 0xFFFFFFFF:08X}")
+                        continue
+                    p_mgr_sweep = ctypes.c_void_p()
+                    p_ses_enum = ctypes.c_void_p()
+                    try:
+                        dev_id_ptr = ctypes.c_void_p()
+                        _ComWasapiBackend._vtbl_fn(p_dev.value, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                            p_dev.value, ctypes.byref(dev_id_ptr)
+                        )
+                        dev_id = _ComWasapiBackend._read_cotask_wstr(dev_id_ptr.value or 0, ole32) or f"render:{di}"
+                        hr_act = _ComWasapiBackend._vtbl_fn(
+                            p_dev.value, 3, ctypes.c_long,
+                            ctypes.POINTER(_Guid), wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                        )(p_dev.value, ctypes.byref(iid_mgr2), _ComWasapiBackend._CLSCTX_ALL, None, ctypes.byref(p_mgr_sweep))
+                        if hr_act < 0 or not p_mgr_sweep.value:
+                            sweep_errors.append(f"{dev_id}: Activate=0x{hr_act & 0xFFFFFFFF:08X}")
+                            continue
+                        hr_se = _ComWasapiBackend._vtbl_fn(
+                            p_mgr_sweep.value, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
+                        )(p_mgr_sweep.value, ctypes.byref(p_ses_enum))
+                        if hr_se < 0 or not p_ses_enum.value:
+                            sweep_errors.append(f"{dev_id}: GetSessionEnumerator=0x{hr_se & 0xFFFFFFFF:08X}")
+                            continue
+                        ses_count = ctypes.c_int(0)
+                        hr_sc = _ComWasapiBackend._vtbl_fn(p_ses_enum.value, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
+                            p_ses_enum.value, ctypes.byref(ses_count)
+                        )
+                        if hr_sc < 0:
+                            sweep_errors.append(f"{dev_id}: GetCount=0x{hr_sc & 0xFFFFFFFF:08X}")
+                            continue
+                        get_ses = _ComWasapiBackend._vtbl_fn(
+                            p_ses_enum.value, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+                        )
+                        for si in range(int(ses_count.value)):
+                            p_ctl = ctypes.c_void_p()
+                            hr_gs = get_ses(p_ses_enum.value, si, ctypes.byref(p_ctl))
+                            if hr_gs < 0 or not p_ctl.value:
+                                unattributed_sessions += 1
+                                sweep_errors.append(f"{dev_id}: session[{si}] GetSession=0x{hr_gs & 0xFFFFFFFF:08X}")
+                                if (hr_gs & 0xFFFFFFFF) == 0x88890004:
+                                    self._devices_dirty.set()
+                                continue
+                            p_ctl2 = ctypes.c_void_p()
+                            p_vol = ctypes.c_void_p()
+                            try:
+                                hr_qi = _ComWasapiBackend._vtbl_fn(
+                                    p_ctl.value, 0, ctypes.c_long, ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)
+                                )(p_ctl.value, ctypes.byref(iid_ctl2), ctypes.byref(p_ctl2))
+                                if hr_qi < 0 or not p_ctl2.value:
+                                    unattributed_sessions += 1
+                                    sweep_errors.append(
+                                        f"{dev_id}: session[{si}] QI(IAudioSessionControl2)=0x{hr_qi & 0xFFFFFFFF:08X}"
+                                    )
+                                    if (hr_qi & 0xFFFFFFFF) == 0x88890004:
+                                        self._devices_dirty.set()
+                                    continue
+                                spid = wintypes.DWORD(0)
+                                hr_pid = _ComWasapiBackend._vtbl_fn(
+                                    p_ctl2.value, 14, ctypes.c_long, ctypes.POINTER(wintypes.DWORD)
+                                )(p_ctl2.value, ctypes.byref(spid))
+                                if hr_pid < 0:
+                                    unattributed_sessions += 1
+                                    sweep_errors.append(
+                                        f"{dev_id}: session[{si}] GetProcessId=0x{hr_pid & 0xFFFFFFFF:08X}"
+                                    )
+                                    if (hr_pid & 0xFFFFFFFF) == 0x88890004:
+                                        self._devices_dirty.set()
+                                    continue
+                                spid_val = int(spid.value)
+                                if spid_val not in target_pids:
+                                    continue
+                                matched += 1
+                                inst_ptr = ctypes.c_void_p()
+                                _ComWasapiBackend._vtbl_fn(
+                                    p_ctl2.value, 13, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
+                                )(p_ctl2.value, ctypes.byref(inst_ptr))
+                                inst_id = _ComWasapiBackend._read_cotask_wstr(inst_ptr.value or 0, ole32) or f"session:{si}"
+                                hr_vol = _ComWasapiBackend._vtbl_fn(
+                                    p_ctl.value, 0, ctypes.c_long, ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)
+                                )(p_ctl.value, ctypes.byref(iid_vol), ctypes.byref(p_vol))
+                                if hr_vol < 0 or not p_vol.value:
+                                    sweep_errors.append(f"pid={spid_val}: QI(ISimpleAudioVolume)=0x{hr_vol & 0xFFFFFFFF:08X}")
+                                    continue
+                                if self._mute_and_hold_session(
+                                    dev_id, inst_id, spid_val, p_ctl.value, p_vol.value, from_callback=False
+                                ):
+                                    muted_now += 1
+                            except Exception as exc:
+                                sweep_errors.append(f"session[{si}]: {exc}")
+                                with self._state_lock:
+                                    self.last_error = str(exc)
+                            finally:
+                                _ComWasapiBackend._release(p_vol.value)
+                                _ComWasapiBackend._release(p_ctl2.value)
+                                _ComWasapiBackend._release(p_ctl.value)
+                    finally:
+                        _ComWasapiBackend._release(p_ses_enum.value)
+                        _ComWasapiBackend._release(p_mgr_sweep.value)
+                        _ComWasapiBackend._release(p_dev.value)
+            except Exception as exc:
+                sweep_errors.append(str(exc))
+                with self._state_lock:
+                    self.last_error = str(exc)
+            finally:
+                _ComWasapiBackend._release(p_sweep_coll.value)
+                _ComWasapiBackend._release(p_sweep_enum.value)
+            return {
+                "ok": len(sweep_errors) == 0,
+                "held_sessions": self.held_session_count,
+                "live_matched": matched,
+                "muted_now": muted_now,
+                **({"unattributed_sessions": unattributed_sessions} if unattributed_sessions else {}),
+                **({"errors": sweep_errors} if sweep_errors else {}),
+            }
+
+        def _restore_all_on_thread(owned_only: bool, clear_snapshot_file: bool) -> None:
+            stats: dict[str, Any] = {
+                "ok": True,
+                "restored": 0,
+                "preserved_muted": 0,
+                "held_restored": 0,
+                "live_extra_restored": 0,
+                "skipped_untracked": 0,
+                "unverified_orig_muted": 0,
+                "unrestored_sessions": [],
+                "sessions": [],
+            }
+            with self._snapshot_op_lock:
+                with self._state_lock:
+                    snap_pid = self._snapshot_pid
+                    root_pid = self._root_pid
+                    held_items = list(self._held_sessions.items())
+                    in_mem_copy = dict(self._in_memory_snapshot)
+                    owned_vers_copy = dict(self._owned_versions)
+                    confirmed_copy = set(self._confirmed_muted_keys)
+                    cur_targets = set(self._target_identities)
+
+                lock_cm = _mute_state_lock(snap_pid) if (self._persist_snapshot_file and snap_pid) else nullcontext()
+                errors: dict[_MuteKey, str] = {}
+                restored_keys: dict[_MuteKey, bool] = {}
+
+                try:
+                    with lock_cm:
+                        disk_versions: dict[_MuteKey, str] = {}
+                        disk_applied: dict[_MuteKey, bool] = {}
+                        disk_saved: dict[_MuteKey, bool] = (
+                            _read_mute_snapshot_locked(snap_pid, disk_versions, disk_applied)
+                            if (self._persist_snapshot_file and snap_pid)
+                            else {}
+                        )
+                        authoritative: dict[_MuteKey, bool] = dict(in_mem_copy)
+                        authoritative_applied: dict[_MuteKey, bool | None] = {
+                            k: (True if k in confirmed_copy else None) for k in in_mem_copy
+                        }
+                        for k, v in disk_saved.items():
+                            authoritative[k] = bool(v)
+                            if k in confirmed_copy:
+                                authoritative_applied[k] = True
+                            elif k in disk_applied:
+                                authoritative_applied[k] = bool(disk_applied[k])
+                            else:
+                                authoritative_applied[k] = None
+
+                        if owned_only:
+                            if self._persist_snapshot_file and snap_pid:
+                                eligible = _owned_mute_locked(snap_pid, in_mem_copy, owned_vers_copy)
+                            else:
+                                eligible = dict(in_mem_copy)
+                        else:
+                            eligible = dict(authoritative)
+                            for k, (_pc, _pv, h_orig) in held_items:
+                                eligible.setdefault(k, bool(h_orig))
+
+                        # 1. Restore via held COM handles (works even after child process exits!).
+                        for key, (_p_ctl, p_vol, held_orig) in held_items:
+                            if owned_only and key not in eligible:
+                                continue
+                            want_muted = bool(authoritative.get(key, held_orig))
+                            last_err_str = ""
+                            for attempt in range(3):
+                                try:
+                                    self._com_set_mute(p_vol, want_muted)
+                                    last_err_str = ""
+                                    break
+                                except CaptureError as exc:
+                                    last_err_str = str(exc)
+                                    if attempt < 2:
+                                        time.sleep(0.1)
+                            if last_err_str:
+                                errors[key] = last_err_str
+                                continue
+                            restored_keys[key] = want_muted
+                            stats["held_restored"] += 1
+                            if want_muted:
+                                stats["preserved_muted"] += 1
+                            else:
+                                stats["restored"] += 1
+                            stats["sessions"].append({
+                                "device_id": key[0],
+                                "session_instance_id": key[1],
+                                "pid": key[2],
+                                "restored_muted": want_muted,
+                                "via": "held_com",
+                            })
+
+                        # 2. For any remaining eligible keys whose process is still alive, restore live sessions too.
+                        remaining_keys = {
+                            k: bool(v) for k, v in eligible.items()
+                            if k not in restored_keys and k not in errors
+                        }
+                        if remaining_keys:
+                            live_check_pids = {k[2] for k in remaining_keys} | cur_targets
+                            if root_pid:
+                                try:
+                                    live_check_pids.update(_process_tree(root_pid))
+                                except Exception:
+                                    pass
+                            alive_pids = {p for p in live_check_pids if p > 0 and _is_pid_alive(p)}
+                            if alive_pids:
+                                devices = _enum_active_render_devices()
+                                try:
+                                    for dev_id, p_dev_ptr in devices:
+                                        p_mgr = ctypes.c_void_p()
+                                        p_ses_enum = ctypes.c_void_p()
+                                        try:
+                                            hr_a = _ComWasapiBackend._vtbl_fn(
+                                                p_dev_ptr, 3, ctypes.c_long,
+                                                ctypes.POINTER(_Guid), wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                                            )(p_dev_ptr, ctypes.byref(iid_mgr2), _ComWasapiBackend._CLSCTX_ALL, None, ctypes.byref(p_mgr))
+                                            if hr_a < 0 or not p_mgr.value:
+                                                continue
+                                            hr_se = _ComWasapiBackend._vtbl_fn(
+                                                p_mgr.value, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
+                                            )(p_mgr.value, ctypes.byref(p_ses_enum))
+                                            if hr_se < 0 or not p_ses_enum.value:
+                                                continue
+                                            ses_count = ctypes.c_int(0)
+                                            hr_sc = _ComWasapiBackend._vtbl_fn(
+                                                p_ses_enum.value, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int)
+                                            )(p_ses_enum.value, ctypes.byref(ses_count))
+                                            if hr_sc < 0:
+                                                continue
+                                            get_ses = _ComWasapiBackend._vtbl_fn(
+                                                p_ses_enum.value, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+                                            )
+                                            for si in range(int(ses_count.value)):
+                                                p_ctl = ctypes.c_void_p()
+                                                if get_ses(p_ses_enum.value, si, ctypes.byref(p_ctl)) < 0 or not p_ctl.value:
+                                                    continue
+                                                p_ctl2 = ctypes.c_void_p()
+                                                p_vol = ctypes.c_void_p()
+                                                try:
+                                                    if _ComWasapiBackend._vtbl_fn(
+                                                        p_ctl.value, 0, ctypes.c_long, ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)
+                                                    )(p_ctl.value, ctypes.byref(iid_ctl2), ctypes.byref(p_ctl2)) < 0 or not p_ctl2.value:
+                                                        continue
+                                                    spid = wintypes.DWORD(0)
+                                                    if _ComWasapiBackend._vtbl_fn(
+                                                        p_ctl2.value, 14, ctypes.c_long, ctypes.POINTER(wintypes.DWORD)
+                                                    )(p_ctl2.value, ctypes.byref(spid)) < 0:
+                                                        continue
+                                                    spid_val = int(spid.value)
+                                                    if spid_val not in alive_pids:
+                                                        continue
+                                                    inst_ptr = ctypes.c_void_p()
+                                                    _ComWasapiBackend._vtbl_fn(
+                                                        p_ctl2.value, 13, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p)
+                                                    )(p_ctl2.value, ctypes.byref(inst_ptr))
+                                                    inst_id = _ComWasapiBackend._read_cotask_wstr(inst_ptr.value or 0, ole32) or f"session:{si}"
+                                                    key = (dev_id, inst_id, spid_val)
+                                                    if key not in remaining_keys:
+                                                        stats["skipped_untracked"] += 1
+                                                        continue
+                                                    if _ComWasapiBackend._vtbl_fn(
+                                                        p_ctl.value, 0, ctypes.c_long, ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)
+                                                    )(p_ctl.value, ctypes.byref(iid_vol), ctypes.byref(p_vol)) < 0 or not p_vol.value:
+                                                        errors[key] = "QueryInterface(ISimpleAudioVolume) failed during live restore"
+                                                        continue
+                                                    want_muted = remaining_keys[key]
+                                                    try:
+                                                        self._com_set_mute(p_vol.value, want_muted)
+                                                    except CaptureError as exc:
+                                                        errors[key] = str(exc)
+                                                        continue
+                                                    restored_keys[key] = want_muted
+                                                    stats["live_extra_restored"] += 1
+                                                    if want_muted:
+                                                        stats["preserved_muted"] += 1
+                                                    else:
+                                                        stats["restored"] += 1
+                                                    stats["sessions"].append({
+                                                        "device_id": dev_id,
+                                                        "session_instance_id": inst_id,
+                                                        "pid": spid_val,
+                                                        "restored_muted": want_muted,
+                                                        "via": "live_enum",
+                                                    })
+                                                finally:
+                                                    _ComWasapiBackend._release(p_vol.value)
+                                                    _ComWasapiBackend._release(p_ctl2.value)
+                                                    _ComWasapiBackend._release(p_ctl.value)
+                                        finally:
+                                            _ComWasapiBackend._release(p_ses_enum.value)
+                                            _ComWasapiBackend._release(p_mgr.value)
+                                finally:
+                                    for _, p_dev_ptr in devices:
+                                        _ComWasapiBackend._release(p_dev_ptr)
+
+                        # 3. Reconcile EVERY eligible key before deciding success or removing snapshot.
+                        # A missing entry may be treated as unverified_orig_muted ONLY when both its
+                        # baseline orig_muted and last-applied applied_muted are True (never unmuted).
+                        unrestored_after_enum = {
+                            k: bool(v) for k, v in eligible.items()
+                            if k not in restored_keys and k not in errors
+                        }
+                        for key, want_muted in unrestored_after_enum.items():
+                            applied_val = authoritative_applied.get(key)
+                            if want_muted and applied_val is True:
+                                stats["unverified_orig_muted"] += 1
+                                continue
+                            errors[key] = "session_unheld_or_expired_not_restored"
+                            stats["unrestored_sessions"].append({
+                                "device_id": key[0],
+                                "session_instance_id": key[1],
+                                "pid": key[2],
+                                "want_muted": bool(want_muted),
+                                "applied_muted": applied_val,
+                                "reason": "session_unheld_or_expired_not_restored",
+                            })
+
+                        # 4. Reconcile persisted snapshot file cleanly.
+                        if self._persist_snapshot_file and snap_pid:
+                            if not errors:
+                                if owned_only:
+                                    _forget_restored_mute_locked(snap_pid, eligible, owned_vers_copy)
+                                elif clear_snapshot_file:
+                                    _mute_state_file(snap_pid).unlink(missing_ok=True)
+                            else:
+                                if restored_keys:
+                                    _forget_restored_mute_locked(
+                                        snap_pid, restored_keys, owned_vers_copy if owned_only else None
+                                    )
+                                # Ensure failed/unrestored keys remain preserved on disk for manual recovery.
+                                failed_snap = {k: authoritative[k] for k in errors if k in authoritative}
+                                failed_applied = {
+                                    k: bool(authoritative_applied[k])
+                                    for k in failed_snap
+                                    if authoritative_applied.get(k) is not None
+                                }
+                                if failed_snap:
+                                    _publish_mute_locked(
+                                        snap_pid,
+                                        failed_snap,
+                                        {},
+                                        applied=failed_applied,
+                                        default_applied_muted=None,
+                                    )
+
+                    with self._state_lock:
+                        for k in restored_keys:
+                            self._in_memory_snapshot.pop(k, None)
+                            self._owned_versions.pop(k, None)
+                            self._confirmed_muted_keys.discard(k)
+                    if errors:
+                        stats["ok"] = False
+                        stats["errors"] = {f"{k[0]}|{k[1]}|{k[2]}": v for k, v in errors.items()}
+                        self._restore_result = stats
+                        self._restore_error = CaptureError(
+                            f"Failed to restore {len(errors)} WASAPI mute session(s): "
+                            + "; ".join(f"pid={k[2]}: {v}" for k, v in errors.items())
+                        )
+                    else:
+                        self._restore_result = stats
+                except Exception as exc:
+                    stats["ok"] = False
+                    self._restore_result = stats
+                    self._restore_error = exc
+
+        try:
+            hr_ci = ole32.CoCreateInstance(
+                ctypes.byref(clsid_enum), None, _ComWasapiBackend._CLSCTX_ALL, ctypes.byref(iid_enum), ctypes.byref(p_enum)
+            )
+            if hr_ci < 0 or not p_enum.value:
+                raise CaptureError(f"CoCreateInstance(MMDeviceEnumerator) failed: 0x{hr_ci & 0xFFFFFFFF:08X}")
+
+            endpoint_sink = _make_endpoint_sink()
+            hr_ep = _ComWasapiBackend._vtbl_fn(p_enum.value, 6, ctypes.c_long, ctypes.c_void_p)(
+                p_enum.value, endpoint_sink.ptr
+            )
+            if hr_ep >= 0:
+                endpoint_registered = True
+
+            _refresh_endpoints(initial=True)
+            _sweep_all()
+            self._ready_evt.set()
+
+            while not self._stop_requested:
+                # Drain queued synchronous commands.
+                while True:
+                    with self._cmd_lock:
+                        cmd = self._cmd_queue.pop(0) if self._cmd_queue else None
+                    if cmd is None:
+                        break
+                    op, payload, done, box = cmd
+                    try:
+                        if op == "sweep":
+                            box["result"] = _sweep_all()
+                        elif op == "prepare_for_close":
+                            if self._devices_dirty.is_set():
+                                _refresh_endpoints(initial=False)
+                            prep_res = _sweep_all()
+                            if (not prep_res.get("ok")) and prep_res.get("unattributed_sessions"):
+                                time.sleep(0.05)
+                                if self._devices_dirty.is_set():
+                                    try:
+                                        _refresh_endpoints(initial=False)
+                                    except Exception:
+                                        pass
+                                prep_res = _sweep_all()
+                            box["result"] = prep_res
+                        elif op == "rebind_snapshot_pid":
+                            self._rebind_snapshot_pid_on_thread(
+                                int(payload["new_pid"]), payload.get("root_pid"), payload.get("target_pids")
+                            )
+                            box["result"] = {"ok": True}
+                        else:
+                            box["error"] = CaptureError(f"Unknown WasapiMuteWatcher command: {op}")
+                    except Exception as exc:
+                        box["error"] = exc
+                    finally:
+                        done.set()
+
+                if self._stop_requested:
+                    break
+                self._wake_evt.wait(timeout=self._sweep_interval_s)
+                self._wake_evt.clear()
+                if self._stop_requested:
+                    break
+                if self._devices_dirty.is_set():
+                    try:
+                        _refresh_endpoints(initial=False)
+                    except Exception as exc:
+                        with self._state_lock:
+                            self.last_error = str(exc)
+                _sweep_all()
+        except BaseException as exc:
+            if not self._ready_evt.is_set():
+                self._start_error = exc
+                self._ready_evt.set()
+            else:
+                self._thread_crashed_error = exc
+                with self._state_lock:
+                    self.last_error = str(exc)
+        finally:
+            # Fail any unserved queued commands.
+            with self._cmd_lock:
+                while self._cmd_queue:
+                    _op, _payload, done, box = self._cmd_queue.pop(0)
+                    box["error"] = CaptureError("WasapiMuteWatcher stopped before executing command")
+                    done.set()
+
+            # 1. Stop accepting new callbacks, unregister ALL COM sinks with ZERO locks held, then drain in-flight callbacks.
+            with self._cb_lock:
+                self._stopping = True
+
+            if endpoint_registered and p_enum.value and endpoint_sink is not None:
+                try:
+                    _ComWasapiBackend._vtbl_fn(p_enum.value, 7, ctypes.c_long, ctypes.c_void_p)(
+                        p_enum.value, endpoint_sink.ptr
+                    )
+                except Exception:
+                    pass
+
+            for _dev_id, (p_mgr_ptr, sink) in list(endpoint_regs.items()):
+                try:
+                    _ComWasapiBackend._vtbl_fn(p_mgr_ptr, 7, ctypes.c_long, ctypes.c_void_p)(p_mgr_ptr, sink.ptr)
+                except Exception:
+                    pass
+                _ComWasapiBackend._release(p_mgr_ptr)
+                retired_sinks.append(sink)
+            endpoint_regs.clear()
+
+            with self._cb_lock:
+                deadline_cb = time.monotonic() + 3.0
+                while self._inflight_callbacks > 0:
+                    rem = deadline_cb - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._cb_cond.wait(timeout=rem)
+
+            # 2. If requested, restore Volume Mixer while still in MTA with ALL held COM handles alive!
+            if self._restore_on_stop and p_enum.value:
+                owned_only, clear_snap = self._restore_opts
+                _restore_all_on_thread(owned_only=owned_only, clear_snapshot_file=clear_snap)
+
+            # 3. Release all held COM session handles, enumerator, and ONLY THEN drop callback sinks.
+            with self._state_lock:
+                held_to_release = list(self._held_sessions.values())
+                self._held_sessions.clear()
+            for p_ctl, p_vol, _orig in held_to_release:
+                _ComWasapiBackend._release(p_vol)
+                _ComWasapiBackend._release(p_ctl)
+
+            _ComWasapiBackend._release(p_enum.value)
+            retired_sinks.clear()
+            endpoint_sink = None
+            if need_uninit:
+                ole32.CoUninitialize()
 
 
 def _extract_pid_from_pipe(pipe_name: str) -> int | None:
@@ -2206,9 +3778,12 @@ def launch_ue_game(
     mute_snapshot: dict[tuple[str, str, int], bool] | None = None,
     mute_versions: dict[_MuteKey, str] | None = None,
     audio_backend: Any = None,
+    mute_watcher: WasapiMuteWatcher | None = None,
     launch_env: Sequence[str] = (),
     launch_unset_env: Sequence[str] = (),
     unfocused_guard: bool = False,
+    launch_info: dict[str, Any] | None = None,
+    defer_rollback_on_failure: bool = False,
 ) -> tuple[str, int]:
     """Background launch arms the in-process window guard before the first swap chain."""
     raw_env = _validate_launch_env_sequence(launch_env, "--launch-env")
@@ -2262,19 +3837,73 @@ def launch_ue_game(
         if unfocused_guard or env.get("UECAP_UNFOCUSED_GUARD") == "1":
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             si.wShowWindow = 4  # SW_SHOWNOACTIVATE: prevent early pre-UE4SS boot focus steal
-    proc = _spawn_launch_process(
-        command,
-        cwd=str(exe.parent),
-        env=env,
-        startupinfo=si,
-        creationflags=subprocess.CREATE_NO_WINDOW if mode == "background" else 0,
-    )
-
     apply_boot_mute = bool(mute_boot or mute_until_record)
     active_mute_snap = mute_snapshot if mute_snapshot is not None else ({} if apply_boot_mute else None)
     boot_versions = mute_versions if mute_versions is not None else {}
 
+    use_com_watcher = bool(
+        apply_boot_mute
+        and os.name == "nt"
+        and (
+            mute_watcher is not None
+            or (audio_backend is None and _DEFAULT_WASAPI_BACKEND is _REAL_COM_WASAPI_BACKEND)
+        )
+    )
+    watcher: WasapiMuteWatcher | None = None
+    owns_watcher = False
+    if use_com_watcher:
+        assert active_mute_snap is not None
+        if mute_watcher is not None:
+            watcher = mute_watcher
+            watcher.bind_external_snapshot(active_mute_snap, boot_versions)
+        else:
+            watcher = WasapiMuteWatcher(
+                in_memory_snapshot=active_mute_snap,
+                owned_versions=boot_versions,
+                persist_snapshot_file=True,
+                sweep_interval_s=0.15,
+            )
+            owns_watcher = True
+        if not watcher.is_running:
+            watcher.start()
+
+    spawn_kwargs: dict[str, Any] = {
+        "cwd": str(exe.parent),
+        "env": env,
+        "startupinfo": si,
+        "creationflags": subprocess.CREATE_NO_WINDOW if mode == "background" else 0,
+    }
+    if watcher is not None and _spawn_launch_process is _REAL_SPAWN_LAUNCH_PROCESS:
+        spawn_kwargs["_on_before_resume"] = lambda pid: watcher.set_target_pids(
+            {pid}, root_pid=pid, snapshot_pid=pid
+        )
+    try:
+        proc = _spawn_launch_process(command, **spawn_kwargs)
+    except BaseException:
+        if watcher is not None and owns_watcher:
+            try:
+                watcher.stop()
+            except Exception:
+                pass
+        raise
+    if launch_info is not None:
+        launch_info["root_pid"] = proc.pid
+        launch_info["restore_pid"] = proc.pid
+
     def finish_launch(pipe: str, pid: int) -> tuple[str, int]:
+        nonlocal launched_ok
+        if watcher is not None:
+            try:
+                watcher.sync_sweep()
+            except Exception:
+                pass
+            if pid != proc.pid:
+                final_pids = set(tree.refresh()) | {pid}
+                watcher.rebind_snapshot_pid(pid, root_pid=pid, target_pids=final_pids)
+            if owns_watcher:
+                watcher.stop()
+            launched_ok = True
+            return pipe, pid
         if active_mute_snap and pid != proc.pid:
             # The pipe may be owned by a child. Establish its baseline before retiring the launcher copy.
             child_versions: dict[_MuteKey, str] = {}
@@ -2284,6 +3913,7 @@ def launch_ue_game(
                 _forget_restored_mute_locked(proc.pid, active_mute_snap, boot_versions)
             boot_versions.clear()
             boot_versions.update(child_versions)
+        launched_ok = True
         return pipe, pid
 
     tree = proc if isinstance(proc, _LaunchTree) else _LaunchTree(proc.pid)
@@ -2323,13 +3953,22 @@ def launch_ue_game(
             raise CaptureError("Launch RPC deadline expired")
         return pipe_rpc(pipe, payload, timeout_s=min(timeout_s, remaining))
 
+    launched_ok = False
+    deferred_to_caller = False
     try:
+        if watcher is not None:
+            # Placed inside the rollback try/finally so sweep timeouts or errors still restore mute and close tree.
+            watcher.set_target_pids({proc.pid}, root_pid=proc.pid, snapshot_pid=proc.pid, sweep=True)
         while time.monotonic() < deadline:
             probe_pids = tree.refresh()
             live_pids = set(probe_pids)
             if mode == "background":
                 _push_pid_windows_to_bottom(live_pids, fg_before, pending=pending_windows, caller_pids=tree.caller_pids)
-            if apply_boot_mute and live_pids:
+            if watcher is not None:
+                if live_pids:
+                    watcher.set_target_pids(live_pids, root_pid=proc.pid)
+                last_mute_err = CaptureError(watcher.last_error) if watcher.last_error else None
+            elif apply_boot_mute and live_pids:
                 try:
                     with _mute_state_lock(proc.pid):
                         try:
@@ -2355,6 +3994,9 @@ def launch_ue_game(
                     # The launch guard is live before a swap chain exists.
                     # A boot timeout or a lost arm reply also needs rollback.
                     native_sticky_pipe = p_name
+                    if launch_info is not None:
+                        launch_info["pipe"] = p_name
+                        launch_info["restore_pid"] = _extract_pid_from_pipe(p_name) or proc.pid
                 try:
                     st = launch_rpc(p_name, {"op": "status"}, timeout_s=0.6)
                 except Exception as status_exc:
@@ -2446,18 +4088,59 @@ def launch_ue_game(
             f"UECapture pipe did not report an active SwapChain for launch PID {proc.pid} "
             f"within {wait_pipe_s}s ({_format_launch_detail()})"
         )
-    except Exception as exc:
-        if mode == "background" and not root_tree_exited:
+    except BaseException as exc:
+        is_exc = isinstance(exc, Exception)
+        if not root_tree_exited:
             try:
-                # Cleanup has its own bounded budget after the launch deadline.
+                if proc.poll() is not None and not tree.refresh():
+                    root_tree_exited = True
+            except Exception:
+                pass
+        restore_pid = _extract_pid_from_pipe(native_sticky_pipe or "") or proc.pid
+        recovery_cmd = f"python -X utf8 host/uecap_agent.py --pid {restore_pid} window-ctl --mode restore"
+
+        if defer_rollback_on_failure and (not root_tree_exited) and (watcher is not None):
+            deferred_to_caller = True
+            if launch_info is not None:
+                launch_info.update({
+                    "root_pid": proc.pid,
+                    "restore_pid": restore_pid,
+                    "pipe": native_sticky_pipe,
+                    "root_tree_exited": False,
+                    "deferred_to_caller_close": True,
+                    "recovery_command": recovery_cmd if mode == "background" else "",
+                })
+            if isinstance(exc, (OSError, ValueError, KeyError, TypeError)):
+                raise CaptureError(f"Background launch failed: {exc}") from exc
+            raise
+
+        rollback_notes: list[str] = []
+        native_win_restored: bool | None = None
+        host_win_restored: bool | None = None
+        mute_restored_ok: bool | None = None
+
+        if mode == "background" and not root_tree_exited:
+            native_win_restored = False
+            try:
+                # Cleanup has its own bounded budget after the launch deadline or interrupt.
                 if not native_sticky_pipe or _extract_pid_from_pipe(native_sticky_pipe) not in tree.refresh():
                     native_sticky_pipe = _late_launch_pipe(tree)
                 if native_sticky_pipe:
+                    restore_pid = _extract_pid_from_pipe(native_sticky_pipe) or proc.pid
+                    recovery_cmd = f"python -X utf8 host/uecap_agent.py --pid {restore_pid} window-ctl --mode restore"
                     restored_native = pipe_rpc(native_sticky_pipe, {"op": "window_ctl", "mode": "restore"}, timeout_s=2.0)
                     if restored_native.get("sticky_bottom") or (restored_native.get("found") and not restored_native.get("ok")):
-                        exc = _append_error_sentence(exc, f"Native window rollback incomplete: {restored_native}")
+                        note = f"Native window rollback incomplete: {restored_native}"
+                        rollback_notes.append(note)
+                        if is_exc:
+                            exc = _append_error_sentence(exc, note)
+                    else:
+                        native_win_restored = True
             except Exception as restore_exc:
-                exc = _append_error_sentence(exc, f"Native window rollback failed: {restore_exc}")
+                note = f"Native window rollback failed: {restore_exc}"
+                rollback_notes.append(note)
+                if is_exc:
+                    exc = _append_error_sentence(exc, note)
         if window_snapshot is None and pending_windows:
             # No pipe HWND was ever identified. A target console can still
             # be unminimized safely without guessing which GUI is the game.
@@ -2466,41 +4149,117 @@ def launch_ue_game(
                 window_snapshot = _WindowSnapshot(proc.pid)
                 window_snapshot.windows = consoles
         if window_snapshot is not None and window_snapshot.windows:
+            host_win_restored = False
             try:
                 restored = window_snapshot.restore()
                 if not restored["ok"]:
-                    exc = _append_error_sentence(exc, f"Window rollback incomplete: {restored}")
+                    note = f"Window rollback incomplete: {restored}"
+                    rollback_notes.append(note)
+                    if is_exc:
+                        exc = _append_error_sentence(exc, note)
+                else:
+                    host_win_restored = True
             except (CaptureError, OSError) as restore_exc:
-                exc = _append_error_sentence(exc, f"Window rollback failed: {restore_exc}")
-        if apply_boot_mute and active_mute_snap:
+                note = f"Window rollback failed: {restore_exc}"
+                rollback_notes.append(note)
+                if is_exc:
+                    exc = _append_error_sentence(exc, note)
+        if watcher is not None:
+            mute_restored_ok = False
+            try:
+                watcher.restore_and_stop(owned_only=True)
+                mute_restored_ok = True
+            except CaptureError as rest_exc:
+                snap_path = _mute_state_file(proc.pid)
+                if active_mute_snap:
+                    try:
+                        snap_path = _save_mute_snapshot_file(proc.pid, active_mute_snap)
+                    except Exception:
+                        pass
+                note = f"ALSO failed to restore boot audio mute (snapshot preserved at {snap_path}): {rest_exc}"
+                rollback_notes.append(note)
+                if is_exc:
+                    exc = CaptureError(f"{str(exc).rstrip('.')}; {note}")
+        elif apply_boot_mute and active_mute_snap:
+            mute_restored_ok = False
             try:
                 live_pids = set(tree.refresh())
                 with _mute_state_lock(proc.pid):
                     ours = _owned_mute_locked(proc.pid, active_mute_snap, boot_versions)
                     live_snap = {key: val for key, val in ours.items() if key[2] in live_pids}
-                    if live_snap:
+                    rb_stats = (
                         restore_process_audio_mute(
                             live_snap, root_pid=proc.pid, backend=audio_backend, pids=live_pids
                         )
-                    _forget_restored_mute_locked(proc.pid, ours, boot_versions)
+                        if live_snap
+                        else {"sessions": []}
+                    )
+                    consumable, unrestored = _reconcile_live_mute_restore(
+                        ours, rb_stats, applied={k: True for k in ours}
+                    )
+                    if consumable:
+                        _forget_restored_mute_locked(proc.pid, consumable, boot_versions)
+                    for k in consumable:
+                        active_mute_snap.pop(k, None)
+                    if unrestored:
+                        detail = "; ".join(f"pid={u['pid']}:{u['session_instance_id']}" for u in unrestored)
+                        raise CaptureError(f"Unrestored boot mute session(s): {detail}")
                 active_mute_snap.clear()
+                mute_restored_ok = True
             except CaptureError as rest_exc:
                 snap_path = _save_mute_snapshot_file(proc.pid, active_mute_snap)
-                exc = CaptureError(
-                    f"{str(exc).rstrip('.')}; ALSO failed to restore boot audio mute (snapshot preserved at {snap_path}): {rest_exc}"
-                )
+                note = f"ALSO failed to restore boot audio mute (snapshot preserved at {snap_path}): {rest_exc}"
+                rollback_notes.append(note)
+                if is_exc:
+                    exc = CaptureError(f"{str(exc).rstrip('.')}; {note}")
+
+        if launch_info is not None:
+            launch_info.update({
+                "root_pid": proc.pid,
+                "restore_pid": restore_pid,
+                "pipe": native_sticky_pipe,
+                "root_tree_exited": root_tree_exited,
+                "deferred_to_caller_close": False,
+                "native_window_restored": native_win_restored,
+                "host_window_restored": host_win_restored,
+                "mute_restored": mute_restored_ok,
+                "rollback_errors": rollback_notes,
+                "recovery_command": recovery_cmd if (mode == "background" and not root_tree_exited) else "",
+            })
+
+        if not is_exc:
+            if (mode == "background" and not root_tree_exited) or rollback_notes:
+                parts = [f"Launch interrupted ({type(exc).__name__}) for PID {restore_pid}."]
+                if rollback_notes:
+                    parts.append("; ".join(rollback_notes))
+                if mode == "background" and not root_tree_exited:
+                    parts.append(
+                        f"If PID {restore_pid} remains hidden in the background once its pipe is ready, run:\n{recovery_cmd}"
+                    )
+                print("\n".join(parts), file=sys.stderr, flush=True)
+            raise
         if mode == "background" and not root_tree_exited:
-            restore_pid = _extract_pid_from_pipe(native_sticky_pipe or "") or proc.pid
             raise CaptureError(
                 f"{exc}\nPID {restore_pid} may still be initializing with its windows hidden in the background. "
                 "If still hidden once the pipe is ready, run this command from the repository root.\n"
-                f"python -X utf8 host/uecap_agent.py --pid {restore_pid} window-ctl --mode restore"
+                f"{recovery_cmd}"
             ) from exc
         if isinstance(exc, (OSError, ValueError, KeyError, TypeError)):
             raise CaptureError(f"Background launch failed: {exc}") from exc
         raise exc
     finally:
+        if watcher is not None and (not launched_ok) and (not deferred_to_caller) and watcher.is_running:
+            try:
+                watcher.restore_and_stop(owned_only=True)
+            except Exception:
+                try:
+                    watcher.stop()
+                except Exception:
+                    pass
         tree.close()
+
+
+_REAL_LAUNCH_UE_GAME = launch_ue_game
 
 
 def _default_rpc_timeout_s(payload: dict[str, Any]) -> float:
@@ -2528,7 +4287,7 @@ _LAST_VERIFIED_LAUNCH_UNFOCUSED: tuple[str, int] | None = None
 
 
 def _validate_unfocused_guard_status(st: Any) -> None:
-    """Fail closed when --unfocused-guard is unsupported OR installed hook coverage is zero (`F-P2-16`)."""
+    """Fail closed when --unfocused-guard is unsupported OR installed hook coverage is zero."""
     if not isinstance(st, dict) or (st.get("capabilities") or {}).get("background_input_guard") is not True:
         raise CaptureError(
             "Connected UECapture DLL does not support --unfocused-guard "
@@ -3546,6 +5305,39 @@ def _parse_source_size_arg(text: str) -> tuple[int, int]:
     return w, h
 
 
+def _parse_positive_int_dim(val: Any, min_dim: int = 16) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= min_dim else None
+    return None
+
+
+def _parse_ffprobe_dim(val: Any, min_dim: int = 16) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= min_dim else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            iv = int(s)
+            return iv if iv >= min_dim else None
+    return None
+
+
+def _parse_source_requested_pair(src: Any, min_dim: int = 16) -> tuple[int, int] | None:
+    if not isinstance(src, dict):
+        return None
+    req = src.get("requested")
+    if isinstance(req, (list, tuple)) and len(req) == 2:
+        w = _parse_positive_int_dim(req[0], min_dim=min_dim)
+        h = _parse_positive_int_dim(req[1], min_dim=min_dim)
+        if w is not None and h is not None:
+            return (w, h)
+    return None
+
+
 def _verify_completed_session(
     st: dict[str, Any],
     expected_session_id: int | None,
@@ -3554,9 +5346,10 @@ def _verify_completed_session(
     expected_source_size: tuple[int, int] | None = None,
     expected_output_size: tuple[int, int] | None = None,
 ) -> tuple[bool, str]:
-    """Strict session & deliverable verification (`Correctness #5`):
-    Requires `state == completed`, `session_id` match, target `output_path` identity, AND exact frame parity
-    (`ffprobe.nb_read_frames == encoded_frames == expected_frames`)!
+    """Strict session and deliverable verification:
+    Requires `state == completed`, `session_id` match, target `output_path` identity,
+    exact frame parity (`ffprobe.nb_read_frames == encoded_frames == expected_frames`),
+    and source/output dimension verification when requested or reported.
     """
     if expected_session_id is not None and st.get("session_id") != expected_session_id:
         return False, f"Session ID mismatch (expected {expected_session_id}, got {st.get('session_id')})"
@@ -3578,6 +5371,12 @@ def _verify_completed_session(
     if exp_frames > 0 and enc_frames != exp_frames:
         return False, f"Encoded frame count ({enc_frames}) != expected accepted frames ({exp_frames})"
 
+    src_any = st.get("source")
+    if expected_source_size is None:
+        derived_source_size = _parse_source_requested_pair(src_any, min_dim=16)
+        if derived_source_size is not None:
+            expected_source_size = derived_source_size
+
     if out_path:
         p = Path(out_path)
         if not p.is_file() or p.stat().st_size <= 0:
@@ -3595,14 +5394,34 @@ def _verify_completed_session(
             return False, f"Output video {out_path} contains 0 decodable frames"
         if nb_read != enc_frames:
             return False, f"Decoded frame count ({nb_read}) != encoded_frames ({enc_frames}) in {out_path}"
-        if expected_output_size is not None:
-            want_ow, want_oh = expected_output_size
+
+        st_ow = _parse_positive_int_dim(st.get("output_width"), min_dim=16)
+        st_oh = _parse_positive_int_dim(st.get("output_height"), min_dim=16)
+        ds_raw = st.get("downscale_factor") if st.get("downscale_factor") is not None else st.get("downscale")
+        is_downscaled = (
+            isinstance(ds_raw, (int, float))
+            and not isinstance(ds_raw, bool)
+            and ds_raw > 1
+        )
+        eff_expected_output_size = expected_output_size
+        if eff_expected_output_size is None and expected_source_size is not None:
+            if st_ow is not None and st_oh is not None:
+                eff_expected_output_size = (st_ow, st_oh)
+            elif not is_downscaled:
+                eff_expected_output_size = (expected_source_size[0] & ~1, expected_source_size[1] & ~1)
+
+        if eff_expected_output_size is not None:
+            want_ow, want_oh = eff_expected_output_size
             got_ow = int(streams[0].get("width") or 0)
             got_oh = int(streams[0].get("height") or 0)
             if (got_ow, got_oh) != (want_ow, want_oh):
                 return False, f"Output video dimensions ({got_ow}x{got_oh}) != expected ({want_ow}x{want_oh}) in {out_path}"
+        elif st_ow is not None and st_oh is not None:
+            got_ow_opt = _parse_ffprobe_dim(streams[0].get("width"), min_dim=1)
+            got_oh_opt = _parse_ffprobe_dim(streams[0].get("height"), min_dim=1)
+            if got_ow_opt is not None and got_oh_opt is not None and (got_ow_opt, got_oh_opt) != (st_ow, st_oh):
+                return False, f"Output video dimensions ({got_ow_opt}x{got_oh_opt}) != expected ({st_ow}x{st_oh}) in {out_path}"
 
-    src_any = st.get("source")
     if isinstance(src_any, dict) and src_any.get("restore_pending") is True:
         return False, "Window session restore still pending after capture completion"
 
@@ -3787,8 +5606,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--trigger-on-motion", action="store_true")
         p.add_argument("--stop-on-idle", type=int, default=0)
         p.add_argument("--downscale", type=int, choices=[1, 2], default=1)
-        p.add_argument("--source-size", default="", help="Require actual SwapChain capture source size WxH (e.g. 3840x2160 or 7680x4320); fails closed on mismatch")
-        p.add_argument("--monitor", default="auto", help="Display routing target: auto | current | <monitor_id> | \\\\.\\DISPLAYx")
+        p.add_argument("--source-size", default=None, help="Require actual SwapChain capture source size WxH (e.g. 3840x2160 or 7680x4320); fails closed on mismatch")
+        p.add_argument("--monitor", default=None, help="Display routing target: auto | current | <monitor_id> | \\\\.\\DISPLAYx")
         p.add_argument("--engine-ack-timeout-ms", type=int, default=None, help="GameThread/source-size handshake timeout in ms (default: 5000, or 15000 with --source-size)")
         p.add_argument("--qp", type=int, default=20)
         p.add_argument("--cq", type=int, help="Alias for --qp / VBR constant quality target")
@@ -3882,8 +5701,10 @@ def main(argv: list[str] | None = None) -> int:
             _parse_launch_env(ns.launch_env, ns.launch_unset_env)
 
         if ns.cmd in ("start", "record"):
-            if getattr(ns, "source_size", ""):
+            if getattr(ns, "source_size", None) is not None:
                 _parse_source_size_arg(ns.source_size)
+            if getattr(ns, "monitor", None) is not None and not str(ns.monitor).strip():
+                raise CaptureError("invalid_monitor: expected auto, current, <monitor_id>, or \\\\.\\DISPLAYx")
             _enc_val = (getattr(ns, "encoder", "") or "").strip().lower()
             _known_encoders = {
                 "", "auto", "zerocopy",
@@ -3997,6 +5818,7 @@ def main(argv: list[str] | None = None) -> int:
         mute_loaded_from_disk = False
         prior_snap: dict[tuple[str, str, int], bool] = {}
         pre_unmute_snap: dict[tuple[str, str, int], bool] = {}
+        pre_unmute_restored: dict[tuple[str, str, int], bool] = {}
         unmuted_for_record = False
         initial_st_probe: dict[str, Any] | None = None
         cur_st_probe: dict[str, Any] | None = None
@@ -4010,10 +5832,21 @@ def main(argv: list[str] | None = None) -> int:
         mute_versions: dict[_MuteKey, str] = {}
         pause_token = ""
         pause_session: dict | None = None
+        cli_mute_watcher: WasapiMuteWatcher | None = None
+        can_use_cli_com_watcher = (
+            os.name == "nt"
+            and _DEFAULT_WASAPI_BACKEND is _REAL_COM_WASAPI_BACKEND
+            and set_process_audio_mute is _REAL_SET_PROCESS_AUDIO_MUTE
+        )
 
         def emit_command(reply: dict[str, Any]) -> int:
             nonlocal keep_mute_for_session
-            if (ns.keep_boot_mute or ns.cmd == "start") and reply.get("ok") is True and target_pid and mute_snapshot:
+            if (
+                (ns.keep_boot_mute or ns.cmd == "start")
+                and reply.get("ok") is True
+                and target_pid
+                and (mute_snapshot or (cli_mute_watcher is not None and cli_mute_watcher.is_running))
+            ):
                 # Changes were published at SetMute time. Never resurrect a consumed snapshot.
                 keep_mute_for_session = True
             if ns.cmd in ("status", "probe"):
@@ -4023,20 +5856,35 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             if ns.launch_mode in ("background", "foreground") and ns.exe:
+                launch_kwargs: dict[str, Any] = {
+                    "wait_pipe_s": ns.wait_pipe,
+                    "steam_app_id": ns.steam_app_id or None,
+                    "no_sound": ns.no_sound,
+                    "mute_boot": ns.mute_boot,
+                    "mute_until_record": ns.mute_until_record,
+                    "mute_snapshot": mute_snapshot,
+                    "mute_versions": mute_versions,
+                    "launch_env": ns.launch_env,
+                    "launch_unset_env": ns.launch_unset_env,
+                    "unfocused_guard": bool(ns.launch_unfocused_guard),
+                }
+                if (
+                    (ns.mute_boot or ns.mute_until_record)
+                    and can_use_cli_com_watcher
+                    and launch_ue_game is _REAL_LAUNCH_UE_GAME
+                ):
+                    cli_mute_watcher = WasapiMuteWatcher(
+                        in_memory_snapshot=mute_snapshot,
+                        owned_versions=mute_versions,
+                        persist_snapshot_file=True,
+                        sweep_interval_s=0.25,
+                    )
+                    launch_kwargs["mute_watcher"] = cli_mute_watcher
                 pipe_name, launched_pid = launch_ue_game(
                     ns.exe,
                     ns.launch_args,
                     ns.launch_mode,
-                    wait_pipe_s=ns.wait_pipe,
-                    steam_app_id=ns.steam_app_id or None,
-                    no_sound=ns.no_sound,
-                    mute_boot=ns.mute_boot,
-                    mute_until_record=ns.mute_until_record,
-                    mute_snapshot=mute_snapshot,
-                    mute_versions=mute_versions,
-                    launch_env=ns.launch_env,
-                    launch_unset_env=ns.launch_unset_env,
-                    unfocused_guard=bool(ns.launch_unfocused_guard),
+                    **launch_kwargs,
                 )
                 target_pid = launched_pid
                 if mute_snapshot and not mute_versions:
@@ -4209,12 +6057,37 @@ def main(argv: list[str] | None = None) -> int:
                         cur_st_probe = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=1.0)
                     except Exception:
                         pass
-                if ns.mute_until_record and target_pid and mute_snapshot and not _is_status_session_active(cur_st_probe):
-                    with _mute_state_lock(target_pid):
-                        pre_unmute_snap = _owned_mute_locked(target_pid, mute_snapshot, mute_versions)
-                        restore_process_audio_mute(pre_unmute_snap, root_pid=target_pid)
-                    mute_snapshot.clear()
-                    unmuted_for_record = True
+                if ns.mute_until_record and target_pid and (mute_snapshot or (cli_mute_watcher is not None and cli_mute_watcher.is_running)) and not _is_status_session_active(cur_st_probe):
+                    if cli_mute_watcher is not None and cli_mute_watcher.is_running:
+                        cli_mute_watcher.restore_and_stop(owned_only=True)
+                        mute_snapshot.clear()
+                        mute_loaded_from_disk = False
+                    else:
+                        with _mute_state_lock(target_pid):
+                            disk_applied_a: dict[_MuteKey, bool] = {}
+                            disk_saved_a = _read_mute_snapshot_locked(target_pid, applied=disk_applied_a)
+                            pre_unmute_snap = _owned_mute_locked(target_pid, mute_snapshot, mute_versions)
+                            u_stats = restore_process_audio_mute(pre_unmute_snap, root_pid=target_pid)
+                            pre_unmute_applied: dict[_MuteKey, bool | None] = {
+                                k: (disk_applied_a.get(k) if k in disk_saved_a else True) for k in pre_unmute_snap
+                            }
+                            pre_unmute_restored, u_unrestored = _reconcile_live_mute_restore(
+                                pre_unmute_snap, u_stats, applied=pre_unmute_applied
+                            )
+                            if u_unrestored:
+                                if pre_unmute_restored:
+                                    _forget_restored_mute_locked(target_pid, pre_unmute_restored, mute_versions)
+                                    for k in pre_unmute_restored:
+                                        mute_snapshot.pop(k, None)
+                                        pre_unmute_snap.pop(k, None)
+                                snap_path = _mute_state_file(target_pid)
+                                detail = "; ".join(f"pid={u['pid']}:{u['session_instance_id']}" for u in u_unrestored)
+                                raise CaptureError(
+                                    f"Failed to restore {len(u_unrestored)} WASAPI mute session(s) before audio-start "
+                                    f"(unrestored snapshot preserved at {snap_path}): {detail}"
+                                )
+                        mute_snapshot.clear()
+                        unmuted_for_record = True
                 validate_audio_capture_preconditions(
                     capture_audio=True,
                     launch_args=launch_cmdline,
@@ -4243,7 +6116,7 @@ def main(argv: list[str] | None = None) -> int:
                 elif unmuted_for_record:
                     if target_pid:
                         with _mute_state_lock(target_pid):
-                            _forget_restored_mute_locked(target_pid, pre_unmute_snap, mute_versions)
+                            _forget_restored_mute_locked(target_pid, pre_unmute_restored, mute_versions)
                         mute_loaded_from_disk = False
                     unmuted_for_record = False
                 if aud_res.get("ok") is True:
@@ -4255,9 +6128,15 @@ def main(argv: list[str] | None = None) -> int:
                 session_rc = emit_command(pipe_rpc(pipe_name, {"op": "audio_status"}))
             elif ns.cmd in ("start", "record"):
                 parsed_source_size: tuple[int, int] | None = None
-                if getattr(ns, "source_size", ""):
+                if getattr(ns, "source_size", None) is not None:
                     parsed_source_size = _parse_source_size_arg(ns.source_size)
-                mon_arg = (getattr(ns, "monitor", "auto") or "auto").strip()
+                raw_mon = getattr(ns, "monitor", None)
+                if raw_mon is None:
+                    mon_arg = "auto"
+                else:
+                    mon_arg = str(raw_mon).strip()
+                    if not mon_arg:
+                        raise CaptureError("invalid_monitor: expected auto, current, <monitor_id>, or \\\\.\\DISPLAYx")
                 wants_source_caps = (parsed_source_size is not None) or (mon_arg.lower() not in ("", "auto", "current"))
 
                 cur_st_probe = initial_st_probe
@@ -4294,16 +6173,63 @@ def main(argv: list[str] | None = None) -> int:
                             prior_snap = _read_mute_snapshot_locked(target_pid, mute_versions)
                             mute_loaded_from_disk = bool(prior_snap)
                             mute_snapshot = dict(prior_snap)
+                            boot_changed_keys: set[_MuteKey] = set()
                             try:
-                                set_process_audio_mute(target_pid, True, snapshot=mute_snapshot)
+                                _, boot_changed = set_process_audio_mute(target_pid, True, snapshot=mute_snapshot)
+                                boot_changed_keys = {
+                                    (r["device_id"], r["session_instance_id"], int(r["pid"]))
+                                    for r in (boot_changed or [])
+                                }
                             finally:
-                                _publish_mute_locked(target_pid, mute_snapshot, mute_versions)
-                    if ns.mute_until_record and ns.capture_audio and target_pid and mute_snapshot:
-                        with _mute_state_lock(target_pid):
-                            pre_unmute_snap = _owned_mute_locked(target_pid, mute_snapshot, mute_versions)
-                            restore_process_audio_mute(pre_unmute_snap, root_pid=target_pid)
-                        mute_snapshot.clear()
-                        unmuted_for_record = True
+                                _publish_mute_locked(
+                                    target_pid,
+                                    mute_snapshot,
+                                    mute_versions,
+                                    applied={k: True for k in boot_changed_keys},
+                                    default_applied_muted=None,
+                                )
+                        if can_use_cli_com_watcher and ns.cmd == "record" and cli_mute_watcher is None:
+                            cli_mute_watcher = WasapiMuteWatcher(
+                                root_pid=target_pid,
+                                snapshot_pid=target_pid,
+                                in_memory_snapshot=mute_snapshot,
+                                owned_versions=mute_versions,
+                                confirmed_muted_keys=boot_changed_keys,
+                                persist_snapshot_file=True,
+                                sweep_interval_s=0.25,
+                            )
+                            cli_mute_watcher.start()
+                    if ns.mute_until_record and ns.capture_audio and target_pid and (mute_snapshot or (cli_mute_watcher is not None and cli_mute_watcher.is_running)):
+                        if cli_mute_watcher is not None and cli_mute_watcher.is_running:
+                            cli_mute_watcher.restore_and_stop(owned_only=True)
+                            mute_snapshot.clear()
+                            mute_loaded_from_disk = False
+                        else:
+                            with _mute_state_lock(target_pid):
+                                disk_applied_s: dict[_MuteKey, bool] = {}
+                                disk_saved_s = _read_mute_snapshot_locked(target_pid, applied=disk_applied_s)
+                                pre_unmute_snap = _owned_mute_locked(target_pid, mute_snapshot, mute_versions)
+                                u_stats = restore_process_audio_mute(pre_unmute_snap, root_pid=target_pid)
+                                pre_unmute_applied_s: dict[_MuteKey, bool | None] = {
+                                    k: (disk_applied_s.get(k) if k in disk_saved_s else True) for k in pre_unmute_snap
+                                }
+                                pre_unmute_restored, u_unrestored = _reconcile_live_mute_restore(
+                                    pre_unmute_snap, u_stats, applied=pre_unmute_applied_s
+                                )
+                                if u_unrestored:
+                                    if pre_unmute_restored:
+                                        _forget_restored_mute_locked(target_pid, pre_unmute_restored, mute_versions)
+                                        for k in pre_unmute_restored:
+                                            mute_snapshot.pop(k, None)
+                                            pre_unmute_snap.pop(k, None)
+                                    snap_path = _mute_state_file(target_pid)
+                                    detail = "; ".join(f"pid={u['pid']}:{u['session_instance_id']}" for u in u_unrestored)
+                                    raise CaptureError(
+                                        f"Failed to restore {len(u_unrestored)} WASAPI mute session(s) before audio capture "
+                                        f"(unrestored snapshot preserved at {snap_path}): {detail}"
+                                    )
+                            mute_snapshot.clear()
+                            unmuted_for_record = True
                 if ns.capture_audio:
                     validate_audio_capture_preconditions(
                         capture_audio=True,
@@ -4434,13 +6360,19 @@ def main(argv: list[str] | None = None) -> int:
                             if cap_aud_flag:
                                 rejected_audio_capture_active = True
                         if rec_info.get("owned") and rec_info.get("owner_mismatch"):
-                            raise CaptureError(
+                            err_f = CaptureError(
                                 f"{start_exc} (reconciled request_id={req_id}; late-started session "
                                 f"{rec_info.get('session_id')} already ended before stop and newer session was left untouched)"
-                            ) from start_exc
-                        raise CaptureError(
-                            f"{start_exc} (active session {rec_info.get('session_id')} belongs to another request; left untouched)"
-                        ) from start_exc
+                            )
+                        else:
+                            err_f = CaptureError(
+                                f"{start_exc} (active session {rec_info.get('session_id')} belongs to another request; left untouched)"
+                            )
+                        setattr(err_f, "owner_mismatch", True)
+                        setattr(err_f, "foreign_active", True)
+                        if rec_info.get("session_id") is not None:
+                            setattr(err_f, "active_session_id", rec_info.get("session_id"))
+                        raise err_f from start_exc
                     if rec_info.get("owned"):
                         sid_note = rec_info.get("session_id")
                         if rec_info.get("stopped_orphan"):
@@ -4525,14 +6457,43 @@ def main(argv: list[str] | None = None) -> int:
                                 raise CaptureError(res.get("error") or "host_window_restore_failed")
 
                         if ns.mute_until_record and target_pid:
-                            with _mute_state_lock(target_pid):
-                                if mute_snapshot:
-                                    restore_process_audio_mute(
-                                        _owned_mute_locked(target_pid, mute_snapshot, mute_versions), root_pid=target_pid)
-                                _forget_restored_mute_locked(target_pid, pre_unmute_snap or mute_snapshot, mute_versions)
+                            if cli_mute_watcher is not None and cli_mute_watcher.is_running:
+                                cli_mute_watcher.restore_and_stop(owned_only=True)
                                 mute_snapshot.clear()
                                 mute_loaded_from_disk = False
-                            unmuted_for_record = False
+                                unmuted_for_record = False
+                            else:
+                                with _mute_state_lock(target_pid):
+                                    if unmuted_for_record:
+                                        if pre_unmute_restored:
+                                            _forget_restored_mute_locked(target_pid, pre_unmute_restored, mute_versions)
+                                        mute_snapshot.clear()
+                                        mute_loaded_from_disk = False
+                                    elif mute_snapshot:
+                                        disk_applied_r: dict[_MuteKey, bool] = {}
+                                        disk_saved_r = _read_mute_snapshot_locked(target_pid, applied=disk_applied_r)
+                                        ours = _owned_mute_locked(target_pid, mute_snapshot, mute_versions)
+                                        u_stats = restore_process_audio_mute(ours, root_pid=target_pid)
+                                        ours_applied_r: dict[_MuteKey, bool | None] = {
+                                            k: (disk_applied_r.get(k) if k in disk_saved_r else True) for k in ours
+                                        }
+                                        u_restored, u_unrestored = _reconcile_live_mute_restore(
+                                            ours, u_stats, applied=ours_applied_r
+                                        )
+                                        if u_restored:
+                                            _forget_restored_mute_locked(target_pid, u_restored, mute_versions)
+                                            for k in u_restored:
+                                                mute_snapshot.pop(k, None)
+                                        if u_unrestored:
+                                            snap_path = _mute_state_file(target_pid)
+                                            detail = "; ".join(f"pid={u['pid']}:{u['session_instance_id']}" for u in u_unrestored)
+                                            raise CaptureError(
+                                                f"Failed to restore {len(u_unrestored)} WASAPI mute session(s) on record start "
+                                                f"(unrestored snapshot preserved at {snap_path}): {detail}"
+                                            )
+                                        mute_snapshot.clear()
+                                        mute_loaded_from_disk = False
+                                unmuted_for_record = False
 
                         if ns.cmd == "start":
                             if pause_token and _is_status_session_active(res):
@@ -4591,8 +6552,12 @@ def main(argv: list[str] | None = None) -> int:
                         exp_out_size: tuple[int, int] | None = None
                         if int(getattr(ns, "output_width", 0) or 0) >= 16 and int(getattr(ns, "output_height", 0) or 0) >= 16:
                             exp_out_size = (int(ns.output_width) & ~1, int(ns.output_height) & ~1)
-                        elif parsed_source_size is not None and int(getattr(ns, "downscale", 1) or 1) <= 1:
-                            exp_out_size = (parsed_source_size[0] & ~1, parsed_source_size[1] & ~1)
+                        elif parsed_source_size is not None:
+                            ds_factor = int(getattr(ns, "downscale", 1) or 1)
+                            if ds_factor <= 1:
+                                exp_out_size = (parsed_source_size[0] & ~1, parsed_source_size[1] & ~1)
+                            else:
+                                exp_out_size = ((parsed_source_size[0] // ds_factor) & ~1, (parsed_source_size[1] // ds_factor) & ~1)
                         valid, v_err = _verify_completed_session(
                             final_st, expected_sid, out_abs,
                             min_mtime_ns=start_Floor_ns,
@@ -4624,7 +6589,13 @@ def main(argv: list[str] | None = None) -> int:
             raise
         finally:
             try:
-                if target_pid and (unmuted_for_record or (not keep_mute_for_session and mute_snapshot)):
+                if target_pid and (
+                    unmuted_for_record
+                    or (
+                        not keep_mute_for_session
+                        and (mute_snapshot or (cli_mute_watcher is not None and cli_mute_watcher.is_running))
+                    )
+                ):
                     preserve_existing_snap = False
                     active_audio_capture = (
                         rejected_audio_capture_active
@@ -4672,30 +6643,73 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     )
                     try:
-                        with _mute_state_lock(target_pid):
-                            if unmuted_for_record:
-                                if preserve_existing_snap and pre_unmute_snap and not active_audio_capture and confirmed_non_audio:
-                                    remute_map = {k: True for k in _owned_mute_locked(target_pid, pre_unmute_snap, mute_versions)}
-                                    restore_process_audio_mute(remute_map, root_pid=target_pid)
-                                elif not preserve_existing_snap or active_audio_capture:
-                                    _forget_restored_mute_locked(target_pid, pre_unmute_snap, mute_versions)
-                            else:
-                                ours = _owned_mute_locked(target_pid, mute_snapshot, mute_versions)
-                                snap_to_restore = {k: v for k, v in ours.items()
-                                                   if not preserve_existing_snap or k not in prior_snap}
-                                if snap_to_restore:
-                                    restore_process_audio_mute(snap_to_restore, root_pid=target_pid)
-                                    _forget_restored_mute_locked(target_pid, snap_to_restore, mute_versions)
+                        if (
+                            cli_mute_watcher is not None
+                            and not unmuted_for_record
+                            and not preserve_existing_snap
+                            and not keep_mute_for_session
+                        ):
+                            cli_mute_watcher.restore_and_stop(owned_only=True)
+                        else:
+                            if cli_mute_watcher is not None and cli_mute_watcher.is_running:
+                                cli_mute_watcher.stop()
+                            with _mute_state_lock(target_pid):
+                                if unmuted_for_record:
+                                    if preserve_existing_snap and pre_unmute_snap and not active_audio_capture and confirmed_non_audio:
+                                        remute_map = {k: True for k in _owned_mute_locked(target_pid, pre_unmute_snap, mute_versions)}
+                                        restore_process_audio_mute(remute_map, root_pid=target_pid)
+                                    elif not preserve_existing_snap or active_audio_capture:
+                                        _forget_restored_mute_locked(target_pid, pre_unmute_restored or pre_unmute_snap, mute_versions)
+                                else:
+                                    ours = _owned_mute_locked(target_pid, mute_snapshot, mute_versions)
+                                    snap_to_restore = {k: v for k, v in ours.items()
+                                                       if not preserve_existing_snap or k not in prior_snap}
+                                    if snap_to_restore:
+                                        disk_applied_f: dict[_MuteKey, bool] = {}
+                                        disk_saved_f = _read_mute_snapshot_locked(target_pid, applied=disk_applied_f)
+                                        f_stats = restore_process_audio_mute(snap_to_restore, root_pid=target_pid)
+                                        f_applied: dict[_MuteKey, bool | None] = {
+                                            k: (disk_applied_f.get(k) if k in disk_saved_f else True)
+                                            for k in snap_to_restore
+                                        }
+                                        f_restored, f_unrestored = _reconcile_live_mute_restore(
+                                            snap_to_restore, f_stats, applied=f_applied
+                                        )
+                                        if f_restored:
+                                            _forget_restored_mute_locked(target_pid, f_restored, mute_versions)
+                                            for k in f_restored:
+                                                mute_snapshot.pop(k, None)
+                                        if f_unrestored:
+                                            snap_path = _mute_state_file(target_pid)
+                                            detail = "; ".join(f"pid={u['pid']}:{u['session_instance_id']}" for u in f_unrestored)
+                                            raise CaptureError(
+                                                f"Failed to restore {len(f_unrestored)} WASAPI mute session(s) "
+                                                f"(unrestored snapshot preserved at {snap_path}): {detail}"
+                                            )
                     except CaptureError as r_exc:
-                        snap_to_save = pre_unmute_snap or mute_snapshot
-                        restore_snap_path = str(_save_mute_snapshot_file(target_pid, snap_to_save))
+                        snap_to_save = (pre_unmute_snap if unmuted_for_record else mute_snapshot) or mute_snapshot
+                        if snap_to_save:
+                            restore_snap_path = str(
+                                _save_mute_snapshot_file(target_pid, snap_to_save, default_applied_muted=None)
+                            )
+                        elif _mute_state_file(target_pid).exists():
+                            restore_snap_path = str(_mute_state_file(target_pid))
                         restore_mute_err = str(r_exc)
                         if active_exc is not None:
-                            raise CaptureError(
+                            wrapped_err = CaptureError(
                                 f"{active_exc}; ALSO failed to restore WASAPI audio mute (snapshot preserved at {restore_snap_path}): {r_exc}"
-                            ) from active_exc
+                            )
+                            for attr_name in ("owner_mismatch", "foreign_active", "active_session_id"):
+                                if hasattr(active_exc, attr_name):
+                                    setattr(wrapped_err, attr_name, getattr(active_exc, attr_name))
+                            raise wrapped_err from active_exc
 
             finally:
+                if cli_mute_watcher is not None and cli_mute_watcher.is_running:
+                    try:
+                        cli_mute_watcher.stop()
+                    except Exception:
+                        pass
                 if pause_token and target_pid:
                     if pause_session:
                         pause_session.update(owner=target_pid, created=_process_created(target_pid))
@@ -4784,7 +6798,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     except CaptureError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        err_out: dict[str, Any] = {"ok": False, "error": str(exc)}
+        if getattr(exc, "owner_mismatch", False):
+            err_out["owner_mismatch"] = True
+        if getattr(exc, "foreign_active", False):
+            err_out["foreign_active"] = True
+        if getattr(exc, "active_session_id", None) is not None:
+            err_out["session_id"] = getattr(exc, "active_session_id")
+        print(json.dumps(err_out, ensure_ascii=False), file=sys.stderr)
         return 1
     return 0
 

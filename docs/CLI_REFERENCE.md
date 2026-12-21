@@ -32,6 +32,7 @@ This reference documents every CLI global option, all 19 subcommands, JSON paylo
 | Long / very slow-render take (or external trigger) | `start` + polling `wait` (+ `stop`) | `game_tick` (+ `fixed_fps`) | Same as above | Same as above | `2` |
 | Fast-render super-realtime batch (e.g. 3×) | `record` or `start`+`wait` | `game_tick` (+ `super_realtime:"on"`) | **Video-only** (rejects deterministic audio) | Same as above | `2` |
 | Real-time gameplay / perf bench (VFR) | `record` or `start`+`wait` | `realtime` | None, or `--capture-audio --audio-mode realtime` (Win11 20348+) | Same as above | `0` |
+| Native 4K / above-desktop capture (e.g. 4K on a 2K monitor) | `record`, `start`+`wait`, or `standard_capture.py` with `--source-size 3840x2160` | Any (`game_tick` / `realtime` / `every_present`) | Same as pacing row | Same as above (optional `--monitor`, `--engine-ack-timeout-ms`) | `0` (or `2` for `game_tick` lockstep) |
 
 **Process audio muting (strictly opt-in; never forced by `--launch-mode background`)**:
 
@@ -39,27 +40,32 @@ This reference documents every CLI global option, all 19 subcommands, JSON paylo
 |---|---|
 | Single command: launch + video-only `record` | Global `--mute-boot` (auto-restored on exit) |
 | Single command: launch + audio `record` | Global `--mute-until-record` (muted at boot, restored right before recording) |
-| Multi-step session (`status` launch → prep → takes), keeping UE audio init | Launch with `--mute-boot --keep-boot-mute`; poll `mute-process --mode mute` for lazily opened sessions; call `mute-process --mode restore` right before exiting |
+| Multi-step session (launch → prep → takes), keeping UE audio init | Prefer [standard_capture.py](../examples/standard_capture.py) `--workflow keepalive --mute-mode wasapi --close-on-exit` (or a long-lived `WasapiMuteWatcher` in Python) to mute lazily created sessions and restore after `WM_CLOSE`; standalone short-lived CLI commands require `--mute-boot --keep-boot-mute` and fall back to pre-close `mute-process --mode restore` (brief shutdown audio window) |
 | Multi-step video-only session where skipping UE audio init is acceptable | Launch with `--no-sound` (zero audio leakage, zero Windows Volume Mixer changes; forbidden with `--capture-audio`) |
 
 ---
 
 ## 2. Reference Runner Quick Start
 
-[examples/standard_capture.py](../examples/standard_capture.py) uses Python 3.10+ stdlib only and bundles 5 explicit recipes (`preview`, `slow-render`, `fast-render`, `realtime`, `hdr10-realtime`). It enforces `CREATE_NO_WINDOW`, `shell=False`, argv/file JSON passing (avoiding PowerShell 5.1 quote stripping), opt-in WASAPI lazy-session mute polling + pre-exit restore, closing cloaked processes without calling `restore` before `WM_CLOSE`, and a Windows 11 `CoreWindow`-aware (`fg_z = -1`) background isolation audit.
+[examples/standard_capture.py](../examples/standard_capture.py) uses Python 3.10+ stdlib only and bundles 5 explicit recipes (`preview`, `slow-render`, `fast-render`, `realtime`, `hdr10-realtime`). It enforces `CREATE_NO_WINDOW`, `shell=False`, argv/file JSON passing (avoiding PowerShell 5.1 quote stripping), opt-in event-driven WASAPI mute watching + post-exit Volume Mixer restore on `--close-on-exit` (with explicit pre-close CLI fallback when COM is unavailable), closing cloaked processes without calling `restore` before `WM_CLOSE`, and a Windows 11 `CoreWindow`-aware (`fg_z = -1`) background isolation audit.
+
+> [!IMPORTANT]
+> **Native 4K or above-desktop capture**: Do **not** rely on `-ResX/-ResY` launch arguments or the system desktop resolution — games commonly clamp windows or borderless SwapChains back to the active desktop size (for example, `2560×1600`) after menu or level transitions. Pass `--source-size 3840x2160` explicitly (optionally with `--monitor` and `--engine-ack-timeout-ms`) and verify `source.source_size_verified == true` together with actual `ffprobe` video stream dimensions.
 
 ```powershell
 # 1. Inspect the redacted command plan without launching or contacting the target
 python -X utf8 .\examples\standard_capture.py `
   --exe "<GameRoot>\<Project>\Binaries\Win64\<Project>-Win64-Shipping.exe" `
-  --launch-args "-Windowed -ResX=3840 -ResY=2160 -NoVSync" `
+  --launch-args "-Windowed -NoVSync" `
+  --source-size 3840x2160 --monitor auto --engine-ack-timeout-ms 15000 `
   --recipe slow-render --duration 10 -o ".\captures\take01.mp4" `
   --mute-mode wasapi --audit-background --close-on-exit --dry-run
 
-# 2. Background launch -> wait ready -> 10s slow-render -> audit -> restore mute -> WM_CLOSE while cloaked
+# 2. Background launch -> wait ready -> native 4K slow-render (even on a 2K desktop) -> audit -> WM_CLOSE while cloaked -> post-exit mute restore
 python -X utf8 .\examples\standard_capture.py `
   --exe "<GameRoot>\<Project>\Binaries\Win64\<Project>-Win64-Shipping.exe" `
-  --launch-args "-Windowed -ResX=3840 -ResY=2160 -NoVSync" `
+  --launch-args "-Windowed -NoVSync" `
+  --source-size 3840x2160 --expect-width 3840 --expect-height 2160 `
   --recipe slow-render --duration 10 -o ".\captures\take01.mp4" `
   --mute-mode wasapi --audit-background --close-on-exit `
   --summary-json ".\captures\take01.summary.json"
@@ -82,7 +88,7 @@ python -X utf8 .\examples\standard_capture.py `
   --launch-args "-Windowed -ResX=3840 -ResY=2160 -NoVSync" `
   --workflow keepalive --mute-mode wasapi --close-on-exit `
   --pid-file ".\captures\game.pid" --ready-json ".\captures\game.ready.json" --stop-file ".\captures\game.stop"
-# Create .\captures\game.stop after all takes finish to restore mute and WM_CLOSE while cloaked
+# Create .\captures\game.stop after all takes finish to WM_CLOSE while cloaked and restore mute post-exit
 ```
 
 Reusable helpers exported for Python callers: `run_agent_cli`, `WasapiMuteKeeper`, `audit_background_isolation`, `evaluate_background_snapshot`, `close_process_gracefully`, `execute_workflow`.
@@ -91,10 +97,10 @@ Reusable helpers exported for Python callers: `run_agent_cli`, `WasapiMuteKeeper
 
 - With `--exe`, the runner defaults to `background`, `--wait-pipe 120`, `--wait-ready-sec 30` and `unocclude_bottom`. Attach uses `keep`. The host defaults in sections 3–6 are `attach`, 45 seconds for launch and `keep`. Use `--launch-args=-Windowed` for a single dash-prefixed option. Windows hooks follow `CommandLineToArgvW` and expand only `{pid}` and `{pipe}`.
 - `--workflow record` is the default. For `start-wait`, `--wait-chunk-sec` defaults to 10 and `--max-wall-sec` to 600. The runner checks `session_id`, `request_id` and `output_path` on each reply. A forced stop before the requested frame, duration or idle target preserves the partial file and returns `2` with `host_deadline_reached=true`. With no automatic target a successful timed stop returns `0`.
-- `--recipe` is optional. For `slow-render` and `fast-render` the runner copies `--fps` (1–240) to `fixed_fps` unless the engine JSON explicitly sets it. After prep or settling, the runner checks a fresh status before applying `--expect-width` and `--expect-height`. A bare `game_tick` at bridge level 0 needs external `uecap_notify_game_tick` calls.
-- For `keepalive`, use a fresh `--stop-file` path. An existing file prevents launch. After signal registration the runner publishes `--pid-file` and sends `keepalive_ready` to stderr and optional `--ready-json`. Create the stop file after the last take, send SIGINT/SIGTERM, or set `--keepalive-max-sec` (default 0, unlimited). Stdout contains one final JSON receipt. `--summary-json` saves the same receipt. Command displays redact `--launch-env` assignments.
-- `--mute-mode wasapi` stops the local keeper before unmuted recording and passes `--mute-until-record` to the host. Audio preflight and capture pause concurrent `mute-process --mode mute` polls for that PID (`skipped_audio_capture_active=true`). `--keep-mute-on-exit` requires WASAPI and a live handoff. For audio it also requires permitted deterministic session mute. `--close-on-exit` excludes both keeping mute and restoring the window.
-- `--audit-background` requires cloaked non-minimized visible target windows and checks the main window's `cloaked` and `sticky_bottom`. `capture_ok` reports recording verification and `cleanup_ok` reports cleanup separately. Cleanup failure returns nonzero even after successful capture. After three failed mute restores the runner leaves the process open for recovery. Closing checks surviving process-tree members, including after `--force-kill-on-timeout`.
+- `--recipe` is optional. For `slow-render` and `fast-render` the runner copies `--fps` (1–240) to `fixed_fps` unless the engine JSON explicitly sets it. After prep or settling, the runner checks a fresh status before applying `--expect-width` and `--expect-height` when `--source-size` is omitted. On capture workflows (`record` / `start-wait`), when `--source-size` is specified (optionally with `--monitor` and `--engine-ack-timeout-ms` in `100..60000`), the runner does **not** reject a smaller pre-capture SwapChain (such as `2560×1600` on a 2K desktop); instead, it fails fast if `pre_status.capabilities.source_size` is explicitly `false`, forwards `--source-size` / `--monitor` / `--engine-ack-timeout-ms` to `record` or `start`, and fails closed after capture if `source.source_size_verified` is not `true`, `source_size_mismatch_count != 0`, `first/last` source dimensions differ from the request, or final output / `ffprobe` dimensions disagree with `--expect-width`/`--expect-height` (or expected downscaled output size). Non-capture workflows (`keepalive` / `launch-only`) reject `--source-size` and non-`auto` `--monitor`. A bare `game_tick` at bridge level 0 needs external `uecap_notify_game_tick` calls.
+- For `keepalive`, use a fresh `--stop-file` path. An existing file prevents launch. After signal registration the runner publishes `--pid-file` and sends `keepalive_ready` to stderr and optional `--ready-json`. Create the stop file after the last take, send SIGINT/SIGTERM, or set `--keepalive-max-sec` (default 0, unlimited). Stdout contains one final JSON receipt. `--summary-json` saves the same receipt. Command displays redact `--launch-env` assignments, and `--dry-run` separates `in_process_steps` from `conditional_fallback_commands`.
+- With `--mute-mode wasapi`, the default Windows runner holds one continuous in-process `WasapiMuteWatcher` across launch or attach (`wait_ready` / `settle`), late/recreated sessions, and shutdown; with `--close-on-exit`, it closes the target first and restores Windows Volume Mixer via held COM handles after confirmed exit (falling back to pre-close CLI restore with `mute_degraded_pre_close_fallback=true` if COM is unavailable). Before unmuted audio recording, the runner restores held sessions under an active audio-capture pause lease (or stops the local watcher and passes `--mute-until-record` on the CLI fallback path) and re-arms closing mute before `WM_CLOSE` on normal or failed capture unless a foreign session `owner_mismatch` occurred (note that an unmuted window remains around pre-start setup and post-capture verification before re-arming). `--keep-mute-on-exit` requires WASAPI and a live handoff. `--close-on-exit` excludes both keeping mute and restoring the window.
+- `--audit-background` requires cloaked non-minimized visible target windows and checks the main window's `cloaked` and `sticky_bottom`. `capture_ok` reports recording verification and `cleanup_ok` reports cleanup separately. Cleanup failure returns nonzero even after successful capture. On the CLI fallback path, three failed mute restores leave the process open for recovery; on the COM path, a failed close still rolls back mute with `mute_restore_mode="close_failed_rollback_held_com"` and `cleanup_ok=false`. Closing checks surviving process-tree members, including after `--force-kill-on-timeout`.
 
 ---
 
@@ -130,7 +136,7 @@ All global options must appear **before** the subcommand (`status`, `record`, `s
 | `probe` | Probe available hardware encoders (NVENC / AMF / QSV / MF / CPU) | None (`20s` RPC timeout) |
 | `monitors` | List active display monitors, virtual desktop rects, physical mode, refresh rate, DPI, and HDR state | None (`5s` RPC timeout; fails closed if DLL lacks `monitors` RPC) |
 | `window-ctl` | Query or adjust occlusion/cloaking or unfocused input guard without stealing focus | `--mode`: `query` (default) \| `keep` \| `unocclude_bottom` \| `unocclude_noactivate` \| `restore`; `--force-if-foreground`; `--unfocused-guard` / `--no-unfocused-guard` (`None` default) |
-| `mute-process` | Query, apply, or restore WASAPI mute (per-PID mutex + atomic replace) | `--mode`: `query` (default) \| `mute` \| `unmute` \| `restore` |
+| `mute-process` | Query, apply, or restore WASAPI mute (per-PID mutex + atomic snapshot tracking `orig_muted` & `applied_muted`) | `--mode`: `query` (default) \| `mute` \| `unmute` \| `restore` |
 | `audio-start` | Start standalone Tier 3 process-tree loopback WAV (Win11 `20348+`) | `-o/--output` (required); `--duration` (`3600.0`); `--start-timeout` (default `30s`) |
 | `audio-stop` | Stop standalone loopback WAV and return QPC sync stats | None |
 | `audio-status` | Query standalone loopback WAV stats | None |
@@ -164,9 +170,9 @@ All global options must appear **before** the subcommand (`status`, `record`, `s
 | `--faststart` | flag | `False` | Emit `+faststart` MP4 instead of fragmented MP4 (default). |
 | `--contact-sheet` | flag | `False` | `record` generates a sheet after verification. For split capture request it on `stop` or `wait`. `start` accepts the flag but does not generate a sheet. |
 | `--start-timeout` | `float` (sec) | `>= 60.0` | `start` RPC deadline (includes cold-start warmup). |
-| `--source-size` | `str` (`WxH`) | `""` | Require actual SwapChain capture source size (even dimensions within `64..8192` and area ≤ `8192×4320`, e.g. `3840x2160` or `5120x2880`); enables oversized windowed capture without changing OS desktop resolution, verifies `source.source_size_verified` fail-closed, and restores window geometry on stop. |
-| `--monitor` | `str` | `auto` | Display routing target: `auto` \| `current` \| `<monitor_id>` \| `\\.\DISPLAYx` (validated against `capabilities.monitor_routing`). |
-| `--engine-ack-timeout-ms` | `int` (ms) | `None` (`5000`; `15000` with `--source-size`) | GameThread / `source_size` handshake timeout (clamped `100–60000`). |
+| `--source-size` | `str` (`WxH`) | `None` (omitted; explicit empty value rejected) | Require actual SwapChain capture source size (positive even dimensions within `64..8192` and area `≤ 8192×4320`, e.g. `3840x2160` or `5120x2880`); enables oversized windowed capture without changing OS desktop resolution, verifies `source.source_size_verified` and `ffprobe` stream dimensions fail-closed, and restores window geometry on stop unless changed by the user mid-session. |
+| `--monitor` | `str` | `None` (defaults to `auto`; explicit empty value rejected) | Display routing target: `auto` \| `current` \| `<monitor_id>` \| `\\.\DISPLAYx` (prechecks `capabilities.monitor_routing` when not `auto`/`current`). |
+| `--engine-ack-timeout-ms` | `int` (ms) | `None` (`5000`; `15000` with `--source-size`) | GameThread / `source_size` handshake timeout (clamped `100–60000` in `uecap_agent.py`; validated `100–60000` in `standard_capture.py`). |
 | `--request-id` | `str` | `""` | Optional caller-generated `request_id` for idempotent `start` and pre-ack ownership reconciliation. |
 
 ### 5.2 Encoder, Quality, Chroma & Color Space
@@ -241,7 +247,7 @@ Deterministic audio uses `virtual_wasapi` or a registered `c_abi_provider`. Loop
 | `--restore-mute` | flag | `False` | Restore saved WASAPI mute state for target PID after completion. |
 | `--contact-sheet` | flag | `False` | Emit contact sheet after completion. |
 
-`stop` alone accepts optional `--expected-session-id` (integer) and `--expected-request-id` (string). Forward both values from `start`. The native owner check rejects a replacement without stopping it. An ownership mismatch returns `1`. A short `wait` may return `2` with an active session. See section 10.
+`stop` alone accepts optional `--expected-session-id` (integer) and `--expected-request-id` (string). Forward both values from `start`. The native owner check rejects a replacement without stopping it. An ownership mismatch returns `1`. A short `wait` may return `2` with an active session. When the completed status includes `source.requested`, both `stop` and `wait` automatically enforce `source.source_size_verified == true`, `source_size_mismatch_count == 0`, matching `first/last_source_width/height`, and matching `ffprobe` stream dimensions (using `output_width`/`output_height` when present, compatible with `--downscale 2`). On standard captures without `source.requested`, `stop` and `wait` also reject mismatches when both `output_width`/`output_height` and `ffprobe` stream dimensions are reported. See section 10.
 
 ---
 
@@ -345,7 +351,7 @@ Direct `pipe_rpc` requests are limited to one UTF-8 message of 64 KiB. Each raw 
 | Converting `-basedir` to an 8.3 short path | Missing localized fonts or content | Pass the full quoted path (host also expands resolvable absolute 8.3 `-basedir`) |
 | Spawning subprocesses without `CREATE_NO_WINDOW` | Brief console windows flash on desktop | Always pass `creationflags=subprocess.CREATE_NO_WINDOW` and `shell=False` |
 | Calling `window-ctl --mode restore` right before `WM_CLOSE` | Main window & debug console flash on screen/taskbar | Leave cloaked until exit; only call `restore` when handing a running window to the user |
-| Multi-step launch with only `--mute-boot`, no lazy-session polling, or no pre-exit `restore` | Unmutes when `status` exits, leaks late streams, or leaves Volume Mixer muted | Use `--mute-boot --keep-boot-mute`, poll `mute-process --mode mute`, and call `mute-process --mode restore` before exit (or `--no-sound` for video-only) |
+| Multi-step launch with only `--mute-boot`, pre-close `restore` before `WM_CLOSE`, or exiting without restoring | Unmutes when `status` exits, leaks brief shutdown audio, or leaves Volume Mixer muted | Prefer `standard_capture.py --workflow keepalive --mute-mode wasapi --close-on-exit` (or a long-lived `WasapiMuteWatcher`) for post-exit restore; standalone CLI commands fall back to pre-close `restore` (or `--no-sound` for video-only) |
 | Failing background audit whenever `EnumWindows` returns `fg_z == -1` | False failure on Windows 11 shell-cloaked `CoreWindow` (e.g. `cloaked=2`) | Use `audit_background_isolation()` from `examples/standard_capture.py` |
 | Using `record` for very slow, long takes | Truncated at `max(30, target*15)` s wall-clock (`exit 2`, `host_deadline_reached`) | Use `start` + polling `wait` (`standard_capture.py --workflow start-wait`) |
 | `--pacing game_tick --fps 60` without `fixed_fps` | Paces by tick without locking `FixedFrameRate` | Also pass `"fixed_fps": 60` in `--engine-opts-json` |
@@ -358,5 +364,6 @@ Direct `pipe_rpc` requests are limited to one UTF-8 message of 64 KiB. Each raw 
 | Passing `disable_frame_gen: true` (or a `profile`) when frame-gen CVars are locked | Fails with `cvar_mismatch` | Set `"disable_frame_gen": false` or omit `profile` when already disabled in-game |
 | Passing `-vsync 0` to recent `ffmpeg` in custom scripts | Fails with `Unrecognized option 'vsync'` | Use `-fps_mode passthrough` |
 | `--pacing realtime --audio-mode deterministic` | Rejected at preflight (VFR vs. CFR conflict) | Use `--audio-mode realtime` or `auto` (+ `--allow-unverified-audio-mux` for `mux`/`both`) |
+| Relying on `-ResX=3840 -ResY=2160` launch args or desktop resolution for native 4K on a smaller (e.g. `2560×1600`) display | Game clamps window/SwapChain back to desktop resolution after menu or map load, silently recording lower resolution | Pass `--source-size 3840x2160` (and optional `--monitor` / `--engine-ack-timeout-ms`) on `record` / `start` or `examples/standard_capture.py`, and verify `source.source_size_verified == true` plus `ffprobe` stream dimensions |
 | Remote desktop auto-resizing (2K ↔ 4K) or using a `profile` during perf benchmarks | SwapChain rebuild / `swapchain_res_pending`, or altered `r.ScreenPercentage` / frame gen | Lock desktop resolution and check `swapchain_width/height`; omit `profile` for untouched perf runs |
 | Passing `--clear-camera-fade true` by default on Shipping builds | Start rejected when fade reflection metadata is absent | Omit by default; pass `force_clear` only when a fade actually occurs |

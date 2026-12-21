@@ -32,6 +32,7 @@
 | 超长 / 极低实时 FPS 重负载慢渲染（或需外部脚本触发） | `start` + 轮询 `wait`（+ `stop`） | `game_tick`（+ `fixed_fps`） | 同上 | 同上 | `2` |
 | 快渲染超实时批采（如 3×） | `record` 或 `start`+`wait` | `game_tick`（+ `super_realtime:"on"`） | **仅视频**（拒绝确定性音频） | 同上 | `2` |
 | 实时游玩 / 性能基准（VFR 原始帧率） | `record` 或 `start`+`wait` | `realtime` | 无，或 `--capture-audio --audio-mode realtime`（Win11 20348+） | 同上 | `0` |
+| 原生 4K / 超桌面分辨率采集（如 2K 屏录 4K） | `record`、`start`+`wait` 或 `standard_capture.py` 传 `--source-size 3840x2160` | 任意（`game_tick` / `realtime` / `every_present`） | 同对应节拍行 | 同上（可选 `--monitor`、`--engine-ack-timeout-ms`） | `0`（`game_tick` 锁步需 `2`） |
 
 **进程静音（严格按需，不会因后台启动强制开启）**：
 
@@ -39,27 +40,32 @@
 |---|---|
 | 单条命令启动 + 纯视频 `record` | 全局加 `--mute-boot`（结束自动还原） |
 | 单条命令启动 + 有声 `record` | 全局加 `--mute-until-record`（启动期静音，开录前自动还原） |
-| 多步会话（先 `status` 启动、准备场景、再多次录制，保留音频初始化） | 启动加 `--mute-boot --keep-boot-mute`，期间按需轮询 `mute-process --mode mute` 捕获晚建会话；关闭进程前务必执行 `mute-process --mode restore` |
+| 多步会话（先启动、准备场景、再多次录制，保留音频初始化） | 推荐由 [standard_capture.py](../examples/standard_capture.py) `--workflow keepalive --mute-mode wasapi --close-on-exit`（或 Python 传入 `WasapiMuteWatcher`）持续监听并在 `WM_CLOSE` 退出后还原；纯短进程 CLI 需 `--mute-boot --keep-boot-mute` 且退化为关闭前 `mute-process --mode restore`（可能存在关闭瞬间短时漏音） |
 | 多步纯视频会话且可跳过 UE 音频初始化 | 启动加 `--no-sound`（零声音泄露，不改动 Windows 音量合成器；禁止搭配 `--capture-audio`） |
 
 ---
 
 ## 2. 标准示例脚本速用
 
-[examples/standard_capture.py](../examples/standard_capture.py) 仅依赖 Python 3.10+ 标准库，内置 5 套显式配方（`preview`、`slow-render`、`fast-render`、`realtime`、`hdr10-realtime`），默认使用 `CREATE_NO_WINDOW`、`shell=False`、JSON 文件/argv 传参（避开 PowerShell 5.1 引号剥离）、按需 WASAPI 晚建会话保活与退出前还原、退出前保持 DWM 隐藏不调 `restore`、以及兼容 Windows 11 隐形 `CoreWindow`（`fg_z = -1`）的后台隔离审计。
+[examples/standard_capture.py](../examples/standard_capture.py) 仅依赖 Python 3.10+ 标准库，内置 5 套显式配方（`preview`、`slow-render`、`fast-render`、`realtime`、`hdr10-realtime`），默认使用 `CREATE_NO_WINDOW`、`shell=False`、JSON 文件/argv 传参（避开 PowerShell 5.1 引号剥离）、按需事件驱动 WASAPI 静音监听与 `WM_CLOSE` 退出后还原（无 COM 环境时显式降级为关闭前 CLI 还原）、退出前保持 DWM 隐藏不调 `restore`、以及兼容 Windows 11 隐形 `CoreWindow`（`fg_z = -1`）的后台隔离审计。
+
+> [!IMPORTANT]
+> **原生 4K 或高于桌面的录制分辨率**：不要依赖启动参数 `-ResX/-ResY` 或系统桌面分辨率——游戏在进菜单或切图后常将窗口或无边框 SwapChain 钳制回桌面尺寸（如 `2560×1600`）。请显式传入 `--source-size 3840x2160`（按需配 `--monitor` 与 `--engine-ack-timeout-ms`），并核验 `source.source_size_verified == true` 与 `ffprobe` 实际视频流宽高。
 
 ```powershell
 # 1. 预览脱敏命令计划，不启动进程或连接目标
 python -X utf8 .\examples\standard_capture.py `
   --exe "<GameRoot>\<Project>\Binaries\Win64\<Project>-Win64-Shipping.exe" `
-  --launch-args "-Windowed -ResX=3840 -ResY=2160 -NoVSync" `
+  --launch-args "-Windowed -NoVSync" `
+  --source-size 3840x2160 --monitor auto --engine-ack-timeout-ms 15000 `
   --recipe slow-render --duration 10 -o ".\captures\take01.mp4" `
   --mute-mode wasapi --audit-background --close-on-exit --dry-run
 
-# 2. 后台启动 -> 等就绪 -> 慢渲染 10s -> 审计 -> 还原音量 -> 保持隐藏 WM_CLOSE 退出
+# 2. 后台启动 -> 等就绪 -> 原生 4K 慢渲染（2K 桌面同样适用） -> 审计 -> 保持隐藏 WM_CLOSE 退出 -> 退出后还原音量
 python -X utf8 .\examples\standard_capture.py `
   --exe "<GameRoot>\<Project>\Binaries\Win64\<Project>-Win64-Shipping.exe" `
-  --launch-args "-Windowed -ResX=3840 -ResY=2160 -NoVSync" `
+  --launch-args "-Windowed -NoVSync" `
+  --source-size 3840x2160 --expect-width 3840 --expect-height 2160 `
   --recipe slow-render --duration 10 -o ".\captures\take01.mp4" `
   --mute-mode wasapi --audit-background --close-on-exit `
   --summary-json ".\captures\take01.summary.json"
@@ -82,7 +88,7 @@ python -X utf8 .\examples\standard_capture.py `
   --launch-args "-Windowed -ResX=3840 -ResY=2160 -NoVSync" `
   --workflow keepalive --mute-mode wasapi --close-on-exit `
   --pid-file ".\captures\game.pid" --ready-json ".\captures\game.ready.json" --stop-file ".\captures\game.stop"
-# 后续各轮录屏结束后创建 .\captures\game.stop 即可自动还原静音并保持隐藏 WM_CLOSE 退出
+# 后续各轮录屏结束后创建 .\captures\game.stop 即可保持隐藏 WM_CLOSE 退出并在退出后还原静音
 ```
 
 也可直接从 Python 导入复用其中辅助函数与类：`run_agent_cli`、`WasapiMuteKeeper`、`audit_background_isolation`、`evaluate_background_snapshot`、`close_process_gracefully`、`execute_workflow`。
@@ -91,10 +97,10 @@ python -X utf8 .\examples\standard_capture.py `
 
 - 传 `--exe` 时，示例默认使用 `background`、`--wait-pipe 120`、`--wait-ready-sec 30` 和 `unocclude_bottom`。附加时窗口模式默认为 `keep`。第 3–6 节的宿主默认值为 `attach`、启动等待 45 秒和 `keep`。单个带短横线的启动选项写作 `--launch-args=-Windowed`。Windows Hook 按 `CommandLineToArgvW` 解析，仅替换 `{pid}` 和 `{pipe}`。
 - 默认工作流为 `record`。`start-wait` 的 `--wait-chunk-sec` 默认 10 秒，`--max-wall-sec` 默认 600 秒。脚本对每次响应复核 `session_id`、`request_id` 和 `output_path`。达到墙钟上限时，若帧数、时长或空闲目标尚未满足，保留部分文件并以 `host_deadline_reached=true` 返回 `2`。未设自动目标时，正常定时停录返回 `0`。
-- `--recipe` 可省略。`slow-render` 和 `fast-render` 将 `--fps`（1–240）同步到 `fixed_fps`，引擎 JSON 的显式值优先。准备命令或稳定等待结束后重新取状态，再检查 `--expect-width` 和 `--expect-height`。桥接级别为 0 时，单独使用 `game_tick` 需要外部调用 `uecap_notify_game_tick`。
-- `keepalive` 每轮使用新的 `--stop-file` 路径，文件已存在时拒绝启动。先注册信号处理，再发布 `--pid-file`，通过 stderr 和可选 `--ready-json` 发布 `keepalive_ready`。最后一单完成后创建停止文件，也可发送 SIGINT/SIGTERM 或设置 `--keepalive-max-sec`（默认 0，不限时）。stdout 只输出单份最终 JSON，`--summary-json` 保存同一回执。命令展示会遮蔽 `--launch-env` 的赋值。
-- 使用 `--mute-mode wasapi` 且须解静音录制时，脚本先停本地轮询，再向宿主传 `--mute-until-record`。音频预检到录制结束期间，同 PID 并发的 `mute-process --mode mute` 会跳过补静音并返回 `skipped_audio_capture_active=true`。`--keep-mute-on-exit` 仅用于保留运行中的 WASAPI 静音目标，有声录制还须获准保留确定性会话静音。`--close-on-exit` 与保留静音、还原窗口互斥。
-- `--audit-background` 要求所有可见且未最小化的目标窗口均已遮罩，并检查主窗 `cloaked` 与 `sticky_bottom`。`capture_ok` 和 `cleanup_ok` 分别报告录制验收与清理结果。清理失败时即使成片通过也返回非零。三次还原静音都失败时保留进程以便恢复。关闭时检查进程树残余成员，`--force-kill-on-timeout` 后同样复核。
+- `--recipe` 可省略。`slow-render` 和 `fast-render` 将 `--fps`（1–240）同步到 `fixed_fps`，引擎 JSON 的显式值优先。未传 `--source-size` 时，准备命令或稳定等待结束后重新取状态并按 `--expect-width` / `--expect-height` 校验开录前 SwapChain 尺寸；在录制工作流（`record` / `start-wait`）中传入 `--source-size`（可选 `--monitor` 与 `100..60000` 区间内的 `--engine-ack-timeout-ms`）时，**不会**因开录前桌面尺寸较小（如 `2560×1600`）误报失败，而是改为在 `pre_status.capabilities.source_size` 明确为 `false` 时快速失败，并将参数透传给 `record` / `start`，录完后对 `source.source_size_verified == true`、`source_size_mismatch_count == 0`、`first/last` 源尺寸以及最终输出 / `ffprobe` 流宽高与 `--expect-width`/`--expect-height`（或按 `--downscale` 推导的预期输出尺寸）执行 fail-closed 核验。非录制工作流（`keepalive` / `launch-only`）拒绝 `--source-size` 与非 `auto` 的 `--monitor`。桥接级别为 0 时，单独使用 `game_tick` 需要外部调用 `uecap_notify_game_tick`。
+- `keepalive` 每轮使用新的 `--stop-file` 路径，文件已存在时拒绝启动。先注册信号处理，再发布 `--pid-file`，通过 stderr 和可选 `--ready-json` 发布 `keepalive_ready`。最后一单完成后创建停止文件，也可发送 SIGINT/SIGTERM 或设置 `--keepalive-max-sec`（默认 0，不限时）。stdout 只输出单份最终 JSON，`--summary-json` 保存同一回执。命令展示会遮蔽 `--launch-env` 的赋值，`--dry-run` 会将 `in_process_steps` 与 `conditional_fallback_commands` 分开呈现。
+- 使用 `--mute-mode wasapi` 时，Windows 默认运行器会在进程内持有单个事件驱动 `WasapiMuteWatcher` 覆盖拉起或附加（`wait_ready` / `settle`）、运行期晚建/重建会话与关闭阶段；配合 `--close-on-exit` 时先发送 `WM_CLOSE` 待退出确认后再通过持有 COM 句柄还原音量合成器（无 COM 支持时退化为关闭前 CLI 还原并标记 `mute_degraded_pre_close_fallback=true`）。须解静音录制时，脚本会在活动音频采集暂停租约下恢复持有会话（或于 CLI 降级路径停本地监听并传 `--mute-until-record`），并在正常或失败录完后、`WM_CLOSE` 前重新挂起关闭期静音（发生外部会话 `owner_mismatch` 时除外；注意解静音录制前准备与成片后处理完成重挂之间存在短时非静音窗口）。`--keep-mute-on-exit` 仅用于保留运行中的 WASAPI 静音目标，`--close-on-exit` 与保留静音、还原窗口互斥。
+- `--audit-background` 要求所有可见且未最小化的目标窗口均已遮罩，并检查主窗 `cloaked` 与 `sticky_bottom`。`capture_ok` 和 `cleanup_ok` 分别报告录制验收与清理结果。清理失败时即使成片通过也返回非零。CLI 降级路径连续三次还原静音失败时保留进程以便恢复；COM 路径关闭失败后仍会执行回滚还原并标记 `mute_restore_mode="close_failed_rollback_held_com"` 与 `cleanup_ok=false`。关闭时检查进程树残余成员，`--force-kill-on-timeout` 后同样复核。
 
 ---
 
@@ -130,7 +136,7 @@ python -X utf8 .\examples\standard_capture.py `
 | `probe` | 探测可用硬件编码器（NVENC / AMF / QSV / MF / CPU） | 无（RPC 超时 `20s`） |
 | `monitors` | 枚举活动显示器拓扑、虚拟桌面矩形、物理分辨率、刷新率、DPI 与 HDR 状态 | 无（RPC 超时 `5s`；DLL 不支持时 fail-closed 报错） |
 | `window-ctl` | 无抢焦查询/调整窗口遮挡状态或失焦输入守护 | `--mode`：`query`(默认) \| `keep` \| `unocclude_bottom` \| `unocclude_noactivate` \| `restore`；`--force-if-foreground`；`--unfocused-guard` / `--no-unfocused-guard`（默认 `None`，运行期开关失焦守护） |
-| `mute-process` | 查询、应用或还原进程树 WASAPI 静音（按 PID 命名互斥 + 原子写） | `--mode`：`query`(默认) \| `mute` \| `unmute` \| `restore` |
+| `mute-process` | 查询、应用或还原进程树 WASAPI 静音（按 PID 命名互斥 + 原子快照追踪 `orig_muted` 与 `applied_muted`） | `--mode`：`query`(默认) \| `mute` \| `unmute` \| `restore` |
 | `audio-start` | 启动独立 Tier 3 进程树回环 WAV 录制（Win11/Server 2022 `20348+`） | `-o/--output`（必填）；`--duration`（`3600.0`）；`--start-timeout`（默认 `30s`） |
 | `audio-stop` | 停止独立进程树回环 WAV 录制并返回 QPC 同步统计 | 无 |
 | `audio-status` | 查询独立进程树回环 WAV 状态 | 无 |
@@ -164,9 +170,9 @@ python -X utf8 .\examples\standard_capture.py `
 | `--faststart` | flag | `False` | 输出 `+faststart` MP4（默认输出抗崩溃的 fragmented MP4）。 |
 | `--contact-sheet` | flag | `False` | `record` 验收后生成联系表。分步录制请在 `stop` 或 `wait` 上指定。`start` 接受此参数但不生成联系表。 |
 | `--start-timeout` | `float`（秒） | `>= 60.0` | `start` RPC 等待超时（含冷启动预热预算）。 |
-| `--source-size` | `str`（`WxH`） | `""` | 要求实际 SwapChain 采集源尺寸（`64..8192` 偶数且总面积 ≤ `8192×4320`，如 `3840x2160`、`5120x2880`）；不改系统桌面分辨率实现超桌面窗口化采集，fail-closed 校验 `source.source_size_verified`，停录自动还原原窗口几何。 |
-| `--monitor` | `str` | `auto` | 显示器路由目标：`auto` \| `current` \| `<monitor_id>` \| `\\.\DISPLAYx`（非 `auto`/`current` 时预检 `capabilities.monitor_routing`）。 |
-| `--engine-ack-timeout-ms` | `int`（毫秒） | `None`（默认 `5000`；传 `--source-size` 时 `15000`） | GameThread / `source_size` 握手超时（钳制至 `100–60000`）。 |
+| `--source-size` | `str`（`WxH`） | `None`（默认省略；显式空值无效） | 要求实际 SwapChain 采集源尺寸（`64..8192` 正偶数且总面积 `≤ 8192×4320`，如 `3840x2160`、`5120x2880`）；不改系统桌面分辨率实现超桌面窗口化采集，fail-closed 核验 `source.source_size_verified` 与 `ffprobe` 实际尺寸，停录自动还原原窗口几何（除非录制中途用户手动改分辨率）。 |
+| `--monitor` | `str` | `None`（默认 `auto`；显式空值无效） | 显示器路由目标：`auto` \| `current` \| `<monitor_id>` \| `\\.\DISPLAYx`（非 `auto`/`current` 时预检 `capabilities.monitor_routing`）。 |
+| `--engine-ack-timeout-ms` | `int`（毫秒） | `None`（默认 `5000`；传 `--source-size` 时 `15000`） | GameThread / `source_size` 握手超时（`uecap_agent.py` 钳制至 `100–60000`，`standard_capture.py` 校验区间 `100–60000`）。 |
 | `--request-id` | `str` | `""` | 可选调用方生成的 `request_id`，用于幂等启动与 ACK 前所有权对账。 |
 
 ### 5.2 编码器、画质、色度与色彩空间
@@ -241,7 +247,7 @@ python -X utf8 .\examples\standard_capture.py `
 | `--restore-mute` | flag | `False` | 会话结束后还原目标 PID 已保存的 WASAPI 静音快照。 |
 | `--contact-sheet` | flag | `False` | 结束后生成联系表。 |
 
-仅 `stop` 支持可选的 `--expected-session-id`（整数）与 `--expected-request-id`（字符串）。建议同时传入 `start` 返回的两个值。原生会在停录前核对归属，目标被替换时保留新会话并返回 `1`。短时 `wait` 可能在录制仍活动时返回 `2`，判定方式见第 10 节。
+仅 `stop` 支持可选的 `--expected-session-id`（整数）与 `--expected-request-id`（字符串）。建议同时传入 `start` 返回的两个值。原生会在停录前核对归属，目标被替换时保留新会话并返回 `1`。短时 `wait` 可能在录制仍活动时返回 `2`，判定方式见第 10 节。若终态状态中包含 `source.requested`，`stop` 与 `wait` 会自动执行 `source.source_size_verified == true`、`source_size_mismatch_count == 0`、`first/last_source_width/height` 以及 `ffprobe` 实际流宽高核验（兼容 `--downscale 2` 时的 `output_width`/`output_height`）；普通未传 `--source-size` 的会话在 `output_width`/`output_height` 与 `ffprobe` 流宽高均存在时也会拦截尺寸漂移。
 
 ---
 
@@ -354,7 +360,7 @@ python -X utf8 .\examples\standard_capture.py `
 | 为绕过空格把 `-basedir` 改成 8.3 短路径 | 可能导致游戏本地化字体/资源路径失配 | 传完整带双引号路径（宿主亦会自动展开可解析绝对 8.3 `-basedir`） |
 | 子进程不加 `CREATE_NO_WINDOW` 或用 `shell=True` | 桌面反复闪出黑色控制台窗口 | 始终传 `creationflags=subprocess.CREATE_NO_WINDOW` 且 `shell=False` |
 | 关闭后台进程（`WM_CLOSE`）前调用 `window-ctl --mode restore` | 游戏主窗与调试控制台在桌面/任务栏短暂闪现 | **直接保持 DWM 隐藏发 `WM_CLOSE`**；仅交还运行中窗口给用户时才 `restore` |
-| 后台多步启动只传 `--mute-boot`，或开录后不轮询晚建 WASAPI 会话，或退出前不 `restore` 静音 | `status` 退出即解静音；晚建音频流漏声；直接退出导致 Windows 音量合成器持久化记住静音 | 用 `--mute-boot --keep-boot-mute` + 轮询 `mute-process --mode mute`，退出前调用 `mute-process --mode restore`（或纯视频用 `--no-sound`） |
+| 后台多步启动只传 `--mute-boot`、退出前先 `restore` 再 `WM_CLOSE`，或直接退出不还原 | `status` 退出即解静音；先还原再关闭在退出瞬间漏音；不还原导致音量合成器残留静音 | 优先用 `standard_capture.py --workflow keepalive --mute-mode wasapi --close-on-exit`（或传入长期 `WasapiMuteWatcher`）在 `WM_CLOSE` 退出后还原；无长期监听的短进程 CLI 仅能关闭前 `restore`（纯视频可用 `--no-sound`） |
 | 外层脚本因 `EnumWindows` 查不到前景（`fg_z == -1`）直接判定后台审计失败 | Windows 11 常驻隐形壳窗（如 `SearchHost` `CoreWindow`, `cloaked=2`）引发误杀 | 复用 `examples/standard_capture.py` 的 `audit_background_isolation()`，综合校验 `cloaked`、`fg_is_target` 与桌面网格命中 |
 | 用 `record` 录极低实时 FPS 的超长慢渲染 | 触达 `max(30, target*15)` 秒墙钟上限，截断并返回退出码 `2`（`host_deadline_reached`） | 改用 `start` + 轮询 `wait`（或 `standard_capture.py --workflow start-wait`） |
 | 传 `--pacing game_tick --fps 60` 却漏传 `fixed_fps` | 只按 Tick 接纳，不锁定引擎 `FixedFrameRate` | 同时在 `--engine-opts-json` 传 `"fixed_fps": 60` |
@@ -367,5 +373,6 @@ python -X utf8 .\examples\standard_capture.py `
 | 在零售版控制台拒写插帧 CVar 时传 `disable_frame_gen: true` 或套用 `profile` | 触发 `cvar_mismatch` 拒录 | 游戏内已关闭插帧或 CVar 被锁时设 `"disable_frame_gen": false` 或省略 `profile` |
 | 自定义后处理脚本给新版 `ffmpeg` 传 `-vsync 0` | 报错 `Unrecognized option 'vsync'` | 改用 `-fps_mode passthrough` |
 | 传 `--pacing realtime --audio-mode deterministic` | 预检直接拒绝（VFR 与 CFR 样本预算冲突） | `realtime` 搭配 `--audio-mode realtime` 或 `auto`（混流需加 `--allow-unverified-audio-mux`） |
+| 在较小显示器（如 `2560×1600`）上仅依赖启动参数 `-ResX=3840 -ResY=2160` 或桌面分辨率录 4K | 进菜单或切图后窗口/SwapChain 被钳制回桌面尺寸，成片悄悄降为 2K | 在 `record` / `start` 或 `examples/standard_capture.py` 显式传 `--source-size 3840x2160`（按需配 `--monitor` / `--engine-ack-timeout-ms`），并核验 `source.source_size_verified == true` 与 `ffprobe` 实际尺寸 |
 | 录屏期间远程桌面在 2K/4K 间自动缩放，或套用 `profile` 做性能对照 | 触发 SwapChain 重建或 `swapchain_res_pending`；`profile` 暗改 `r.ScreenPercentage` 与插帧 | 锁定桌面分辨率并核对 `swapchain_width/height`；性能对照省略 `profile` |
 | 在 Shipping 构建默认传 `--clear-camera-fade true` | 缺少反射字段直接拒录 | 默认省略，仅确有黑屏淡出时传 `force_clear` |

@@ -11,11 +11,16 @@ agents do not have to re-implement error-prone wrapper boilerplate:
 4. Verifies ``capture_ready``, ``bridge_level``, and actual SwapChain dimensions,
    and fails fast on non-zero launch exit instead of chaining 15 s RPC timeouts.
 5. Keeps audio muting strictly opt-in (``--mute-mode {none,wasapi,nosound}``):
-   - ``wasapi`` persists boot mute via ``--keep-boot-mute``, polls ``mute-process``
-     to catch lazily created WASAPI render sessions, stops & restores mute before
-     recording when ``--capture-audio`` is requested (unless ``--allow-session-mute``
-     is passed with deterministic audio), and restores mute right before exit so
-     Windows Volume Mixer does not retain a muted state for future manual launches.
+   - ``wasapi`` launches with a continuous in-process CoreAudio ``WasapiMuteWatcher``
+     (when using the default Windows runner and compatible ``uecap_agent.py``) so a
+     single event-driven watcher covers boot, ``wait_ready_sec``/``settle_sec``,
+     late/recreated streams, and shutdown without a cross-process handoff gap.
+     Stops & restores mute before recording when ``--capture-audio`` is requested
+     (unless ``--allow-session-mute`` is passed with deterministic audio). When
+     ``--close-on-exit`` is enabled, holds the session COM handles across
+     ``WM_CLOSE`` and restores Windows Volume Mixer state *after* confirmed exit
+     (falling back to pre-close CLI restore with explicit telemetry only if COM
+     is unavailable).
    - ``nosound`` passes ``-nosound`` at launch (rejected with ``--capture-audio``).
 6. Never calls ``window-ctl --mode restore`` right before ``WM_CLOSE`` (avoids
    brief window/console flashes on shutdown). Only restores when handing a
@@ -40,10 +45,12 @@ import argparse
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -296,13 +303,65 @@ def load_json_arg(inline_text: str, file_path: str, *, label: str, allow_list: b
     return raw
 
 
-class WasapiMuteKeeper:
-    """Periodically re-applies ``mute-process --mode mute`` for lazily created streams.
+def _load_uecap_agent_module(agent_path: Path) -> Any:
+    if os.name != "nt":
+        return None
+    try:
+        resolved = agent_path.resolve()
+    except OSError:
+        return None
+    existing = sys.modules.get("uecap_agent")
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", "")
+        try:
+            if existing_file and Path(existing_file).resolve() == resolved:
+                return existing
+        except OSError:
+            pass
+    if not resolved.is_file():
+        return None
+    try:
+        mod_name = "uecap_agent" if existing is None else f"_uecap_agent_wasapi_{abs(hash(str(resolved)))}"
+        spec = importlib.util.spec_from_file_location(mod_name, str(resolved))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
 
-    ``uecap_agent.py`` guards its per-PID mute snapshot with a named Win32 mutex
-    and atomic temp-file replacement, preserving the earliest ``orig_muted`` bit
-    for each session so a single ``mute-process --mode restore`` before shutdown
-    restores the user's Windows Volume Mixer state.
+
+def _load_wasapi_watcher_class(agent_path: Path) -> Any:
+    mod = _load_uecap_agent_module(agent_path)
+    return getattr(mod, "WasapiMuteWatcher", None) if mod is not None else None
+
+
+def _default_wasapi_watcher_factory(
+    agent_path: Path,
+    pid: int,
+    *,
+    runner: Callable[..., AgentCallResult],
+) -> Any:
+    if os.name != "nt" or runner is not run_agent_cli:
+        return None
+    watcher_cls = _load_wasapi_watcher_class(agent_path)
+    if watcher_cls is None:
+        return None
+    return watcher_cls(root_pid=pid, snapshot_pid=pid, persist_snapshot_file=True, sweep_interval_s=0.5)
+
+
+class WasapiMuteKeeper:
+    """Keeps lazily created or recreated WASAPI render streams muted for ``pid``.
+
+    On Windows with the default ``run_agent_cli`` runner (or an injected
+    ``watcher_factory`` / pre-armed ``watcher``), delegates to
+    ``uecap_agent.WasapiMuteWatcher`` (event-driven ``IAudioSessionNotification``
+    + ``IMMNotificationClient``) so newly created/recreated sessions are muted on
+    notification and COM handles stay held across ``WM_CLOSE`` for post-exit
+    Volume Mixer restoration. Falls back to periodic ``mute-process`` polling
+    when no COM watcher is available.
     """
 
     def __init__(
@@ -314,6 +373,8 @@ class WasapiMuteKeeper:
         fast_window_s: float = 40.0,
         slow_interval_s: float = 2.0,
         runner: Callable[..., AgentCallResult] = run_agent_cli,
+        watcher_factory: Callable[[Path, int], Any] | None = None,
+        watcher: Any = None,
     ) -> None:
         self.agent_path = agent_path
         self.pid = pid
@@ -321,13 +382,65 @@ class WasapiMuteKeeper:
         self.fast_window_s = fast_window_s
         self.slow_interval_s = slow_interval_s
         self._runner = runner
+        if watcher is not None:
+            self._watcher: Any = watcher
+        else:
+            self._watcher = (
+                watcher_factory(agent_path, pid)
+                if watcher_factory is not None
+                else _default_wasapi_watcher_factory(agent_path, pid, runner=runner)
+            )
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
-        self.apply_count = 0
-        self.paused_count = 0
-        self.last_error: str = ""
+        self._cli_apply_count = 0
+        self._cli_paused_count = 0
+        self._cli_last_error: str = ""
+
+    @property
+    def mode(self) -> str:
+        return "com_event" if self._watcher is not None else "cli_poll"
+
+    @property
+    def supports_post_exit_restore(self) -> bool:
+        return self._watcher is not None
+
+    @property
+    def held_session_count(self) -> int:
+        if self._watcher is not None:
+            return int(getattr(self._watcher, "held_session_count", 0))
+        return 0
+
+    @property
+    def callback_mutes(self) -> int:
+        if self._watcher is not None:
+            return int(getattr(self._watcher, "callback_mutes", 0))
+        return 0
+
+    @property
+    def apply_count(self) -> int:
+        if self._watcher is not None:
+            return int(getattr(self._watcher, "apply_count", 0))
+        return self._cli_apply_count
+
+    @property
+    def paused_count(self) -> int:
+        if self._watcher is not None:
+            return int(getattr(self._watcher, "paused_count", 0))
+        return self._cli_paused_count
+
+    @property
+    def last_error(self) -> str:
+        if self._watcher is not None:
+            return str(getattr(self._watcher, "last_error", "") or "")
+        return self._cli_last_error
 
     def start(self) -> None:
+        if self._watcher is not None:
+            try:
+                self._watcher.start()
+            except Exception as exc:
+                raise RunnerError(f"WASAPI mute watcher failed to start: {exc}") from exc
+            return
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_evt.clear()
@@ -344,22 +457,46 @@ class WasapiMuteKeeper:
                     timeout=10.0,
                 )
                 if res.returncode == 0 and (res.payload or {}).get("skipped_audio_capture_active"):
-                    self.paused_count += 1
+                    self._cli_paused_count += 1
                 elif res.returncode == 0:
-                    self.apply_count += 1
+                    self._cli_apply_count += 1
                 else:
-                    self.last_error = (res.payload or {}).get("error") or res.stderr.strip() or f"rc={res.returncode}"
+                    self._cli_last_error = (res.payload or {}).get("error") or res.stderr.strip() or f"rc={res.returncode}"
             except Exception as exc:  # pragma: no cover - defensive daemon guard
-                self.last_error = str(exc)
+                self._cli_last_error = str(exc)
             interval = self.fast_interval_s if (time.monotonic() - started) < self.fast_window_s else self.slow_interval_s
             self._stop_evt.wait(interval)
 
+    def prepare_for_close(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        if self._watcher is None:
+            return {"ok": False, "mode": "cli_poll"}
+        try:
+            res = self._watcher.prepare_for_close(timeout_s=timeout_s)
+            return dict(res) if isinstance(res, dict) else {"ok": True}
+        except Exception as exc:
+            raise RunnerError(f"WASAPI keeper prepare_for_close failed: {exc}") from exc
+
     def stop(self, timeout_s: float = 12.0) -> None:
+        if self._watcher is not None:
+            try:
+                self._watcher.stop(timeout_s=timeout_s)
+            except Exception as exc:
+                raise RunnerError(f"WASAPI keeper did not stop cleanly: {exc}") from exc
+            return
         self._stop_evt.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout_s)
             if self._thread.is_alive():
                 raise RunnerError("WASAPI keeper did not stop before the restore deadline")
+
+    def restore_and_stop(self, timeout_s: float = 12.0) -> dict[str, Any]:
+        if self._watcher is None:
+            raise RunnerError("restore_and_stop requires an active COM WasapiMuteWatcher")
+        try:
+            res = self._watcher.restore_and_stop(timeout_s=timeout_s)
+            return dict(res) if isinstance(res, dict) else {"ok": True}
+        except Exception as exc:
+            raise RunnerError(f"WASAPI post-exit restore failed: {exc}") from exc
 
 
 def _win32_process_tree_pids(root_pid: int | None) -> set[int]:
@@ -812,7 +949,96 @@ class CaptureConfig:
     keepalive_max_sec: float
     summary_json: str
     dry_run: bool
+    source_size: str = ""
+    monitor: str = "auto"
+    engine_ack_timeout_ms: int | None = None
     extra_warnings: list[str] = field(default_factory=list)
+
+
+def _parse_source_size_arg(text: str) -> tuple[int, int]:
+    raw = (text or "").strip()
+    m = re.fullmatch(r"(\d+)\s*[xX]\s*(\d+)", raw)
+    if not m:
+        raise RunnerError(f"invalid_source_size: expected WxH (e.g. 3840x2160), got '{text}'")
+    w, h = int(m.group(1)), int(m.group(2))
+    if w < 64 or h < 64 or w > 8192 or h > 8192 or (w & 1) != 0 or (h & 1) != 0 or (w * h > 8192 * 4320):
+        raise RunnerError(
+            f"invalid_source_size: {w}x{h} must be positive even dimensions within 8192x4320"
+        )
+    return w, h
+
+
+def _parse_positive_dim(val: Any, min_dim: int = 16) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= min_dim else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            iv = int(s)
+            return iv if iv >= min_dim else None
+    return None
+
+
+def _verify_post_capture_dimensions(cfg: CaptureConfig, payload: dict[str, Any]) -> str | None:
+    out_w = _parse_positive_dim(payload.get("output_width"), min_dim=16)
+    out_h = _parse_positive_dim(payload.get("output_height"), min_dim=16)
+    streams = (payload.get("ffprobe") or {}).get("streams") or []
+    first_stream = streams[0] if (isinstance(streams, list) and streams and isinstance(streams[0], dict)) else {}
+    probe_w = _parse_positive_dim(first_stream.get("width"), min_dim=1)
+    probe_h = _parse_positive_dim(first_stream.get("height"), min_dim=1)
+
+    if out_w is not None and out_h is not None and probe_w is not None and probe_h is not None:
+        if (probe_w, probe_h) != (out_w, out_h):
+            return f"Output video dimensions ({probe_w}x{probe_h}) != reported output ({out_w}x{out_h})"
+
+    if not cfg.source_size:
+        return None
+
+    req_w, req_h = _parse_source_size_arg(cfg.source_size)
+    if payload.get("stop_reason") == "source_size_mismatch":
+        return f"Capture stopped due to source_size_mismatch ({payload.get('last_error')})"
+    src = payload.get("source")
+    if not isinstance(src, dict):
+        return "Missing source verification block in final capture payload for --source-size"
+    if src.get("restore_pending") is True:
+        return "Window session restore still pending after capture completion"
+    if src.get("source_size_verified") is not True:
+        return f"Requested --source-size {req_w}x{req_h} was not verified (source={src})"
+    mm_raw = src.get("source_size_mismatch_count", 0)
+    if isinstance(mm_raw, bool) or not isinstance(mm_raw, int) or mm_raw != 0:
+        return (
+            f"Detected source_size_mismatch_count={mm_raw!r} for --source-size {req_w}x{req_h} "
+            f"(first_mismatch_frame={src.get('first_mismatch_frame')})"
+        )
+    fw = _parse_positive_dim(src.get("first_source_width"), min_dim=1)
+    fh = _parse_positive_dim(src.get("first_source_height"), min_dim=1)
+    lw = _parse_positive_dim(src.get("last_source_width"), min_dim=1)
+    lh = _parse_positive_dim(src.get("last_source_height"), min_dim=1)
+    if (fw, fh) != (req_w, req_h) or (lw, lh) != (req_w, req_h):
+        return f"Observed source size first={fw}x{fh}, last={lw}x{lh} != requested --source-size {req_w}x{req_h}"
+
+    ds = cfg.downscale if (cfg.downscale is not None and cfg.downscale > 1) else 1
+    exp_ow = cfg.expect_width if cfg.expect_width is not None else ((req_w // ds) & ~1)
+    exp_oh = cfg.expect_height if cfg.expect_height is not None else ((req_h // ds) & ~1)
+    has_ffprobe = isinstance(payload.get("ffprobe"), dict)
+
+    if cfg.expect_width is not None and probe_w is None and out_w is None:
+        return f"Missing final output width in capture payload to verify --expect-width {cfg.expect_width}"
+    if cfg.expect_height is not None and probe_h is None and out_h is None:
+        return f"Missing final output height in capture payload to verify --expect-height {cfg.expect_height}"
+    if has_ffprobe and (probe_w is None or probe_h is None):
+        return f"Missing video stream width/height in ffprobe payload for --source-size {req_w}x{req_h}"
+    if probe_w is not None and probe_w != exp_ow:
+        return f"Final ffprobe video width ({probe_w}) != expected ({exp_ow})"
+    if probe_h is not None and probe_h != exp_oh:
+        return f"Final ffprobe video height ({probe_h}) != expected ({exp_oh})"
+    if out_w is not None and out_w != exp_ow:
+        return f"Final output_width ({out_w}) != expected ({exp_ow})"
+    if out_h is not None and out_h != exp_oh:
+        return f"Final output_height ({out_h}) != expected ({exp_oh})"
+    return None
 
 
 def validate_and_build_config(ns: argparse.Namespace) -> CaptureConfig:
@@ -833,10 +1059,33 @@ def validate_and_build_config(ns: argparse.Namespace) -> CaptureConfig:
                               f"{'nonnegative' if zero_allowed else 'positive'} number")
     if ns.fps is not None and not 1 <= ns.fps <= 240:
         raise RunnerError("--fps must be finite and in 1..240")
+    source_size_norm = ""
+    raw_source_size = getattr(ns, "source_size", None)
+    if raw_source_size is not None:
+        sw, sh = _parse_source_size_arg(raw_source_size)
+        source_size_norm = f"{sw}x{sh}"
+    raw_monitor = getattr(ns, "monitor", None)
+    if raw_monitor is None:
+        monitor_norm = "auto"
+    else:
+        monitor_norm = str(raw_monitor).strip()
+        if not monitor_norm:
+            raise RunnerError("Invalid --monitor: expected auto, current, <monitor_id>, or \\\\.\\DISPLAYx")
+        if monitor_norm.lower() == "auto":
+            monitor_norm = "auto"
+    ack_timeout_ms = getattr(ns, "engine_ack_timeout_ms", None)
+    if ack_timeout_ms is not None:
+        if isinstance(ack_timeout_ms, bool) or not isinstance(ack_timeout_ms, int) or not (100 <= ack_timeout_ms <= 60000):
+            raise RunnerError("Invalid --engine-ack-timeout-ms: expected an integer in 100..60000")
     if ns.exe and ns.pid is not None:
         raise RunnerError("Specify either --exe (launch) or --pid (attach), not both")
     if ns.workflow == "keepalive" and not ns.exe:
         raise RunnerError("--workflow keepalive requires --exe (it keeps a launched process alive across a host Job Object)")
+    if ns.workflow in ("launch-only", "keepalive"):
+        if source_size_norm:
+            raise RunnerError(f"--source-size requires a capture workflow (record or start-wait), not --workflow {ns.workflow}")
+        if monitor_norm.lower() != "auto":
+            raise RunnerError(f"--monitor requires a capture workflow (record or start-wait), not --workflow {ns.workflow}")
     if ns.workflow not in ("launch-only", "keepalive") and not ns.output:
         raise RunnerError("-o/--output is required unless --workflow is launch-only or keepalive")
     if ns.close_on_exit and not ns.exe:
@@ -1034,6 +1283,9 @@ def validate_and_build_config(ns: argparse.Namespace) -> CaptureConfig:
         keepalive_max_sec=ns.keepalive_max_sec,
         summary_json=ns.summary_json,
         dry_run=ns.dry_run,
+        source_size=source_size_norm,
+        monitor=monitor_norm,
+        engine_ack_timeout_ms=ack_timeout_ms,
         extra_warnings=warnings,
     )
 
@@ -1065,8 +1317,9 @@ def build_launch_status_args(cfg: CaptureConfig) -> list[str]:
     if cfg.mute_mode == "nosound":
         args.append("--no-sound")
     elif cfg.mute_mode == "wasapi":
-        # Persist mute past the initial status probe; keeper covers lazy sessions,
-        # and cleanup calls mute-process --mode restore before shutdown.
+        # Persist mute baseline past the initial status probe; on Windows with the
+        # default runner, execute_workflow holds a single in-process WasapiMuteWatcher
+        # across launch -> run -> WM_CLOSE and restores post-exit.
         args += ["--mute-boot", "--keep-boot-mute"]
     args.append("status")
     return args
@@ -1103,6 +1356,12 @@ def build_capture_subcommand_args(cfg: CaptureConfig, subcmd: str) -> list[str]:
         args += ["--stop-on-idle", str(cfg.stop_on_idle)]
     if cfg.downscale is not None:
         args += ["--downscale", str(cfg.downscale)]
+    if cfg.source_size:
+        args += ["--source-size", cfg.source_size]
+    if cfg.monitor and cfg.monitor.lower() != "auto":
+        args += ["--monitor", cfg.monitor]
+    if cfg.engine_ack_timeout_ms is not None:
+        args += ["--engine-ack-timeout-ms", str(cfg.engine_ack_timeout_ms)]
     if cfg.qp is not None:
         args += ["--qp", str(cfg.qp)]
     if cfg.cq is not None:
@@ -1202,6 +1461,27 @@ def _summarize_status(st: dict[str, Any] | None) -> dict[str, Any]:
             for k in ("ok", "backend", "tier", "silent_due_to_session_mute", "output_path", "sidecar_path", "last_error")
             if k in aud
         }
+    if isinstance(st.get("source"), dict):
+        src = st["source"]
+        src_summary = {
+            k: src[k]
+            for k in (
+                "requested", "actual", "route", "source_size_verified", "source_size_mismatch_count",
+                "requested_monitor", "monitor", "monitor_verified", "monitor_matched", "restore_pending", "dpi",
+            )
+            if k in src
+        }
+        if src_summary:
+            out["source"] = src_summary
+    if isinstance(st.get("capabilities"), dict):
+        caps = st["capabilities"]
+        caps_summary = {
+            k: caps[k]
+            for k in ("source_size", "monitor_routing")
+            if k in caps
+        }
+        if caps_summary:
+            out["capabilities"] = caps_summary
     return out
 
 
@@ -1255,7 +1535,7 @@ def _keepalive(cfg: CaptureConfig, receipt: dict, pid: int, pipe: str,
 
 
 def _canonicalize_fps(fps: float) -> float:
-    """Mirror native NormalizeFpsToRational so auto-derived GT fixed_fps matches CFR/audio timebase (`F-P2-13`)."""
+    """Mirror native NormalizeFpsToRational so auto-derived GT fixed_fps matches CFR/audio timebase."""
     if not math.isfinite(fps) or fps <= 0.0:
         return 60.0
     for approx, num, den in (
@@ -1284,6 +1564,44 @@ def _norm_path_key(path: str) -> str:
     return os.path.normcase(os.path.abspath(resolved))
 
 
+def _is_foreign_active_session_rejection(payload: dict[str, Any] | None, expected_request_id: str | None = None) -> bool:
+    """Return True when a rejected start/record/stop reply signals another active session owns the target."""
+    if not isinstance(payload, dict) or not payload:
+        return False
+    cleanup_blk = payload.get("cleanup")
+    if (
+        payload.get("owner_mismatch") is True
+        or payload.get("foreign_active") is True
+        or (isinstance(cleanup_blk, dict) and (
+            cleanup_blk.get("owner_mismatch") is True
+            or cleanup_blk.get("foreign_active") is True
+        ))
+    ):
+        return True
+    if payload.get("ok") is True:
+        return False
+    err_low = str(payload.get("error") or "").lower()
+    if (
+        "active_session_owner_mismatch" in err_low
+        or "video_session_owns_audio" in err_low
+        or "belongs to another request" in err_low
+        or "newer session was left untouched" in err_low
+    ):
+        return True
+    if expected_request_id and payload.get("request_id") == expected_request_id:
+        return False
+    if (
+        payload.get("recording") is True
+        or payload.get("capture_audio_active") is True
+        or payload.get("state") in ("starting", "recording", "draining")
+    ):
+        return True
+    return (
+        "still active" in err_low
+        or ("already" in err_low and ("recording" in err_low or "session" in err_low))
+    )
+
+
 def _start_and_wait(cfg: CaptureConfig, receipt: dict, call: Callable[..., AgentCallResult],
                     target: list[str], start: list[str],
                     *, _reconcile_timeout_s: float | None = None,
@@ -1291,7 +1609,7 @@ def _start_and_wait(cfg: CaptureConfig, receipt: dict, call: Callable[..., Agent
     pre_sid = (receipt.get("pre_status") or {}).get("session_id")
     output = _norm_path_key(cfg.output)
     active_states = ("starting", "recording", "draining")
-    # F-P2-17: Bind caller-owned request_id BEFORE spawning start so pre-ack reconciliation
+    # Bind caller-owned request_id BEFORE spawning start so pre-ack reconciliation
     # can NEVER mistakenly stop a concurrent client sharing the same output path.
     my_request_id = uuid.uuid4().hex
     start_with_id = list(start)
@@ -1301,7 +1619,7 @@ def _start_and_wait(cfg: CaptureConfig, receipt: dict, call: Callable[..., Agent
     try:
         response = call(start_with_id, timeout=(cfg.start_timeout or 60.0) + 180.0)
     except BaseException:
-        # F-P2-17: Native pipe handles `start` synchronously; on KeyboardInterrupt the child is
+        # Native pipe handles `start` synchronously; on KeyboardInterrupt the child is
         # terminated by subprocess.run while the native start may still be running for up to ~45s+.
         # Poll status across the full bounded reconciliation window instead of a single 5s probe.
         budget_s = (
@@ -1326,7 +1644,7 @@ def _start_and_wait(cfg: CaptureConfig, receipt: dict, call: Callable[..., Agent
                     time.sleep(min(float(_reconcile_poll_s), max(0.0, deadline - time.monotonic())))
                     continue
                 st_p = (st_res.payload or {}) if (st_res and st_res.returncode == 0) else {}
-                # F-P2-17: Native `status` sets `service_ok=True` even on valid failed terminal states
+                # Native `status` sets `service_ok=True` even on valid failed terminal states
                 # (`state="failed", ok=False`); accept healthy status payloads rather than spinning 45-60s.
                 healthy_status = bool(
                     isinstance(st_p, dict)
@@ -1359,7 +1677,15 @@ def _start_and_wait(cfg: CaptureConfig, receipt: dict, call: Callable[..., Agent
                     )
                     receipt["cleanup"]["pre_ack_emergency_stop_rc"] = aborted.returncode
                     ab_p = (aborted.payload or {}) if aborted else {}
-                    if aborted.returncode or ab_p.get("recording") or ab_p.get("state") in active_states:
+                    if (
+                        ab_p.get("owner_mismatch") is True
+                        or (ab_p.get("session_id") not in (None, st_sid))
+                        or (ab_p.get("request_id") not in (None, my_request_id))
+                    ):
+                        receipt["owner_mismatch"] = True
+                        receipt["cleanup"]["foreign_session_active"] = True
+                        receipt["cleanup_ok"] = False
+                    elif aborted.returncode or ab_p.get("recording") or ab_p.get("state") in active_states:
                         receipt["cleanup_ok"] = False
                     reconciled = True
                     break
@@ -1385,6 +1711,10 @@ def _start_and_wait(cfg: CaptureConfig, receipt: dict, call: Callable[..., Agent
     data = response.payload or {}
     receipt["start"] = _summarize_status(data)
     if response.returncode or data.get("ok") is not True:
+        if _is_foreign_active_session_rejection(data, my_request_id):
+            receipt["owner_mismatch"] = True
+            receipt["cleanup"]["foreign_session_active"] = True
+            receipt["cleanup_ok"] = False
         raise RunnerError(data.get("error") or response.stderr.strip() or "Invalid start response")
     sid, request_id = data.get("session_id"), data.get("request_id")
     if type(sid) is not int or sid <= 0 or not isinstance(request_id, str) or not request_id:
@@ -1487,6 +1817,7 @@ def execute_workflow(
     find_procs_fn: Callable[[str], list[int]] = _win32_find_processes_by_name,
     is_alive_fn: Callable[[int], bool | None] = _win32_is_process_alive,
     sleep_fn: Callable[[float], None] = time.sleep,
+    mute_watcher_factory: Callable[[Path, int], Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     receipt: dict[str, Any] = {
         "ok": False,
@@ -1503,20 +1834,55 @@ def execute_workflow(
         raise RunnerError("Stale --stop-file already exists")
     if cfg.dry_run:
         plan: list[list[str]] = []
-        if cfg.exe:
-            plan.append(build_launch_status_args(cfg))
+        fallback_plan: list[list[str]] = []
+        in_process_steps: list[dict[str, Any]] = []
+        uses_win_com_wasapi = bool(cfg.mute_mode == "wasapi" and os.name == "nt")
+        uses_inproc_launch = bool(uses_win_com_wasapi and cfg.exe)
         t_globals = ["--pid", "<launched-pid>"] if cfg.exe else build_target_globals(cfg.pid, cfg.pipe)
+        if cfg.exe:
+            if uses_inproc_launch:
+                in_process_steps.append({
+                    "phase": "launch",
+                    "action": "in_process_launch_ue_game_with_wasapi_watcher",
+                    "detail": (
+                        "Launch via uecap_agent.launch_ue_game(..., mute_boot=True, mute_watcher=WasapiMuteWatcher) "
+                        "and query initial pipe_rpc(status) in-process so one COM watcher stays armed across boot."
+                    ),
+                })
+                fallback_plan.append(build_launch_status_args(cfg))
+            else:
+                plan.append(build_launch_status_args(cfg))
         if not cfg.exe:
             plan.append(t_globals + ["status"])
+        if cfg.mute_mode == "wasapi":
+            if uses_inproc_launch:
+                fallback_plan.append(t_globals + ["mute-process", "--mode", "mute"])
+            elif uses_win_com_wasapi:
+                plan.append(t_globals + ["mute-process", "--mode", "mute"])
+                in_process_steps.append({
+                    "phase": "monitor",
+                    "action": "in_process_wasapi_watcher",
+                    "detail": "Attach event-driven WasapiMuteWatcher before wait_ready/settle for late/recreated render sessions.",
+                })
+            else:
+                plan.append(t_globals + ["mute-process", "--mode", "mute"])
         if cfg.settle_sec:
             plan.append(t_globals + ["status"])
-        if cfg.mute_mode == "wasapi":
-            plan.append(t_globals + ["mute-process", "--mode", "mute"])
         if cfg.prep_cmd:
             plan.append(t_globals + ["status"])
         if cfg.audit_background:
             plan.append(t_globals + ["window-ctl", "--mode", "query"])
         if cfg.workflow in ("record", "start-wait"):
+            if unmute_for_audio and uses_win_com_wasapi:
+                in_process_steps.append({
+                    "phase": "pre_audio_unmute",
+                    "action": "pause_lease_and_watcher_restore_and_stop",
+                    "detail": (
+                        "Acquire mute pause lease, restore all held/live boot sessions via WasapiMuteWatcher.restore_and_stop(), "
+                        "run audio capture, then release pause lease"
+                        + (" and re-arm closing WasapiMuteWatcher." if cfg.close_on_exit else ".")
+                    ),
+                })
             subcmd = "record" if cfg.workflow == "record" else "start"
             plan.append(t_globals + audio_globals + build_capture_subcommand_args(cfg, subcmd))
             if subcmd == "start":
@@ -1531,13 +1897,55 @@ def execute_workflow(
             plan.append(t_globals + ["status"])
         receipt["capture_ok"] = None
         if cfg.mute_mode == "wasapi" and not cfg.keep_mute_on_exit:
-            plan.append(t_globals + ["mute-process", "--mode", "restore"])
+            if uses_win_com_wasapi:
+                if cfg.close_on_exit and cfg.exe:
+                    in_process_steps.append({
+                        "phase": "shutdown",
+                        "action": "prepare_for_close_then_wm_close_then_post_exit_restore",
+                        "detail": (
+                            "Run WasapiMuteWatcher.prepare_for_close(), send WM_CLOSE via close_process_gracefully(), "
+                            "then call WasapiMuteWatcher.restore_and_stop() after confirmed exit."
+                        ),
+                    })
+                else:
+                    in_process_steps.append({
+                        "phase": "shutdown",
+                        "action": "live_held_com_restore_and_stop",
+                        "detail": "Restore held/live sessions via WasapiMuteWatcher.restore_and_stop() while target remains running.",
+                    })
+                fallback_plan.append(t_globals + ["mute-process", "--mode", "restore"])
+            else:
+                plan.append(t_globals + ["mute-process", "--mode", "restore"])
         if cfg.restore_window_on_exit:
             plan.append(t_globals + ["window-ctl", "--mode", "restore"])
         receipt["ok"] = True
         receipt["dry_run"] = True
         receipt["commands"] = [format_command(["python", "-B", "-X", "utf8", str(cfg.agent_path), *c]) for c in plan]
+        if in_process_steps:
+            receipt["in_process_steps"] = in_process_steps
+        if fallback_plan:
+            receipt["conditional_fallback_commands"] = [
+                format_command(["python", "-B", "-X", "utf8", str(cfg.agent_path), *c]) for c in fallback_plan
+            ]
         receipt["close_on_exit"] = cfg.close_on_exit
+        if cfg.mute_mode == "wasapi" and not cfg.keep_mute_on_exit:
+            if cfg.close_on_exit and cfg.exe and os.name == "nt":
+                receipt["mute_restore_strategy"] = "post_exit_held_com"
+                if unmute_for_audio and cfg.workflow in ("record", "start-wait"):
+                    receipt["mute_plan_note"] = (
+                        "On Windows with the default runner, the launch WasapiMuteWatcher is restored and stopped under "
+                        "a pause lease before audio capture, and a closing WasapiMuteWatcher is re-armed before WM_CLOSE "
+                        "(on both normal and failed capture exits) so shutdown stays silent and restores Volume Mixer after "
+                        "confirmed exit (conditional_fallback_commands are used only when COM watching is unavailable or degraded)."
+                    )
+                else:
+                    receipt["mute_plan_note"] = (
+                        "On Windows with the default runner, launch and shutdown share one in-process "
+                        "WasapiMuteWatcher that holds COM handles across WM_CLOSE and restores Volume Mixer "
+                        "after confirmed exit (conditional_fallback_commands are used only when COM watching is unavailable or degraded)."
+                    )
+            else:
+                receipt["mute_restore_strategy"] = "live_held_com" if os.name == "nt" else "live_cli"
         return 0, receipt
 
     if not cfg.agent_path.is_file():
@@ -1553,13 +1961,32 @@ def execute_workflow(
         })
         return res
 
+    def _make_keeper(pid: int) -> WasapiMuteKeeper:
+        wf = mute_watcher_factory
+        if wf is None:
+            wf = lambda ap, p: _default_wasapi_watcher_factory(ap, p, runner=runner)
+        return WasapiMuteKeeper(cfg.agent_path, pid, runner=runner, watcher_factory=wf)
+
     target_pid: int | None = cfg.pid
     target_pipe: str | None = cfg.pipe
     launched_by_us = False
     keeper: WasapiMuteKeeper | None = None
     mute_needs_restore = False
+    audio_unmuted_pending_close_rearm = False
     managed = False
     exit_code = 1
+    inproc_agent: Any = None
+    inproc_launch_info: dict[str, Any] = {}
+    deferred_launch_close = False
+
+    def _record_keeper_stats(k: WasapiMuteKeeper) -> None:
+        cl = receipt["cleanup"]
+        cl["mute_keeper_mode"] = k.mode
+        cl["mute_keeper_applies"] = k.apply_count
+        cl["mute_keeper_callback_mutes"] = k.callback_mutes
+        cl["mute_keeper_paused"] = k.paused_count
+        if k.last_error:
+            cl["mute_keeper_last_error"] = k.last_error
 
     try:
         # 1. Launch (if --exe) or attach via status.
@@ -1572,20 +1999,132 @@ def execute_workflow(
                         "Pass --allow-duplicate-exe to override or --pid to attach."
                     )
             launch_args = build_launch_status_args(cfg)
-            launch_res = call_agent(launch_args, timeout=cfg.wait_pipe + 45.0)
-            if launch_res.returncode != 0:
-                receipt["launch_error"] = launch_res.payload or launch_res.stderr.strip()
-                raise RunnerError(
-                    f"Launch failed (rc={launch_res.returncode}); stopping immediately without chaining follow-up RPCs"
+            inproc_agent = (
+                _load_uecap_agent_module(cfg.agent_path)
+                if (
+                    cfg.mute_mode == "wasapi"
+                    and os.name == "nt"
+                    and runner is run_agent_cli
+                    and mute_watcher_factory is None
                 )
-            st = launch_res.payload or {}
-            target_pid = int(st.get("pid") or 0) or None
-            if not target_pid:
-                raise RunnerError(f"Launch status did not report a valid PID: {st}")
-            target_pipe = target_pipe or rf"\\.\pipe\ue4ss_capture_{target_pid}"
-            launched_by_us = True
-            if cfg.mute_mode == "wasapi":
+                else None
+            )
+            use_inproc_wasapi_launch = bool(
+                inproc_agent is not None
+                and hasattr(inproc_agent, "WasapiMuteWatcher")
+                and hasattr(inproc_agent, "launch_ue_game")
+                and hasattr(inproc_agent, "pipe_rpc")
+            )
+            if use_inproc_wasapi_launch:
+                # Hold ONE continuous WasapiMuteWatcher from before ResumeThread through
+                # wait_ready, settle, capture/keepalive, WM_CLOSE, and post-exit restore
+                # so no cross-process handoff gap or dropped boot COM handles can occur.
+                inproc_watcher = inproc_agent.WasapiMuteWatcher(
+                    persist_snapshot_file=True,
+                    sweep_interval_s=0.25,
+                )
+                try:
+                    l_pipe, l_pid = inproc_agent.launch_ue_game(
+                        cfg.exe,
+                        cfg.launch_args,
+                        cfg.launch_mode,
+                        wait_pipe_s=cfg.wait_pipe,
+                        steam_app_id=cfg.steam_app_id or None,
+                        no_sound=False,
+                        mute_boot=True,
+                        mute_watcher=inproc_watcher,
+                        launch_env=cfg.launch_env,
+                        launch_unset_env=cfg.launch_unset_env,
+                        launch_info=inproc_launch_info,
+                        defer_rollback_on_failure=bool(cfg.close_on_exit),
+                    )
+                except BaseException as exc:
+                    if inproc_launch_info:
+                        receipt["launch_rollback"] = dict(inproc_launch_info)
+                    if cfg.close_on_exit and inproc_launch_info.get("deferred_to_caller_close"):
+                        root_p = int(inproc_launch_info.get("root_pid") or 0)
+                        rest_p = int(inproc_launch_info.get("restore_pid") or 0)
+                        chosen_pid = root_p or rest_p
+                        if root_p and rest_p and root_p != rest_p and is_alive_fn(root_p) is False:
+                            chosen_pid = rest_p
+                        if chosen_pid > 0:
+                            target_pid = chosen_pid
+                            target_pipe = str(inproc_launch_info.get("pipe") or target_pipe or "") or None
+                            launched_by_us = True
+                            mute_needs_restore = True
+                            deferred_launch_close = True
+                            keeper = WasapiMuteKeeper(cfg.agent_path, target_pid, runner=runner, watcher=inproc_watcher)
+                            receipt["pid"] = target_pid
+                            if target_pipe:
+                                receipt["pipe"] = target_pipe
+                    if not deferred_launch_close:
+                        if inproc_watcher.is_running:
+                            try:
+                                inproc_watcher.restore_and_stop(owned_only=True)
+                            except Exception:
+                                try:
+                                    inproc_watcher.stop()
+                                except Exception:
+                                    pass
+                        if not target_pid and inproc_launch_info.get("restore_pid"):
+                            receipt["pid"] = int(inproc_launch_info["restore_pid"])
+                    if not isinstance(exc, Exception):
+                        receipt["launch_error"] = {"ok": False, "error": str(exc) or type(exc).__name__}
+                        raise
+                    receipt["commands"].append({
+                        "args": display_args(launch_args),
+                        "returncode": 1,
+                        "ok": False,
+                        "state": None,
+                        "in_process_mute_watcher": True,
+                    })
+                    receipt["launch_error"] = {"ok": False, "error": str(exc)}
+                    raise RunnerError(
+                        f"Launch failed (in-process WASAPI watcher): {exc}"
+                    ) from exc
+                target_pid = int(l_pid)
+                target_pipe = target_pipe or str(l_pipe)
+                launched_by_us = True
                 mute_needs_restore = True
+                keeper = WasapiMuteKeeper(cfg.agent_path, target_pid, runner=runner, watcher=inproc_watcher)
+                try:
+                    st = inproc_agent.pipe_rpc(target_pipe, {"op": "status"}, timeout_s=15.0)
+                except Exception as exc:
+                    receipt["commands"].append({
+                        "args": display_args(launch_args),
+                        "returncode": 1,
+                        "ok": False,
+                        "state": None,
+                        "in_process_mute_watcher": True,
+                    })
+                    receipt["launch_error"] = {"ok": False, "error": str(exc)}
+                    raise RunnerError(f"Initial status after in-process launch failed: {exc}") from exc
+                receipt["commands"].append({
+                    "args": display_args(launch_args),
+                    "returncode": 0,
+                    "ok": (st or {}).get("ok"),
+                    "state": (st or {}).get("state"),
+                    "in_process_mute_watcher": True,
+                })
+            else:
+                launch_res = call_agent(launch_args, timeout=cfg.wait_pipe + 45.0)
+                if launch_res.returncode != 0:
+                    receipt["launch_error"] = launch_res.payload or launch_res.stderr.strip()
+                    raise RunnerError(
+                        f"Launch failed (rc={launch_res.returncode}); stopping immediately without chaining follow-up RPCs"
+                    )
+                st = launch_res.payload or {}
+                target_pid = int(st.get("pid") or 0) or None
+                if not target_pid:
+                    raise RunnerError(f"Launch status did not report a valid PID: {st}")
+                target_pipe = target_pipe or rf"\\.\pipe\ue4ss_capture_{target_pid}"
+                launched_by_us = True
+                if cfg.mute_mode == "wasapi":
+                    mute_needs_restore = True
+                    # Arm event-driven WASAPI watcher immediately after launch (before wait_ready_sec / settle_sec).
+                    cand_keeper = _make_keeper(target_pid)
+                    cand_keeper.start()
+                    keeper = cand_keeper
         else:
             st_res = call_agent(build_target_globals(target_pid, target_pipe) + ["status"], timeout=20.0)
             if st_res.returncode != 0 or not st_res.payload:
@@ -1624,26 +2163,54 @@ def execute_workflow(
                     or window.get("sticky_bottom") is not True):
                 raise RunnerError(f"{phase} window query could not confirm cloak and sticky_bottom")
 
+        def _arm_attach_wasapi_mute(sample: dict) -> bool:
+            nonlocal keeper, mute_needs_restore
+            if cfg.mute_mode != "wasapi" or launched_by_us or mute_needs_restore:
+                return mute_needs_restore
+            if (
+                sample.get("pid") != target_pid
+                or sample.get("service_ok") is False
+                or sample.get("recording")
+                or sample.get("state") in ("starting", "recording", "draining")
+                or sample.get("capture_audio_active")
+            ):
+                return False
+            mute = call_agent(["--pid", str(target_pid), "mute-process", "--mode", "mute"], timeout=15.0)
+            if mute.returncode or not (mute.payload or {}).get("ok") or mute.payload.get("skipped_audio_capture_active"):
+                raise RunnerError("WASAPI mute failed or target already has an audio capture lease")
+            mute_needs_restore = True
+            if keeper is None:
+                cand_keeper = _make_keeper(target_pid)
+                cand_keeper.start()
+                keeper = cand_keeper
+            return True
+
+        # In attach mode, arm WASAPI mute as soon as identity and non-recording state are verified,
+        # covering both wait_ready_sec and settle_sec.
+        _arm_attach_wasapi_mute(st)
+
         ready_deadline = time.monotonic() + cfg.wait_ready_sec
         while not st.get("capture_ready"):
             if st.get("service_ok") is False or time.monotonic() >= ready_deadline:
                 raise RunnerError(f"Target did not become capture_ready: {_summarize_status(st)}")
             sleep_fn(.5)
             st = refresh()
+            _arm_attach_wasapi_mute(st)
         require_idle(st)
+        _arm_attach_wasapi_mute(st)
         if cfg.settle_sec:
             sleep_fn(cfg.settle_sec)
             st = refresh()
             require_idle(st)
 
         if cfg.mute_mode == "wasapi":
-            if not launched_by_us:
-                mute = call_agent(["--pid", str(target_pid), "mute-process", "--mode", "mute"], timeout=15.0)
-                if mute.returncode or not (mute.payload or {}).get("ok") or mute.payload.get("skipped_audio_capture_active"):
-                    raise RunnerError("WASAPI mute failed or target already has an audio capture lease")
-                mute_needs_restore = True
-            keeper = WasapiMuteKeeper(cfg.agent_path, target_pid, runner=runner)
-            keeper.start()
+            if not launched_by_us and not mute_needs_restore:
+                if not _arm_attach_wasapi_mute(st):
+                    raise RunnerError("WASAPI mute could not be armed safely on attached target")
+            elif keeper is None:
+                cand_keeper = _make_keeper(target_pid)
+                cand_keeper.start()
+                keeper = cand_keeper
 
         if cfg.prep_cmd:
             receipt["prep"] = run_hook_command(cfg.prep_cmd, label="prep-cmd", pid=target_pid, pipe=target_pipe)
@@ -1656,10 +2223,18 @@ def execute_workflow(
             raise RunnerError(f"Requested Level 2 engine/camera/sequencer options, but active bridge_level={bridge_level}")
         if cfg.pacing == "game_tick" and bridge_level == 0:
             receipt["warnings"].append("bridge_level=0: game_tick needs an external uecap_notify_game_tick source.")
-        for axis, expected in (("width", cfg.expect_width), ("height", cfg.expect_height)):
-            actual = int(st.get("swapchain_" + axis) or 0)
-            if expected and actual != expected:
-                raise RunnerError(f"SwapChain {axis} mismatch: got {actual}, expected {expected}")
+        caps = st.get("capabilities")
+        if cfg.monitor and cfg.monitor.lower() not in ("auto", "current"):
+            if isinstance(caps, dict) and caps.get("monitor_routing") is False:
+                raise RunnerError("Target UECapture DLL reports capabilities.monitor_routing=false; cannot satisfy --monitor")
+        if cfg.source_size and cfg.workflow in ("record", "start-wait"):
+            if isinstance(caps, dict) and caps.get("source_size") is False:
+                raise RunnerError("Target UECapture DLL reports capabilities.source_size=false; cannot satisfy --source-size")
+        else:
+            for axis, expected in (("width", cfg.expect_width), ("height", cfg.expect_height)):
+                actual = int(st.get("swapchain_" + axis) or 0)
+                if expected and actual != expected:
+                    raise RunnerError(f"SwapChain {axis} mismatch: got {actual}, expected {expected}")
 
         if cfg.audit_background:
             audit("pre")
@@ -1672,24 +2247,100 @@ def execute_workflow(
             if cfg.workflow == "launch-only":
                 exit_code = 0
             else:
-                if unmute_for_audio:
-                    # The host restores under its pause lease before the live audio precheck.
-                    keeper.stop()
-                    keeper = None
-                subcmd = "record" if cfg.workflow == "record" else "start"
-                args = target + audio_globals + build_capture_subcommand_args(cfg, subcmd)
-                if cfg.workflow == "record":
-                    result = call_agent(args, timeout=None)
-                else:
-                    result = _start_and_wait(cfg, receipt, call_agent, target, args)
+                audio_switch_pause_token = ""
+                pause_mod = (
+                    inproc_agent
+                    if inproc_agent is not None
+                    else (_load_uecap_agent_module(cfg.agent_path) if (unmute_for_audio and os.name == "nt" and runner is run_agent_cli) else None)
+                )
+                can_manage_pause = bool(
+                    unmute_for_audio
+                    and pause_mod is not None
+                    and hasattr(pause_mod, "_mute_state_lock")
+                    and hasattr(pause_mod, "_set_pause_locked")
+                    and hasattr(pause_mod, "_process_created")
+                )
+                try:
+                    if can_manage_pause:
+                        audio_switch_pause_token = uuid.uuid4().hex
+                        with pause_mod._mute_state_lock(target_pid):
+                            pause_mod._set_pause_locked(target_pid, audio_switch_pause_token, {
+                                "owner": os.getpid(),
+                                "created": pause_mod._process_created(os.getpid()),
+                            })
+                    if unmute_for_audio and keeper is not None:
+                        if keeper.supports_post_exit_restore:
+                            # Restore ALL held (including retired boot sessions) and live sessions
+                            # while COM handles are still alive, under the active pause lease.
+                            pre_audio_rest = keeper.restore_and_stop()
+                            receipt["cleanup"]["pre_audio_mute_restore"] = pre_audio_rest
+                            _record_keeper_stats(keeper)
+                            keeper = None
+                            if not pre_audio_rest.get("ok", True):
+                                raise RunnerError(
+                                    f"Failed to restore boot mute before audio capture: "
+                                    f"{pre_audio_rest.get('errors') or pre_audio_rest}"
+                                )
+                            mute_needs_restore = False
+                            audio_unmuted_pending_close_rearm = True
+                        else:
+                            # The host restores under its pause lease before the live audio precheck.
+                            keeper.stop()
+                            _record_keeper_stats(keeper)
+                            keeper = None
+                            audio_unmuted_pending_close_rearm = True
+                    subcmd = "record" if cfg.workflow == "record" else "start"
+                    args = target + audio_globals + build_capture_subcommand_args(cfg, subcmd)
+                    if cfg.workflow == "record":
+                        result = call_agent(args, timeout=None)
+                    else:
+                        result = _start_and_wait(cfg, receipt, call_agent, target, args)
+                finally:
+                    if audio_switch_pause_token and pause_mod is not None:
+                        try:
+                            with pause_mod._mute_state_lock(target_pid):
+                                pause_mod._set_pause_locked(target_pid, audio_switch_pause_token, None)
+                        except Exception:
+                            pass
                 payload = result.payload or {}
+                if (result.returncode != 0 or payload.get("ok") is not True) and _is_foreign_active_session_rejection(payload):
+                    receipt["owner_mismatch"] = True
+                    receipt["cleanup"]["foreign_session_active"] = True
+                    receipt["cleanup_ok"] = False
+                # When closing on exit after an unmuted audio capture, re-arm COM mute immediately
+                # so post-audit, post-status, and WM_CLOSE stay silent and restore post-exit.
+                if (
+                    unmute_for_audio
+                    and cfg.close_on_exit
+                    and launched_by_us
+                    and keeper is None
+                    and receipt["cleanup_ok"]
+                    and not receipt.get("owner_mismatch")
+                ):
+                    rearm = _make_keeper(target_pid)
+                    if rearm.supports_post_exit_restore:
+                        try:
+                            rearm.start()
+                            keeper = rearm
+                            mute_needs_restore = True
+                            audio_unmuted_pending_close_rearm = False
+                        except Exception as exc:
+                            receipt["cleanup"]["closing_mute_rearm_error"] = str(exc)
                 receipt["capture"] = _summarize_status(payload)
                 if result.returncode == 0 and (payload.get("ok") is not True or payload.get("state") != "completed"):
                     raise RunnerError("Missing successful completion response")
                 exit_code = result.returncode if result.returncode in (0, 2) else 1
+                dim_err: str | None = None
+                if exit_code == 0:
+                    dim_err = _verify_post_capture_dimensions(cfg, payload)
+                    if dim_err:
+                        exit_code = 2
+                        receipt["capture"]["verification_error"] = dim_err
                 receipt["capture_ok"] = exit_code == 0
                 if exit_code:
-                    if exit_code == 2 and not result.payload:
+                    if dim_err:
+                        receipt["error"] = dim_err
+                    elif exit_code == 2 and not result.payload:
                         receipt["error"] = "Agent argument parsing failed: " + result.stderr.strip()
                     else:
                         receipt["error"] = (payload.get("verification_error") or payload.get("error")
@@ -1711,36 +2362,194 @@ def execute_workflow(
     finally:
         cleanup = receipt["cleanup"]
         can_close = not receipt.get("owner_mismatch")
-        if keeper is not None:
-            try:
-                keeper.stop()
-            except RunnerError as exc:
-                cleanup["keeper_stop_error"] = str(exc)
-                receipt["cleanup_ok"] = can_close = False
-            cleanup["mute_keeper_applies"] = keeper.apply_count
-            cleanup["mute_keeper_paused"] = keeper.paused_count
-            if keeper.last_error:
-                cleanup["mute_keeper_last_error"] = keeper.last_error
+        want_close = bool(cfg.close_on_exit and launched_by_us and target_pid)
+        if (
+            audio_unmuted_pending_close_rearm
+            and unmute_for_audio
+            and want_close
+            and can_close
+            and keeper is None
+            and not cfg.keep_mute_on_exit
+        ):
+            # Audio capture failed or exited before normal post-capture re-arm; re-arm closing mute
+            # protection before WM_CLOSE (as long as ownership is intact and no active recording failed to stop).
+            rearm_failed = False
+            if receipt["cleanup_ok"]:
+                try:
+                    cand_rearm = _make_keeper(target_pid)
+                    if cand_rearm.supports_post_exit_restore:
+                        cand_rearm.start()
+                        keeper = cand_rearm
+                        mute_needs_restore = True
+                        audio_unmuted_pending_close_rearm = False
+                        cleanup.pop("closing_mute_rearm_error", None)
+                    else:
+                        cleanup["closing_mute_rearm_error"] = "post-exit COM watcher unavailable for closing re-arm"
+                        rearm_failed = True
+                except Exception as exc:
+                    cleanup["closing_mute_rearm_error"] = str(exc)
+                    rearm_failed = True
+            else:
+                cleanup.setdefault(
+                    "closing_mute_rearm_error",
+                    "skipped closing mute re-arm after emergency_stop or pre-ack cleanup failure",
+                )
+                rearm_failed = True
+            if rearm_failed:
+                cleanup["mute_restore_mode"] = "closing_rearm_failed"
+                receipt["cleanup_ok"] = False
+        want_restore = bool(mute_needs_restore and target_pid and not cfg.keep_mute_on_exit)
+        mute_handled = False
+        close_handled = False
+        prior_live_com_restore_failed = False
 
-        if mute_needs_restore and not cfg.keep_mute_on_exit and not can_close:
-            cleanup["mute_restore_error"] = "Restore skipped after loss of target ownership or keeper stop failure"
-            receipt["cleanup_ok"] = False
-        if mute_needs_restore and target_pid and not cfg.keep_mute_on_exit and can_close:
+        def _restore_mute_via_cli(*, require_nonzero_restored: bool = False) -> bool:
             for attempt in range(3):
                 cleanup["mute_restore_attempts"] = attempt + 1
                 try:
                     rm = call_agent(["--pid", str(target_pid), "mute-process", "--mode", "restore"], timeout=15.0)
                     cleanup["mute_restore_rc"] = rm.returncode
-                    if rm.returncode == 0 and (rm.payload or {}).get("ok") is True:
+                    payload = rm.payload or {}
+                    unrestored = payload.get("unrestored_sessions") or []
+                    if rm.returncode == 0 and payload.get("ok") is True and not unrestored:
+                        if require_nonzero_restored:
+                            restored_n = int(payload.get("restored") or 0) + int(payload.get("preserved_muted") or 0)
+                            if restored_n <= 0:
+                                cleanup["mute_restore_error"] = (
+                                    f"{cleanup.get('mute_restore_com_error') or 'live COM mute restore failed'}; "
+                                    "CLI fallback restored 0 session(s)"
+                                )
+                                return False
                         cleanup.pop("mute_restore_error", None)
-                        break
-                    cleanup["mute_restore_error"] = (rm.payload or {}).get("error") or rm.stderr.strip() or "restore failed"
+                        return True
+                    cleanup["mute_restore_error"] = (
+                        payload.get("error") or rm.stderr.strip() or "restore failed"
+                    )
                 except Exception as exc:
                     cleanup["mute_restore_error"] = str(exc)
                 if attempt < 2:
                     sleep_fn(.25)
+            return False
+
+        def _recover_deferred_hidden_window() -> None:
+            if not (deferred_launch_close and cfg.launch_mode == "background" and target_pid):
+                return
+            rec_pid = int(inproc_launch_info.get("restore_pid") or target_pid)
+            cleanup["recovery_pid"] = rec_pid
+            cleanup["recovery_window_restore_cmd"] = (
+                f"python -X utf8 host/uecap_agent.py --pid {rec_pid} window-ctl --mode restore"
+            )
+            rec_pipe = inproc_launch_info.get("pipe") or target_pipe
+            if inproc_agent is not None and rec_pipe:
+                try:
+                    cleanup["deferred_close_window_restore"] = inproc_agent.pipe_rpc(
+                        rec_pipe, {"op": "window_ctl", "mode": "restore"}, timeout_s=2.0
+                    )
+                except Exception as w_exc:
+                    cleanup["deferred_close_window_restore_error"] = str(w_exc)
+
+        # Preferred shutdown path: hold COM audio session handles across WM_CLOSE so tracked
+        # render sessions stay muted until exit, then restore Windows Volume Mixer post-exit.
+        if want_close and want_restore and can_close:
+            if keeper is None and target_pid:
+                cand_close_keeper = _make_keeper(target_pid)
+                if cand_close_keeper.supports_post_exit_restore:
+                    try:
+                        cand_close_keeper.start()
+                        keeper = cand_close_keeper
+                    except Exception as exc:
+                        cleanup["closing_mute_rearm_error"] = str(exc)
+            use_post_exit = bool(keeper is not None and keeper.supports_post_exit_restore)
+            if use_post_exit and keeper is not None:
+                try:
+                    prep_res = keeper.prepare_for_close()
+                    cleanup["mute_prepare_for_close"] = prep_res
+                    if prep_res.get("ok") is not True:
+                        cleanup["mute_prepare_for_close_error"] = str(
+                            prep_res.get("errors") or "prepare_for_close returned ok=False"
+                        )
+                        use_post_exit = False
+                except Exception as exc:
+                    cleanup["mute_prepare_for_close_error"] = str(exc)
+                    use_post_exit = False
+            if use_post_exit and keeper is not None:
+                close_confirmed_ok = False
+                try:
+                    try:
+                        cleanup["close"] = close_fn(
+                            target_pid,
+                            timeout_s=cfg.close_timeout,
+                            force_kill_on_timeout=cfg.force_kill_on_timeout,
+                        )
+                    except Exception as exc:
+                        cleanup["close"] = {"ok": False, "error": str(exc)}
+                    close_confirmed_ok = bool(cleanup["close"].get("ok"))
+                    if not close_confirmed_ok:
+                        receipt["cleanup_ok"] = False
+                finally:
+                    cleanup["mute_restore_mode"] = (
+                        "post_exit_held_com" if close_confirmed_ok else "close_failed_rollback_held_com"
+                    )
+                    try:
+                        rest_stats = keeper.restore_and_stop()
+                        cleanup["mute_restore_stats"] = rest_stats
+                        cleanup["mute_restore_rc"] = 0
+                        if not rest_stats.get("ok", True):
+                            cleanup["mute_restore_error"] = str(
+                                rest_stats.get("errors") or "held-COM mute restore incomplete"
+                            )
+                            receipt["cleanup_ok"] = False
+                    except Exception as exc:
+                        cleanup["mute_restore_error"] = str(exc)
+                        receipt["cleanup_ok"] = False
+                    _record_keeper_stats(keeper)
+                    keeper = None
+                    if not close_confirmed_ok:
+                        _recover_deferred_hidden_window()
+                mute_handled = True
+                close_handled = True
+
+        if keeper is not None:
+            if (not mute_handled) and want_restore and can_close and keeper.supports_post_exit_restore and (not want_close):
+                cleanup["mute_restore_mode"] = "live_held_com"
+                try:
+                    rest_stats = keeper.restore_and_stop()
+                    cleanup["mute_restore_stats"] = rest_stats
+                    cleanup["mute_restore_rc"] = 0
+                    if rest_stats.get("ok", True):
+                        mute_handled = True
+                    else:
+                        prior_live_com_restore_failed = True
+                        cleanup["mute_restore_error"] = str(
+                            rest_stats.get("errors") or "live COM mute restore incomplete"
+                        )
+                        cleanup["mute_restore_com_error"] = cleanup["mute_restore_error"]
+                except Exception as exc:
+                    prior_live_com_restore_failed = True
+                    cleanup["mute_restore_error"] = str(exc)
+                    cleanup["mute_restore_com_error"] = str(exc)
+                _record_keeper_stats(keeper)
+                keeper = None
             else:
-                receipt["cleanup_ok"] = can_close = False
+                try:
+                    keeper.stop()
+                except RunnerError as exc:
+                    cleanup["keeper_stop_error"] = str(exc)
+                    receipt["cleanup_ok"] = can_close = False
+                _record_keeper_stats(keeper)
+                keeper = None
+
+        if not mute_handled:
+            if mute_needs_restore and not cfg.keep_mute_on_exit and not can_close:
+                cleanup["mute_restore_error"] = "Restore skipped after loss of target ownership or keeper stop failure"
+                receipt["cleanup_ok"] = False
+            if want_restore and can_close:
+                cleanup["mute_restore_mode"] = "pre_close_cli_fallback" if want_close else "live_cli"
+                if want_close:
+                    cleanup["mute_degraded_pre_close_fallback"] = True
+                if not _restore_mute_via_cli(require_nonzero_restored=prior_live_com_restore_failed):
+                    receipt["cleanup_ok"] = can_close = False
+
         if managed and cfg.restore_window_on_exit and not receipt.get("owner_mismatch"):
             try:
                 rw = call_agent(target + ["window-ctl", "--mode", "restore"], timeout=20.0)
@@ -1750,17 +2559,22 @@ def execute_workflow(
             except Exception as exc:
                 cleanup["window_restore_error"] = str(exc)
                 receipt["cleanup_ok"] = False
-        if cfg.close_on_exit and launched_by_us and target_pid:
+
+        if want_close and not close_handled:
             if can_close:
                 try:
-                    cleanup["close"] = close_fn(target_pid, timeout_s=cfg.close_timeout,
-                                                force_kill_on_timeout=cfg.force_kill_on_timeout)
+                    cleanup["close"] = close_fn(
+                        target_pid,
+                        timeout_s=cfg.close_timeout,
+                        force_kill_on_timeout=cfg.force_kill_on_timeout,
+                    )
                 except Exception as exc:
                     cleanup["close"] = {"ok": False, "error": str(exc)}
             else:
                 cleanup["close"] = {"ok": False, "error": "close_skipped_after_owner_or_mute_failure"}
             if not cleanup["close"].get("ok"):
                 receipt["cleanup_ok"] = False
+                _recover_deferred_hidden_window()
 
     if not receipt["cleanup_ok"]:
         receipt.setdefault("error", "Cleanup failed. See cleanup for details.")
@@ -1839,6 +2653,22 @@ def build_parser() -> argparse.ArgumentParser:
     vid.add_argument("--no-zero-copy", action="store_true")
     vid.add_argument("--split-strips", type=int, choices=[0, 2, 3, 4], default=None)
     vid.add_argument("--downscale", type=int, choices=[1, 2], default=None)
+    vid.add_argument(
+        "--source-size",
+        default=None,
+        help="Require actual SwapChain capture source size WxH (e.g. 3840x2160 or 5120x2880); fails closed on mismatch",
+    )
+    vid.add_argument(
+        "--monitor",
+        default=None,
+        help=r"Display routing target: auto | current | <monitor_id> | \\.\DISPLAYx",
+    )
+    vid.add_argument(
+        "--engine-ack-timeout-ms",
+        type=int,
+        default=None,
+        help="GameThread / source_size handshake timeout in ms (100..60000; default 5000, or 15000 with --source-size)",
+    )
     vid.add_argument("--low-vram", action="store_true")
     vid.add_argument("--no-10bit", action="store_true")
     vid.add_argument("--preserve-hdr10", action="store_true")
@@ -1882,7 +2712,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--mute-mode",
         choices=["none", "wasapi", "nosound"],
         default="none",
-        help="Strictly opt-in muting (wasapi polls lazy sessions and restores before exit; nosound passes -nosound)",
+        help=(
+            "Strictly opt-in muting (wasapi uses event-driven CoreAudio watcher and restores post-exit "
+            "on --close-on-exit, with CLI fallback; nosound passes -nosound)"
+        ),
     )
     aud.add_argument(
         "--keep-mute-on-exit",
@@ -1892,8 +2725,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     ops = ap.add_argument_group("Guardrails, Hooks & Lifecycle")
     ops.add_argument("--audit-background", action="store_true", help="Verify DWM-cloaked background isolation before/after capture")
-    ops.add_argument("--expect-width", type=int, default=None, help="Assert SwapChain width before recording")
-    ops.add_argument("--expect-height", type=int, default=None, help="Assert SwapChain height before recording")
+    ops.add_argument("--expect-width", type=int, default=None, help="Assert SwapChain width before recording (or final output width when --source-size is set)")
+    ops.add_argument("--expect-height", type=int, default=None, help="Assert SwapChain height before recording (or final output height when --source-size is set)")
     ops.add_argument("--prep-cmd", default="", help="Optional command executed after capture_ready (supports {pid} and {pipe})")
     ops.add_argument("--trigger-cmd", default="", help="Optional command executed right after start in start-wait mode")
     ops.add_argument("--start-timeout", type=float, default=None)

@@ -708,8 +708,8 @@ class HostLayer1Tests(unittest.TestCase):
                 with self.assertRaises(host.CaptureError):
                     host.launch_ue_game(str(dummy_exe), "", "background", wait_pipe_s=1.0)
 
-    def test_round3_host_audit_regressions(self):
-        # P1 #6: Non-silent mute restore failures & snapshot preservation across `record`, `mute-process`, `launch_ue_game`
+    def test_mute_restore_pid_binding_and_launch_zorder_regressions(self):
+        # Non-silent mute restore failures and snapshot preservation across `record`, `mute-process`, `launch_ue_game`
         with tempfile.TemporaryDirectory() as td:
             out_mp4 = Path(td) / "rec.mp4"
             out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
@@ -782,7 +782,7 @@ class HostLayer1Tests(unittest.TestCase):
             finally:
                 snap_lb.unlink(missing_ok=True)
 
-        # P1 #7: --pid A --pipe B binding, fail-closed cmdline read, & cross-process ancestor handling
+        # Explicit --pid / --pipe binding, fail-closed cmdline read, and cross-process ancestor handling
         with tempfile.TemporaryDirectory() as td:
             wav_p = str(Path(td) / "a.wav")
             seen_audio_pipes: list[str] = []
@@ -850,7 +850,7 @@ class HostLayer1Tests(unittest.TestCase):
             )
             self.assertTrue(ok_cross["ok"] and len(ok_cross["unverified_cross_process_sessions"]) == 1)
 
-        # P1 #8: Candidate #1 status timeout skips to #2, and Z-order/focus check rejects zero-pushed/unverified background launches
+        # Candidate status timeout skips to next candidate, and Z-order/focus check rejects unverified background launches
         with tempfile.TemporaryDirectory() as td:
             dummy_exe = Path(td) / "MultiCandGame.exe"
             dummy_exe.write_bytes(b"MZ")
@@ -909,7 +909,7 @@ class HostLayer1Tests(unittest.TestCase):
                 self.assertIn(302, desktop.setfg_calls)
                 desktop.fg_hwnd = 302
 
-            # P1 #8 Round 4/5:
+            # Cross-thread window_ctl Z-order reporting and hidden-window fail-closed checks:
             # 1) Cross-thread pipe `window_ctl` truthfully reports `zorder_applied=False`, and host `pushed_sync > 0` MUST SUCCEED!
             def cross_thread_zorder_rpc(pipe, payload, timeout_s=None):
                 op = payload.get("op")
@@ -949,7 +949,7 @@ class HostLayer1Tests(unittest.TestCase):
                 with self.assertRaises(host.CaptureError):
                     host.launch_ue_game(str(dummy_exe), "", "background", wait_pipe_s=0.35)
 
-            # P1 #6 Round 4/5:
+            # Rejected retries and consecutive mute-boot baseline preservation:
             # 1) Rejected retry while an active recording holds `--mute-boot` MUST NOT unmute or delete snapshot (both direct active status AND race)!
             # 2) Consecutive `--mute-boot start` runs after completion MUST preserve first-run GetMute()=False snapshot!
             be_repeat = _FakeWasapiBackend([
@@ -1010,7 +1010,7 @@ class HostLayer1Tests(unittest.TestCase):
                     self.assertTrue(be_repeat.sessions[0]["muted"], "Race retry rejected by start MUST NOT unmute active session!")
                     self.assertTrue(rep_snap.exists(), "Race retry rejected by start MUST NOT delete active snapshot!")
 
-                    # P1 #6 Round 5: `--mute-until-record --capture-audio start` race against active session B!
+                    # `--mute-until-record --capture-audio start` race against active non-audio session B:
                     # Even if initial status appeared completed before Process B won the race, rejected retry A MUST re-mute B & preserve snapshot!
                     def mute_until_race_rpc(_pipe, payload, timeout_s=None):
                         op = payload.get("op")
@@ -1032,7 +1032,7 @@ class HostLayer1Tests(unittest.TestCase):
                     self.assertTrue(rep_snap.exists(), "Rejected `--mute-until-record` race against muted B MUST preserve snapshot on disk!")
                     self.assertFalse(host._load_mute_snapshot_file(4330)[("render0", "rep1", 4330)])
 
-                    # P1 #6 Round 6: `--mute-until-record` race against an ACTIVE AUDIO-CAPTURING session B2!
+                    # `--mute-until-record` race against an active audio-capturing session B2:
                     # When B2 won with `capture_audio=True` (unmuted), rejected retry A MUST NOT mute B2's live audio!
                     b2_calls = [0]
 
@@ -1078,7 +1078,7 @@ class HostLayer1Tests(unittest.TestCase):
                             f"Stale snapshot after {cmd_args} unmuted for active audio B2 should be cleared!",
                         )
 
-                    # P1 #6 Round 7: Pipe-busy (`wait` holding pipe causing `status`/`audio_status` timeouts after `start` rejection!)
+                    # Pipe-busy (`wait` holding pipe causing `status`/`audio_status` timeouts after `start` rejection):
                     # 1) Older/minimal rejection (no `capture_audio_active` flag) + timeout on cleanup probes -> MUST NOT blindly SetMute(True)!
                     # 2) Real DLL rejection carrying `"capture_audio_active": False` + timeout on cleanup probes -> STILL re-mutes B1 safely!
                     busy_calls = [0]
@@ -1305,7 +1305,7 @@ class HostLayer1Tests(unittest.TestCase):
         self.assertEqual(cli_t3_mux.returncode, 1)
         self.assertIn("refused_mux_of_unverified_audio_tier", cli_t3_mux.stderr.lower())
 
-        # R2 P1 #6: `--audio-codec copy` must fail closed before touching pipe
+        # `--audio-codec copy` must fail closed before touching pipe
         cli_copy_codec = subprocess.run(
             [
                 sys.executable, str(REPO_ROOT / "host" / "uecap_agent.py"),
@@ -1316,8 +1316,8 @@ class HostLayer1Tests(unittest.TestCase):
         self.assertEqual(cli_copy_codec.returncode, 1)
         self.assertIn("unsupported_audio_codec_copy_requires_explicit_encode_codec", cli_copy_codec.stderr.lower())
 
-    def test_d04_slow_start_timeout_reconciles_orphan_without_stopping_foreign_session(self):
-        """D-04 regression: slow cold-start RPC > timeout stops ONLY our own orphan session and leaves foreign sessions intact."""
+    def test_slow_start_timeout_reconciles_orphan_without_stopping_foreign_session(self):
+        """Regression: slow cold-start RPC > timeout stops ONLY our own orphan session and leaves foreign sessions intact."""
         # 1. Default cold-start budgets & invalid `--start-timeout` validation
         self.assertGreaterEqual(host._default_rpc_timeout_s({"op": "start"}), 60.0)
         self.assertGreaterEqual(host._default_rpc_timeout_s({"op": "start", "engine_ack_timeout_ms": 30000}), 75.0)
@@ -1325,11 +1325,11 @@ class HostLayer1Tests(unittest.TestCase):
         self.assertGreaterEqual(host._default_start_reconcile_timeout_s({"op": "start", "engine_ack_timeout_ms": 30000}), 75.0)
         self.assertEqual(host._default_rpc_timeout_s({"op": "audio_start"}), 30.0)
         with tempfile.TemporaryDirectory() as td:
-            out_mp4 = str(Path(td) / "d04_test.mp4")
+            out_mp4 = str(Path(td) / "slow_start_test.mp4")
             err_bad_t = mock.MagicMock()
             with mock.patch("sys.stderr", err_bad_t):
                 self.assertEqual(
-                    host.main(["--pipe", rf"\\.\pipe\uecap_d04_bad_{uuid.uuid4().hex}", "start", "-o", out_mp4, "--start-timeout", "0"]),
+                    host.main(["--pipe", rf"\\.\pipe\uecap_slow_start_bad_{uuid.uuid4().hex}", "start", "-o", out_mp4, "--start-timeout", "0"]),
                     1,
                 )
 
@@ -1337,7 +1337,7 @@ class HostLayer1Tests(unittest.TestCase):
                 """Single-instance Win32 Named Pipe server faithfully mirroring C++ PipeServerThreadProc."""
 
                 def __init__(self) -> None:
-                    self.pipe_name = rf"\\.\pipe\uecap_d04_{uuid.uuid4().hex}"
+                    self.pipe_name = rf"\\.\pipe\uecap_slow_start_{uuid.uuid4().hex}"
                     self.stop_evt = threading.Event()
                     self.ready_evt = threading.Event()
                     self.lock = threading.Lock()
@@ -1362,7 +1362,7 @@ class HostLayer1Tests(unittest.TestCase):
                 def close(self) -> None:
                     self.stop_evt.set()
                     try:
-                        host.pipe_rpc(self.pipe_name, {"op": "_quit_d04_test"}, timeout_s=0.5)
+                        host.pipe_rpc(self.pipe_name, {"op": "_quit_slow_start_test"}, timeout_s=0.5)
                     except Exception:
                         pass
                     self.thread.join(timeout=3.0)
@@ -1371,7 +1371,7 @@ class HostLayer1Tests(unittest.TestCase):
                     op = req.get("op")
                     with self.lock:
                         self.rpcs.append(dict(req))
-                    if op == "_quit_d04_test":
+                    if op == "_quit_slow_start_test":
                         self.stop_evt.set()
                         return {"ok": True}
                     if op == "start":
@@ -1596,6 +1596,10 @@ class HostLayer1Tests(unittest.TestCase):
                     ])
                 self.assertEqual(rc_b, 1, err_b.getvalue())
                 self.assertIn("belongs to another request; left untouched", err_b.getvalue())
+                err_b_json = json.loads(err_b.getvalue())
+                self.assertTrue(err_b_json.get("owner_mismatch"), err_b_json)
+                self.assertTrue(err_b_json.get("foreign_active"), err_b_json)
+                self.assertEqual(err_b_json.get("session_id"), 77, err_b_json)
                 self.assertEqual(len(srv.stop_rpcs), 0, f"Timed-out start illegally stopped foreign session: {srv.stop_rpcs}")
                 self.assertTrue(srv.recording and srv.session_id == 77 and srv.request_id == "foreign_req_77")
                 self.assertFalse(be_foreign.sessions[0]["muted"])
@@ -1699,7 +1703,7 @@ class HostLayer1Tests(unittest.TestCase):
                 finally:
                     snap_path.unlink(missing_ok=True)
 
-                # Scenario D2: `starting` GameThread ACK deadline timeout MUST stop our own session!
+                # Scenario: `starting` GameThread ACK deadline timeout must stop our own session.
                 srv.rpcs.clear()
                 srv.stop_rpcs.clear()
                 srv.recording = False
@@ -1738,7 +1742,7 @@ class HostLayer1Tests(unittest.TestCase):
                 self.assertEqual(srv.stop_rpcs[0].get("expected_request_id"), start_d2_req["request_id"])
                 self.assertEqual(srv.stop_rpcs[0].get("expected_session_id"), 21)
 
-                # Scenario D3: `record` `wait` loop exception MUST stop our own active session!
+                # Scenario: `record` `wait` loop exception must stop our own active session.
                 srv.rpcs.clear()
                 srv.stop_rpcs.clear()
                 srv.recording = False
@@ -3753,8 +3757,8 @@ class LaunchEnvTests(unittest.TestCase):
             finally:
                 tree.close()
 
-    def test_r5_cli_contracts_and_keep_boot_mute(self):
-        # F5-13: reject explicit --pacing realtime + --audio-mode deterministic at preflight.
+    def test_cli_contracts_and_keep_boot_mute(self):
+        # Reject explicit --pacing realtime + --audio-mode deterministic at preflight.
         with self.assertRaisesRegex(host.CaptureError, "unsupported_audio_pacing_combination"):
             host.validate_audio_capture_preconditions(
                 capture_audio=True,
@@ -3762,9 +3766,9 @@ class LaunchEnvTests(unittest.TestCase):
                 pacing="realtime",
                 check_live_sessions=False,
             )
-        # F5-9: host_deadline_reached fails verification unless a legitimate auto-stop completed.
+        # host_deadline_reached fails verification unless a legitimate auto-stop completed.
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
-            out_mp4 = Path(td) / "r5_clip.mp4"
+            out_mp4 = Path(td) / "deadline_clip.mp4"
             out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
             st_trunc = {
                 "ok": True, "recording": False, "state": "completed", "session_id": 7,
@@ -3779,8 +3783,8 @@ class LaunchEnvTests(unittest.TestCase):
             ok_c, err_c = host._verify_completed_session(st_trunc, 7, str(out_mp4))
             self.assertTrue(ok_c, err_c)
 
-            # F5-14: mux branch validates sidecar existence and session_id/backend/ok match.
-            sc_path = Path(td) / "r5_clip.mp4.audio.json"
+            # Mux branch validates sidecar existence and session_id/backend/ok match.
+            sc_path = Path(td) / "deadline_clip.mp4.audio.json"
             st_mux = {
                 "session_id": 11, "session_audio": True, "pacing_mode": "game_tick",
                 "audio_delivery": "mux", "audio_codec": "aac",
@@ -3795,7 +3799,7 @@ class LaunchEnvTests(unittest.TestCase):
                 sc_path.write_text(json.dumps({"ok": True, "session_id": 11, "backend": "virtual_wasapi"}), encoding="utf-8")
                 self.assertTrue(host._verify_session_audio_deliverables(st_mux, str(out_mp4))[0])
 
-            # F5-10: starting -> draining transition during GT ACK poll proceeds to wait without abort.
+            # starting -> draining transition during GT ACK poll proceeds to wait without abort.
             calls = []
             def fake_rpc(_pipe, payload, **_kw):
                 calls.append(payload.get("op"))
@@ -3826,7 +3830,7 @@ class LaunchEnvTests(unittest.TestCase):
             self.assertIn("wait", calls)
             self.assertNotIn("stop", calls)
 
-        # U3: --keep-boot-mute requires --mute-boot, conflicts with --mute-until-record, and persists snapshot on status.
+        # --keep-boot-mute requires --mute-boot, conflicts with --mute-until-record, and persists snapshot on status.
         with mock.patch("sys.stderr", new_callable=io.StringIO):
             self.assertNotEqual(host.main(["--keep-boot-mute", "status"]), 0)
             self.assertNotEqual(host.main(["--mute-boot", "--keep-boot-mute", "--mute-until-record", "status"]), 0)
@@ -3845,7 +3849,7 @@ class LaunchEnvTests(unittest.TestCase):
             rmute.assert_not_called()
             self.assertTrue(snap_file.is_file())
 
-    def test_r6_start_drain_ack_and_window_sample(self):
+    def test_start_drain_ack_and_window_sample(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
             for phase in ("ack", "window", "push"):
                 for result in ("completed", "failed", "idle", "ok_false", "wrong_id", "wrong_request",
@@ -3916,7 +3920,7 @@ class LaunchEnvTests(unittest.TestCase):
                             self.assertFalse(host._mute_state_file(4457).exists())
                             self.assertLess(events.index("stop"), events.index("restore"))
 
-    def test_r6_drain_deadline_and_failed_ack_before_unmute(self):
+    def test_drain_deadline_and_failed_ack_before_unmute(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
             with mock.patch.object(host.time, "monotonic", side_effect=[0, 31]), \
                  mock.patch.object(host.time, "sleep"), mock.patch.object(host, "pipe_rpc") as rpc:
@@ -3947,7 +3951,7 @@ class LaunchEnvTests(unittest.TestCase):
                 self.assertIn("engine_ack_timeout", err)
                 self.assertEqual(events[-2:], ["stop", "restore"])
 
-    def test_r6_video_only_and_sidecar_identity(self):
+    def test_video_only_and_sidecar_identity(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(host, "_file_has_audio_stream") as probe:
             video = str(Path(td) / "clip.mp4")
             path = Path(video + ".audio.json")
@@ -3981,7 +3985,7 @@ class LaunchEnvTests(unittest.TestCase):
                 path.write_text(json.dumps(valid), encoding="utf-8")
                 self.assertTrue(host._verify_session_audio_deliverables(st, video)[0])
 
-    def test_r6_keep_boot_mute_dispatch_and_rpc_contract(self):
+    def test_keep_boot_mute_dispatch_and_rpc_contract(self):
         keep = ["--mute-boot", "--keep-boot-mute"]
         with mock.patch.object(host, "run_doctor") as doctor, mock.patch.object(host, "resolve_pipe") as resolve, \
              mock.patch.object(host, "query_process_audio_mute") as query:
@@ -4012,7 +4016,7 @@ class LaunchEnvTests(unittest.TestCase):
                     restore.assert_called_once_with({("dev", "boot", 4458): False}, root_pid=4458)
                     self.assertFalse(host._mute_state_file(4458).exists())
 
-    def test_r6_idle_failure_preserves_prior_mute(self):
+    def test_idle_failure_preserves_prior_mute(self):
         pid = 4459
         old, late = ("dev", "old", pid), ("dev", "late", pid)
         backend = _FakeWasapiBackend([
@@ -4045,7 +4049,7 @@ class LaunchEnvTests(unittest.TestCase):
                 self.assertEqual(rc, 0, err)
                 self.assertEqual(host._load_mute_snapshot_file(pid), {old: False, late: False})
 
-    def test_r6_mute_state_cross_process_merge_and_atomic_replace(self):
+    def test_mute_state_cross_process_merge_and_atomic_replace(self):
         pid = os.getpid()
         old, late = ("dev", "old", pid), ("dev", "late", pid)
         child = textwrap.dedent("""
@@ -4078,7 +4082,7 @@ class LaunchEnvTests(unittest.TestCase):
                 host._forget_restored_mute_locked(pid, {old: False})
             self.assertEqual(host._load_mute_snapshot_file(pid), {late: False})
 
-    def test_r6_mute_process_and_terminal_restore(self):
+    def test_mute_process_and_terminal_restore(self):
         pid = 4460
         prefix = ["--pid", str(pid)]
         backend = _FakeWasapiBackend([
@@ -4100,7 +4104,7 @@ class LaunchEnvTests(unittest.TestCase):
                 self.assertFalse(host._mute_state_file(pid).exists())
 
 
-    def test_r7_guarded_stop_never_restores_foreign_session(self):
+    def test_guarded_stop_never_restores_foreign_session(self):
         with mock.patch.object(host, "pipe_rpc", return_value=dict(
             ok=False, owner_mismatch=True, session_id=8, request_id="new", state="completed"
         )) as rpc, mock.patch.object(host, "_finish_window_restore") as restore:
@@ -4112,7 +4116,7 @@ class LaunchEnvTests(unittest.TestCase):
                                                          expected_session_id=7, expected_request_id="original"))
             restore.assert_not_called()
 
-    def test_r7_late_mute_baseline_and_newer_claim(self):
+    def test_late_mute_baseline_and_newer_claim(self):
         pid = os.getpid()
         key = ("dev", "late", pid)
         backend = _FakeWasapiBackend([dict(device_id=key[0], session_instance_id=key[1], pid=pid, muted=False)])
@@ -4142,7 +4146,7 @@ class LaunchEnvTests(unittest.TestCase):
                     host._restore_saved_mute(pid)
                     self.assertFalse(backend.sessions[0]["muted"])
 
-    def test_r7_pause_before_precheck_and_through_split_capture(self):
+    def test_pause_before_precheck_and_through_split_capture(self):
         pid = os.getpid()
         backend = _FakeWasapiBackend([dict(device_id="dev", session_instance_id="late", pid=pid, muted=False)])
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}), \
@@ -4180,7 +4184,7 @@ class LaunchEnvTests(unittest.TestCase):
                 self.assertTrue(host._change_saved_mute(pid, True))
                 self.assertFalse(host._pause_file(pid).exists())
 
-    def test_r7_wait_retires_only_its_own_pause(self):
+    def test_wait_retires_only_its_own_pause(self):
         pid = os.getpid()
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
             with host._mute_state_lock(pid):
@@ -4195,7 +4199,7 @@ class LaunchEnvTests(unittest.TestCase):
             host._retire_audio_pause(pid, dict(terminal, session_id=8, request_id="8"))
             self.assertFalse(host._pause_file(pid).exists())
 
-    def test_r7_explicit_mix_verifies_master_and_tracks(self):
+    def test_explicit_mix_verifies_master_and_tracks(self):
         with tempfile.TemporaryDirectory() as td:
             master = Path(td) / "master.wav"
             paths = [Path(td) / f"part{i}.wav" for i in range(2)]
@@ -4212,6 +4216,1125 @@ class LaunchEnvTests(unittest.TestCase):
                     self.assertTrue(host._verify_session_audio_deliverables(st, "clip.mp4")[0])
                     self.assertEqual(probe.call_count, 4)
                     master.unlink()
+
+    @unittest.skipUnless(os.name == "nt", "Windows CoreAudio test")
+    def test_wasapi_mute_watcher_launch_wiring_and_com_lifecycle(self):
+        """Verify launch_ue_game arms mute_watcher before spawn, rebinds child PID, and restores on failed/exited boot."""
+        events: list[str] = []
+
+        class _FakeWatcher:
+            def __init__(self) -> None:
+                self.is_running = False
+                self.last_error = ""
+                self.snap: dict = {}
+                self.versions: dict = {}
+
+            def bind_external_snapshot(self, snap, versions=None) -> None:
+                self.snap = snap
+                if versions is not None:
+                    self.versions = versions
+                events.append("bind")
+
+            def start(self) -> None:
+                self.is_running = True
+                events.append("start")
+
+            def set_target_pids(self, pids, *, root_pid=None, snapshot_pid=None, sweep=False) -> None:
+                events.append(f"set_pids:{sorted(pids)}:{root_pid}:{snapshot_pid}:{sweep}")
+
+            def sync_sweep(self) -> dict:
+                events.append("sync_sweep")
+                return {"ok": True}
+
+            def rebind_snapshot_pid(self, new_pid, *, root_pid=None, target_pids=None) -> None:
+                events.append(f"rebind:{new_pid}:{root_pid}")
+
+            def stop(self) -> None:
+                self.is_running = False
+                events.append("stop")
+
+            def restore_and_stop(self, *, owned_only=False, clear_snapshot_file=True) -> dict:
+                self.is_running = False
+                events.append(f"restore_and_stop:owned={owned_only}")
+                return {"ok": True}
+
+        # Case 1: Caller-owned watcher stays running on success and rebinds launcher PID -> child pipe PID.
+        w1 = _FakeWatcher()
+        fake_tree = mock.Mock(spec=host._LaunchTree)
+        fake_tree.pid = 8100
+        fake_tree.caller_pids = set()
+        fake_tree.all_exited = False
+        fake_tree.poll.return_value = None
+        fake_tree.refresh.return_value = [8100, 8101]
+        with mock.patch.object(host, "_spawn_launch_process", side_effect=lambda *a, **k: (events.append("spawn") or fake_tree)), \
+             mock.patch.object(host, "_pipe_availability", side_effect=lambda p: "ready" if p.endswith("_8101") else "missing"), \
+             mock.patch.object(host, "pipe_rpc", return_value={"pid": 8101, "hooks_installed": True, "swapchain_width": 1280, "swapchain_height": 720}):
+            pipe, cpid = host.launch_ue_game(
+                sys.executable, "", "foreground", wait_pipe_s=2.0,
+                mute_boot=True, mute_snapshot={}, mute_watcher=w1,
+            )
+        self.assertEqual(cpid, 8101)
+        self.assertTrue(w1.is_running, "caller-owned watcher must remain armed after launch succeeds")
+        self.assertLess(events.index("start"), events.index("spawn"))
+        self.assertIn("rebind:8101:8101", events)
+        self.assertNotIn("stop", events)
+
+        # Case 2: Failed boot where root exited early STILL invokes restore_and_stop(owned_only=True) on watcher!
+        events.clear()
+        w2 = _FakeWatcher()
+        exited_tree = mock.Mock(spec=host._LaunchTree)
+        exited_tree.pid = 8200
+        exited_tree.caller_pids = set()
+        exited_tree.all_exited = True
+        exited_tree.poll.return_value = 7
+        exited_tree.refresh.return_value = []
+        with mock.patch.object(host, "_LAUNCH_EXIT_GRACE_S", 0.0), \
+             mock.patch.object(host, "_spawn_launch_process", side_effect=lambda *a, **k: (events.append("spawn") or exited_tree)):
+            with self.assertRaisesRegex(host.CaptureError, "exited with code 7"):
+                host.launch_ue_game(
+                    sys.executable, "", "foreground", wait_pipe_s=2.0,
+                    mute_boot=True, mute_snapshot={}, mute_watcher=w2,
+                )
+        self.assertFalse(w2.is_running)
+        self.assertIn("restore_and_stop:owned=True", events)
+
+        # Case 3: Real COM WasapiMuteWatcher start/prepare_for_close/restore_and_stop on non-existent PID (zero audio side effects).
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            real_w = host.WasapiMuteWatcher(root_pid=999999, snapshot_pid=999999, persist_snapshot_file=True, sweep_interval_s=0.1)
+            real_w.start(timeout_s=5.0)
+            try:
+                self.assertTrue(real_w.is_running)
+                prep = real_w.prepare_for_close(timeout_s=5.0)
+                self.assertTrue(prep["ok"])
+                self.assertEqual(prep["held_sessions"], 0)
+            finally:
+                res = real_w.restore_and_stop(timeout_s=5.0)
+            self.assertTrue(res["ok"])
+            self.assertFalse(real_w.is_running)
+            # Idempotent second call.
+            res2 = real_w.restore_and_stop(timeout_s=5.0)
+            self.assertTrue(res2["ok"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows CoreAudio test")
+    def test_wasapi_watcher_atomicity_reconcile_pid_reuse_and_cli_record(self):
+        """Regression tests for WASAPI mute watcher atomicity, reconciliation, PID identity, and CLI lifecycle."""
+        # Snapshot write failure BEFORE SetMute(True) leaves OS mute untouched,
+        # and subsequent retry after write recovers saves true orig_muted=False!
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            mute_state = {"muted": False}
+            w = host.WasapiMuteWatcher(root_pid=5501, snapshot_pid=5501, persist_snapshot_file=True)
+            with mock.patch.object(host.WasapiMuteWatcher, "_com_get_mute", side_effect=lambda _pv: mute_state["muted"]), \
+                 mock.patch.object(host.WasapiMuteWatcher, "_com_set_mute", side_effect=lambda _pv, m: mute_state.__setitem__("muted", bool(m))), \
+                 mock.patch.object(host._ComWasapiBackend, "_addref", return_value=2), \
+                 mock.patch.object(host._ComWasapiBackend, "_release", return_value=None):
+                with mock.patch.object(host, "_replace_mute_snapshot_locked", side_effect=host.CaptureError("disk_full")):
+                    with self.assertRaisesRegex(host.CaptureError, "disk_full"):
+                        w._mute_and_hold_session("dev0", "inst0", 5501, 1001, 1002, from_callback=False)
+                # Critical atomicity invariant: OS mute was NEVER flipped to True on snapshot write failure!
+                self.assertFalse(mute_state["muted"])
+                self.assertEqual(w.held_session_count, 0)
+                self.assertEqual(w._in_memory_snapshot, {})
+
+                # Next sweep after I/O recovers persists true orig_muted=False and mutes!
+                ok_m = w._mute_and_hold_session("dev0", "inst0", 5501, 1001, 1002, from_callback=False)
+                self.assertTrue(ok_m)
+                self.assertTrue(mute_state["muted"])
+                self.assertEqual(w._in_memory_snapshot[("dev0", "inst0", 5501)], False)
+                saved = host._load_mute_snapshot_file(5501)
+                self.assertEqual(saved[("dev0", "inst0", 5501)], False)
+
+        # Cross-process handoff where unheld originally-unmuted session expired before restore
+        # MUST fail restore_and_stop (ok=False), raise CaptureError, and PRESERVE the snapshot file!
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            dead_pid = 999998
+            key = ("dev0", "inst_expired", dead_pid)
+            host._save_mute_snapshot_file(dead_pid, {key: False})
+            self.assertTrue(host._mute_state_file(dead_pid).exists())
+            w_rec = host.WasapiMuteWatcher(root_pid=dead_pid, snapshot_pid=dead_pid, persist_snapshot_file=True, sweep_interval_s=0.1)
+            w_rec.start(timeout_s=5.0)
+            with self.assertRaisesRegex(host.CaptureError, "Failed to restore 1 WASAPI mute session"):
+                w_rec.restore_and_stop(timeout_s=5.0)
+            self.assertIsNotNone(w_rec._restore_result)
+            self.assertFalse(w_rec._restore_result["ok"])
+            self.assertEqual(len(w_rec._restore_result["unrestored_sessions"]), 1)
+            # Snapshot entry MUST still exist on disk for recovery!
+            preserved = host._load_mute_snapshot_file(dead_pid)
+            self.assertEqual(preserved.get(key), False)
+
+        # Exited child PID pruned on refresh, and reused PID with different creation time rejected!
+        alive_map = {101: True, 102: True}
+        created_map = {101: 1000, 102: 2000}
+        tree_map = {101: [101, 102]}
+        with mock.patch.object(host, "_is_pid_alive", side_effect=lambda p: alive_map.get(p, False)), \
+             mock.patch.object(host, "_process_created", side_effect=lambda p: created_map.get(p)), \
+             mock.patch.object(host, "_process_tree", side_effect=lambda p: tree_map.get(p, [p])):
+            wp = host.WasapiMuteWatcher(root_pid=101, target_pids={101, 102}, persist_snapshot_file=False)
+            self.assertTrue(wp._matches_pid(102))
+            # Child 102 (e.g. ffmpeg.exe) exits, then unrelated app reuses PID 102 with new creation time 9999!
+            tree_map[101] = [101]
+            created_map[102] = 9999
+            self.assertFalse(wp._matches_pid(102), "Reused PID with different creation time must be rejected")
+            refreshed = wp._refresh_tree_pids()
+            self.assertEqual(refreshed, {101})
+            # Exited child PID completely disappears from active targets too.
+            alive_map[102] = False
+            self.assertFalse(wp._matches_pid(102))
+
+        # Initial set_target_pids(sweep=True) exception in launch_ue_game still triggers rollback & tree.close()!
+        rb_events: list[str] = []
+        class _FailSweepWatcher:
+            def __init__(self) -> None:
+                self.is_running = False
+                self.last_error = ""
+            def bind_external_snapshot(self, s, v=None) -> None:
+                pass
+            def start(self) -> None:
+                self.is_running = True
+                rb_events.append("start")
+            def set_target_pids(self, pids, *, root_pid=None, snapshot_pid=None, sweep=False) -> None:
+                if sweep:
+                    rb_events.append("sweep_raise")
+                    raise host.CaptureError("injected_sweep_timeout")
+            def restore_and_stop(self, *, owned_only=False) -> dict:
+                self.is_running = False
+                rb_events.append(f"restore_and_stop:{owned_only}")
+                return {"ok": True}
+            def stop(self) -> None:
+                self.is_running = False
+                rb_events.append("stop")
+
+        ft_p2 = mock.Mock(spec=host._LaunchTree)
+        ft_p2.pid = 8301
+        ft_p2.caller_pids = set()
+        ft_p2.all_exited = False
+        ft_p2.poll.return_value = None
+        ft_p2.refresh.return_value = [8301]
+        ft_p2.close.side_effect = lambda: rb_events.append("tree.close")
+        w_p2 = _FailSweepWatcher()
+        with mock.patch.object(host, "_spawn_launch_process", return_value=ft_p2):
+            with self.assertRaisesRegex(host.CaptureError, "injected_sweep_timeout"):
+                host.launch_ue_game(
+                    sys.executable, "", "foreground", wait_pipe_s=1.0,
+                    mute_boot=True, mute_snapshot={}, mute_watcher=w_p2,
+                )
+        self.assertEqual(rb_events, ["start", "sweep_raise", "restore_and_stop:True", "tree.close"])
+
+        # Direct CLI `--launch-mode foreground --exe ... --mute-boot record` passes continuous watcher
+        # into launch_ue_game, keeps it running across record, and calls restore_and_stop(owned_only=True)!
+        cli_ev: list[str] = []
+        class _CliTrackWatcher:
+            def __init__(self, *args, in_memory_snapshot=None, owned_versions=None, **kwargs) -> None:
+                self.is_running = False
+                self.last_error = ""
+                self._snap = in_memory_snapshot if in_memory_snapshot is not None else {}
+                self._vers = owned_versions if owned_versions is not None else {}
+                cli_ev.append("watcher.init")
+            def bind_external_snapshot(self, s, v=None) -> None:
+                pass
+            def start(self) -> None:
+                self.is_running = True
+                cli_ev.append("watcher.start")
+            def set_target_pids(self, *a, **k) -> None:
+                pass
+            def sync_sweep(self) -> dict:
+                return {"ok": True}
+            def rebind_snapshot_pid(self, *a, **k) -> None:
+                pass
+            def stop(self) -> None:
+                self.is_running = False
+                cli_ev.append("watcher.stop")
+            def restore_and_stop(self, *, owned_only=False) -> dict:
+                self.is_running = False
+                cli_ev.append(f"watcher.restore_and_stop:owned={owned_only}")
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            out_mp4 = Path(td) / "cli_rec.mp4"
+            out_mp4.write_bytes(b"0" * 64)
+            ft_cli = mock.Mock(spec=host._LaunchTree)
+            ft_cli.pid = 8401
+            ft_cli.caller_pids = set()
+            ft_cli.all_exited = False
+            ft_cli.poll.return_value = None
+            ft_cli.refresh.return_value = [8401]
+            def _fake_rpc(_pipe, payload, **_k):
+                op = payload.get("op")
+                if op == "status":
+                    return {"ok": True, "pid": 8401, "hooks_installed": True, "swapchain_width": 1280, "swapchain_height": 720, "state": "idle"}
+                if op == "start":
+                    # Watcher MUST still be running during record start!
+                    cli_ev.append(f"record_start:watcher_running={active_w[0].is_running}")
+                    active_w[0]._snap[("dev0", "inst_cli", 8401)] = False
+                    return {"ok": True, "state": "completed", "session_id": 1, "request_id": payload["request_id"], "encoded_frames": 30, "output_path": str(out_mp4)}
+                return {"ok": True}
+            active_w: list[Any] = []
+            def _make_cli_w(*a, **k):
+                inst = _CliTrackWatcher(*a, **k)
+                active_w.append(inst)
+                return inst
+            with mock.patch.object(host, "WasapiMuteWatcher", side_effect=_make_cli_w), \
+                 mock.patch.object(host, "_spawn_launch_process", return_value=ft_cli), \
+                 mock.patch.object(host, "_pipe_availability", return_value="ready"), \
+                 mock.patch.object(host, "pipe_rpc", side_effect=_fake_rpc), \
+                 mock.patch.object(host, "probe_video_file", return_value={"streams": [{"codec_type": "video", "width": 1280, "height": 720}]}), \
+                 mock.patch.object(host, "_verify_completed_session", return_value=(True, "")):
+                rc, out, err = self._run_cli([
+                    "--launch-mode", "foreground", "--exe", sys.executable, "--mute-boot",
+                    "record", "-o", str(out_mp4), "--duration", "1",
+                ])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("record_start:watcher_running=True", cli_ev)
+            self.assertIn("watcher.restore_and_stop:owned=True", cli_ev)
+            self.assertNotIn("watcher.stop", cli_ev)
+
+    @unittest.skipUnless(os.name == "nt", "Windows CoreAudio test")
+    def test_live_restore_reconciliation_mute_until_record_interrupt_and_sweep_errors(self):
+        """Regression tests for live restore reconciliation, --mute-until-record watcher stop, Ctrl+C launch rollback, and sweep errors."""
+        # 1. _restore_saved_mute() preserves unrestored originally-False entries and fails CLI mute-process --mode restore!
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            pid = 8501
+            k_miss = ("dev0", "retired_A", pid)
+            k_live = ("dev0", "active_B", pid)
+            host._save_mute_snapshot_file(pid, {k_miss: False, k_live: False})
+            be_partial = _FakeWasapiBackend([
+                {"device_id": "dev0", "session_instance_id": "active_B", "pid": pid, "muted": True},
+            ])
+            with mock.patch.object(host, "_DEFAULT_WASAPI_BACKEND", be_partial), \
+                 mock.patch.object(host, "_process_tree", return_value=[pid]):
+                rc, out, err = self._run_cli(["--pid", str(pid), "mute-process", "--mode", "restore"])
+            self.assertEqual(rc, 1, (out, err))
+            self.assertIn("retired_A", err)
+            # active_B WAS restored and removed from disk; retired_A MUST remain preserved on disk!
+            self.assertFalse(be_partial.sessions[0]["muted"])
+            rem = host._load_mute_snapshot_file(pid)
+            self.assertEqual(rem, {k_miss: False})
+
+            # Attach --mute-until-record --capture-audio without watcher also refuses to silently delete retired_A.
+            be_partial.sessions[0]["muted"] = True
+            host._save_mute_snapshot_file(pid, {k_miss: False, k_live: False})
+            with mock.patch.object(host, "_DEFAULT_WASAPI_BACKEND", be_partial), \
+                 mock.patch.object(host, "_process_tree", return_value=[pid]), \
+                 mock.patch.object(host, "_query_process_cmdline_checked", return_value=("", "game.exe", True)), \
+                 mock.patch.object(host, "pipe_rpc", return_value={"ok": True, "pid": pid, "state": "idle"}):
+                rc_aud, _, err_aud = self._run_cli([
+                    "--pid", str(pid), "--mute-until-record", "record",
+                    "-o", str(Path(td) / "aud.mp4"), "--capture-audio", "--audio-mode", "realtime",
+                ])
+            self.assertEqual(rc_aud, 1, err_aud)
+            self.assertEqual(host._load_mute_snapshot_file(pid), {k_miss: False})
+
+        # 2. Direct CLI `--mute-until-record record` (video-only, NO --capture-audio) stops watcher BEFORE wait loop
+        # so it NEVER re-mutes during recording and leaves NO snapshot on exit; also verify _owned_versions updates on re-publish.
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"TEMP": td, "TMP": td}):
+            # 2a. Verify _owned_versions updates when a retired key is re-published.
+            ms = {"muted": False}
+            w_ver = host.WasapiMuteWatcher(root_pid=8502, snapshot_pid=8502, persist_snapshot_file=True)
+            key_v = ("dev0", "inst_v", 8502)
+            with mock.patch.object(host.WasapiMuteWatcher, "_com_get_mute", side_effect=lambda _pv: ms["muted"]), \
+                 mock.patch.object(host.WasapiMuteWatcher, "_com_set_mute", side_effect=lambda _pv, m: ms.__setitem__("muted", bool(m))), \
+                 mock.patch.object(host._ComWasapiBackend, "_addref", return_value=2), \
+                 mock.patch.object(host._ComWasapiBackend, "_release", return_value=None):
+                w_ver._mute_and_hold_session("dev0", "inst_v", 8502, 1001, 1002, from_callback=False)
+                v1 = w_ver._owned_versions[key_v]
+                # Retire disk snapshot externally, then re-mute -> must publish and own new version v2 != v1!
+                host._mute_state_file(8502).unlink(missing_ok=True)
+                ms["muted"] = False
+                w_ver._mute_and_hold_session("dev0", "inst_v", 8502, 1001, 1002, from_callback=False)
+                v2 = w_ver._owned_versions[key_v]
+                self.assertNotEqual(v1, v2)
+                disk_vers: dict[Any, str] = {}
+                with host._mute_state_lock(8502):
+                    host._read_mute_snapshot_locked(8502, disk_vers)
+                self.assertEqual(disk_vers.get(key_v), v2)
+
+            # 2b. Video-only `--mute-until-record record` stops watcher before entering wait loop!
+            ev_ur: list[str] = []
+            out_ur = Path(td) / "ur_rec.mp4"
+            out_ur.write_bytes(b"0" * 64)
+            active_ur: list[Any] = []
+            class _UrWatcher:
+                def __init__(self, *a, in_memory_snapshot=None, owned_versions=None, **k) -> None:
+                    self.is_running = False
+                    self.last_error = ""
+                    self._snap = in_memory_snapshot if in_memory_snapshot is not None else {}
+                    self._vers = owned_versions if owned_versions is not None else {}
+                    active_ur.append(self)
+                def bind_external_snapshot(self, s, v=None) -> None:
+                    pass
+                def start(self) -> None:
+                    self.is_running = True
+                    self._snap[("dev0", "inst_ur", 8503)] = False
+                    ev_ur.append("watcher.start")
+                def set_target_pids(self, *a, **k) -> None:
+                    pass
+                def sync_sweep(self) -> dict:
+                    return {"ok": True}
+                def rebind_snapshot_pid(self, *a, **k) -> None:
+                    pass
+                def stop(self) -> None:
+                    self.is_running = False
+                    ev_ur.append("watcher.stop")
+                def restore_and_stop(self, *, owned_only=False) -> dict:
+                    self.is_running = False
+                    self._snap.clear()
+                    ev_ur.append(f"watcher.restore_and_stop:owned={owned_only}")
+                    return {"ok": True, "restored": 1}
+
+            ft_ur = mock.Mock(spec=host._LaunchTree)
+            ft_ur.pid = 8503
+            ft_ur.caller_pids = set()
+            ft_ur.all_exited = False
+            ft_ur.poll.return_value = None
+            ft_ur.refresh.return_value = [8503]
+            def _ur_rpc(_pipe, payload, **_k):
+                op = payload.get("op")
+                if op == "status":
+                    return {"ok": True, "pid": 8503, "hooks_installed": True, "swapchain_width": 1280, "swapchain_height": 720, "state": "idle"}
+                if op == "start":
+                    ev_ur.append(f"start:watcher_running={active_ur[0].is_running}")
+                    return {"ok": True, "state": "recording", "recording": True, "session_id": 1, "request_id": payload["request_id"], "output_path": str(out_ur)}
+                if op == "wait":
+                    ev_ur.append(f"wait:watcher_running={active_ur[0].is_running}")
+                    return {"ok": True, "state": "completed", "recording": False, "session_id": 1, "request_id": "r1", "encoded_frames": 30, "output_path": str(out_ur)}
+                return {"ok": True}
+            with mock.patch.object(host, "WasapiMuteWatcher", side_effect=_UrWatcher), \
+                 mock.patch.object(host, "_spawn_launch_process", return_value=ft_ur), \
+                 mock.patch.object(host, "_pipe_availability", return_value="ready"), \
+                 mock.patch.object(host, "pipe_rpc", side_effect=_ur_rpc), \
+                 mock.patch.object(host, "probe_video_file", return_value={"streams": [{"codec_type": "video", "width": 1280, "height": 720}]}), \
+                 mock.patch.object(host, "_verify_completed_session", return_value=(True, "")):
+                rc_ur, _, err_ur = self._run_cli([
+                    "--launch-mode", "foreground", "--exe", sys.executable, "--mute-until-record",
+                    "record", "-o", str(out_ur), "--duration", "1",
+                ])
+            self.assertEqual(rc_ur, 0, err_ur)
+            self.assertEqual(ev_ur, [
+                "watcher.start",
+                "start:watcher_running=True",
+                "watcher.restore_and_stop:owned=True",
+                "wait:watcher_running=False",
+            ])
+
+        # 3. Background launch_ue_game receiving KeyboardInterrupt after native pipe appeared
+        # MUST invoke window_ctl(restore), restore mute, populate launch_info, print recovery hint, and re-raise KeyboardInterrupt!
+        intr_events: list[str] = []
+        class _IntrWatcher:
+            def __init__(self) -> None:
+                self.is_running = False
+                self.last_error = ""
+            def bind_external_snapshot(self, s, v=None) -> None:
+                pass
+            def start(self) -> None:
+                self.is_running = True
+                intr_events.append("w.start")
+            def set_target_pids(self, *a, **k) -> None:
+                pass
+            def restore_and_stop(self, *, owned_only=False) -> dict:
+                self.is_running = False
+                intr_events.append(f"w.restore_and_stop:{owned_only}")
+                return {"ok": True}
+            def stop(self) -> None:
+                self.is_running = False
+                intr_events.append("w.stop")
+
+        ft_intr = mock.Mock(spec=host._LaunchTree)
+        ft_intr.pid = 8504
+        ft_intr.caller_pids = set()
+        ft_intr.all_exited = False
+        ft_intr.poll.return_value = None
+        ft_intr.refresh.return_value = [8504]
+        ft_intr.close.side_effect = lambda: intr_events.append("tree.close")
+        def _intr_rpc(pipe, payload, **_k):
+            if payload.get("op") == "status":
+                intr_events.append("rpc.status_raise_kbint")
+                raise KeyboardInterrupt()
+            if payload.get("op") == "window_ctl" and payload.get("mode") == "restore":
+                intr_events.append(f"rpc.window_restore:{pipe}")
+                return {"ok": True, "found": True, "sticky_bottom": False}
+            return {"ok": True}
+        linfo: dict[str, Any] = {}
+        err_capture = io.StringIO()
+        with mock.patch.object(host, "_spawn_launch_process", return_value=ft_intr), \
+             mock.patch.object(host, "_pipe_availability", return_value="ready"), \
+             mock.patch.object(host, "_push_pid_windows_to_bottom", return_value=0), \
+             mock.patch.object(host, "pipe_rpc", side_effect=_intr_rpc), \
+             mock.patch("sys.stderr", err_capture):
+            with self.assertRaises(KeyboardInterrupt):
+                host.launch_ue_game(
+                    sys.executable, "", "background", wait_pipe_s=5.0,
+                    mute_boot=True, mute_snapshot={}, mute_watcher=_IntrWatcher(),
+                    launch_info=linfo,
+                )
+        self.assertIn(r"rpc.window_restore:\\.\pipe\ue4ss_capture_8504", intr_events)
+        self.assertIn("w.restore_and_stop:True", intr_events)
+        self.assertIn("tree.close", intr_events)
+        self.assertTrue(linfo.get("native_window_restored"))
+        self.assertEqual(linfo.get("restore_pid"), 8504)
+        self.assertIn("--pid 8504 window-ctl --mode restore", err_capture.getvalue())
+
+        # 3b. With defer_rollback_on_failure=True (used by --close-on-exit), watcher stays running and hands off cleanly!
+        w_def = _IntrWatcher()
+        linfo_def: dict[str, Any] = {}
+        intr_events.clear()
+        with mock.patch.object(host, "_spawn_launch_process", return_value=ft_intr), \
+             mock.patch.object(host, "_pipe_availability", return_value="ready"), \
+             mock.patch.object(host, "_push_pid_windows_to_bottom", return_value=0), \
+             mock.patch.object(host, "pipe_rpc", side_effect=_intr_rpc):
+            with self.assertRaises(KeyboardInterrupt):
+                host.launch_ue_game(
+                    sys.executable, "", "background", wait_pipe_s=5.0,
+                    mute_boot=True, mute_snapshot={}, mute_watcher=w_def,
+                    launch_info=linfo_def, defer_rollback_on_failure=True,
+                )
+        self.assertTrue(w_def.is_running)
+        self.assertTrue(linfo_def.get("deferred_to_caller_close"))
+        self.assertEqual(linfo_def.get("root_pid"), 8504)
+        self.assertNotIn("w.restore_and_stop:True", intr_events)
+
+        # 4. _sweep_all() and prepare_for_close() deterministically handle GetProcessId() 0x88890004
+        #    for both retry-recovers (ok=True) and persistent-failure (ok=False, unattributed_sessions=1).
+        w_sw = host.WasapiMuteWatcher(root_pid=os.getpid(), snapshot_pid=os.getpid(), persist_snapshot_file=False, sweep_interval_s=60.0)
+        w_sw.start(timeout_s=5.0)
+        orig_vtbl = host._ComWasapiBackend._vtbl_fn
+        orig_release = host._ComWasapiBackend._release
+        fake_ptrs = {0x50001, 0x50002, 0x50003, 0x50004, 0x50005, 0x50006}
+
+        def _make_sweep_vtbl(pid_results: list[tuple[int, int]]):
+            calls = {"pid": 0}
+            def _vtbl(ptr, index, restype, *argtypes):
+                if ptr not in fake_ptrs and index == 3 and len(argtypes) == 3:
+                    # IMMDeviceEnumerator::EnumAudioEndpoints(eRender, ACTIVE, &p_coll)
+                    def _enum_ep(_self, _flow, _mask, out_coll):
+                        ctypes.cast(out_coll, ctypes.POINTER(ctypes.c_void_p))[0] = 0x50001
+                        return 0
+                    return _enum_ep
+                if ptr == 0x50001 and index == 3:  # IMMDeviceCollection::GetCount
+                    def _dev_cnt(_self, out_cnt):
+                        ctypes.cast(out_cnt, ctypes.POINTER(ctypes.c_uint))[0] = 1
+                        return 0
+                    return _dev_cnt
+                if ptr == 0x50001 and index == 4:  # IMMDeviceCollection::Item
+                    def _dev_item(_self, _idx, out_dev):
+                        ctypes.cast(out_dev, ctypes.POINTER(ctypes.c_void_p))[0] = 0x50002
+                        return 0
+                    return _dev_item
+                if ptr == 0x50002 and index == 5:  # IMMDevice::GetId
+                    def _dev_id(_self, out_wstr):
+                        ctypes.cast(out_wstr, ctypes.POINTER(ctypes.c_void_p))[0] = 0
+                        return 0
+                    return _dev_id
+                if ptr == 0x50002 and index == 3:  # IMMDevice::Activate -> IAudioSessionManager2
+                    def _dev_act(_self, _iid, _clsctx, _params, out_mgr):
+                        ctypes.cast(out_mgr, ctypes.POINTER(ctypes.c_void_p))[0] = 0x50003
+                        return 0
+                    return _dev_act
+                if ptr == 0x50003 and index == 5:  # IAudioSessionManager2::GetSessionEnumerator
+                    def _mgr_se(_self, out_se):
+                        ctypes.cast(out_se, ctypes.POINTER(ctypes.c_void_p))[0] = 0x50004
+                        return 0
+                    return _mgr_se
+                if ptr == 0x50004 and index == 3:  # IAudioSessionEnumerator::GetCount
+                    def _se_cnt(_self, out_cnt):
+                        ctypes.cast(out_cnt, ctypes.POINTER(ctypes.c_int))[0] = 1
+                        return 0
+                    return _se_cnt
+                if ptr == 0x50004 and index == 4:  # IAudioSessionEnumerator::GetSession
+                    def _se_get(_self, _idx, out_ctl):
+                        ctypes.cast(out_ctl, ctypes.POINTER(ctypes.c_void_p))[0] = 0x50005
+                        return 0
+                    return _se_get
+                if ptr == 0x50005 and index == 0:  # QueryInterface -> IAudioSessionControl2
+                    def _ctl_qi(_self, _iid, out_ctl2):
+                        ctypes.cast(out_ctl2, ctypes.POINTER(ctypes.c_void_p))[0] = 0x50006
+                        return 0
+                    return _ctl_qi
+                if ptr == 0x50006 and index == 14:  # IAudioSessionControl2::GetProcessId
+                    def _get_pid(_self, out_pid):
+                        idx = min(calls["pid"], len(pid_results) - 1)
+                        calls["pid"] += 1
+                        hr_val, pid_val = pid_results[idx]
+                        if hr_val == 0:
+                            ctypes.cast(out_pid, ctypes.POINTER(ctypes.c_uint32))[0] = pid_val
+                        return hr_val
+                    return _get_pid
+                if ptr == 0x50003 and index in (6, 7):  # Register/UnregisterSessionNotification on fake mgr
+                    return lambda _self, _sink: 0
+                if ptr in fake_ptrs:
+                    return lambda *_a: 0
+                return orig_vtbl(ptr, index, restype, *argtypes)
+            return _vtbl, calls
+
+        def _safe_release(ptr):
+            if ptr in fake_ptrs:
+                return
+            orig_release(ptr)
+
+        try:
+            # 4a. First sweep returns 0x88890004, 50ms retry succeeds -> prepare_for_close ok=True.
+            vtbl_a, calls_a = _make_sweep_vtbl([(-2004287484, 0), (0, 999999)])
+            with mock.patch.object(host._ComWasapiBackend, "_vtbl_fn", side_effect=vtbl_a), \
+                 mock.patch.object(host._ComWasapiBackend, "_release", side_effect=_safe_release):
+                prep_a = w_sw.prepare_for_close(timeout_s=5.0)
+                self.assertEqual(calls_a["pid"], 2, prep_a)
+                self.assertTrue(prep_a["ok"], prep_a)
+                self.assertEqual(prep_a.get("unattributed_sessions", 0), 0, prep_a)
+
+                # 4b. Both initial sweep and retry return 0x88890004 -> prepare_for_close ok=False.
+                vtbl_b, calls_b = _make_sweep_vtbl([(-2004287484, 0), (-2004287484, 0)])
+                with mock.patch.object(host._ComWasapiBackend, "_vtbl_fn", side_effect=vtbl_b):
+                    prep_b = w_sw.prepare_for_close(timeout_s=5.0)
+                self.assertGreaterEqual(calls_b["pid"], 2, prep_b)
+                self.assertFalse(prep_b["ok"], prep_b)
+                self.assertEqual(prep_b["unattributed_sessions"], 1, prep_b)
+                self.assertTrue(any("0x88890004" in e for e in prep_b.get("errors", [])), prep_b)
+                w_sw.stop(timeout_s=5.0)
+        finally:
+            if w_sw.is_running:
+                with mock.patch.object(host._ComWasapiBackend, "_vtbl_fn", side_effect=vtbl_a), \
+                     mock.patch.object(host._ComWasapiBackend, "_release", side_effect=_safe_release):
+                    w_sw.stop(timeout_s=5.0)
+
+    def test_verify_completed_session_auto_derives_source_size_and_output_dims(self):
+        """Verify stop/wait auto-derivation of expected_source_size, output dimensions, downscale, and drift checks."""
+        with tempfile.TemporaryDirectory() as td:
+            out_mp4 = Path(td) / "source_4k.mp4"
+            out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+            base_4k = {
+                "ok": True,
+                "recording": False,
+                "state": "completed",
+                "session_id": 101,
+                "stop_reason": "max_frames_reached",
+                "encoded_frames": 30,
+                "expected_frames": 30,
+                "output_path": str(out_mp4),
+                "output_width": 3840,
+                "output_height": 2160,
+                "source": {
+                    "requested": [3840, 2160],
+                    "actual": [3840, 2160],
+                    "route": "oversized_windowed",
+                    "source_size_verified": True,
+                    "source_size_mismatch_count": 0,
+                    "first_source_width": 3840,
+                    "first_source_height": 2160,
+                    "last_source_width": 3840,
+                    "last_source_height": 2160,
+                    "restore_pending": False,
+                },
+                "ffprobe": {"streams": [{"width": 3840, "height": 2160, "nb_read_frames": "30"}]},
+            }
+            ok, err = host._verify_completed_session(base_4k, None, str(out_mp4))
+            self.assertTrue(ok, err)
+
+            # Auto-derived source_size rejects unverified, mismatch_count > 0, first/last drift, restore_pending, and ffprobe drift.
+            bad_cases = []
+            for label, mut in (
+                ("unverified", lambda d: d["source"].__setitem__("source_size_verified", False)),
+                ("mismatch_count", lambda d: d["source"].__setitem__("source_size_mismatch_count", 2)),
+                ("first_mismatch", lambda d: d["source"].__setitem__("first_source_width", 2560)),
+                ("last_mismatch", lambda d: d["source"].__setitem__("last_source_height", 1600)),
+                ("restore_pending", lambda d: d["source"].__setitem__("restore_pending", True)),
+                ("ffprobe_clamped_2k", lambda d: d["ffprobe"]["streams"][0].update(width=2560, height=1600)),
+                ("ffprobe_missing_dims", lambda d: (d["ffprobe"]["streams"][0].pop("width"), d["ffprobe"]["streams"][0].pop("height"))),
+            ):
+                cand = json.loads(json.dumps(base_4k))
+                mut(cand)
+                bad_cases.append((label, cand))
+            for label, cand in bad_cases:
+                with self.subTest(case=label):
+                    ok_b, _ = host._verify_completed_session(cand, None, str(out_mp4))
+                    self.assertFalse(ok_b, f"Expected failure for {label}")
+
+            # Missing output_width/output_height without downscale falls back to derived expected_source_size.
+            no_out_dims = json.loads(json.dumps(base_4k))
+            no_out_dims.pop("output_width")
+            no_out_dims.pop("output_height")
+            self.assertTrue(host._verify_completed_session(no_out_dims, None, str(out_mp4))[0])
+            no_out_dims["ffprobe"]["streams"][0].update(width=2560, height=1600)
+            self.assertFalse(host._verify_completed_session(no_out_dims, None, str(out_mp4))[0])
+
+            # Downscale=2 with source.requested=[3840, 2160] and output_width=1920, output_height=1080.
+            ds_ok = json.loads(json.dumps(base_4k))
+            ds_ok.update(output_width=1920, output_height=1080, downscale_factor=2)
+            ds_ok["ffprobe"]["streams"][0].update(width=1920, height=1080)
+            self.assertTrue(host._verify_completed_session(ds_ok, None, str(out_mp4))[0])
+            ds_bad = json.loads(json.dumps(ds_ok))
+            ds_bad["ffprobe"]["streams"][0].update(width=1280, height=720)
+            self.assertFalse(host._verify_completed_session(ds_bad, None, str(out_mp4))[0])
+
+            # Normal session without source.requested still catches output_width/height vs ffprobe stream drift,
+            # while allowing minimal stubs without stream width/height.
+            plain = {
+                "ok": True,
+                "recording": False,
+                "state": "completed",
+                "session_id": 102,
+                "stop_reason": "manual_stop",
+                "encoded_frames": 20,
+                "expected_frames": 20,
+                "output_path": str(out_mp4),
+                "output_width": 3840,
+                "output_height": 2160,
+                "ffprobe": {"streams": [{"width": 3840, "height": 2160, "nb_read_frames": "20"}]},
+            }
+            self.assertTrue(host._verify_completed_session(plain, 102, str(out_mp4))[0])
+            plain_drift = json.loads(json.dumps(plain))
+            plain_drift["ffprobe"]["streams"][0].update(width=2560, height=1600)
+            ok_pd, err_pd = host._verify_completed_session(plain_drift, 102, str(out_mp4))
+            self.assertFalse(ok_pd)
+            self.assertIn("2560x1600", err_pd)
+            plain_stub = json.loads(json.dumps(plain))
+            plain_stub["ffprobe"] = {"streams": [{"nb_read_frames": "20"}]}
+            self.assertTrue(host._verify_completed_session(plain_stub, 102, str(out_mp4))[0])
+
+    def test_stop_wait_start_record_source_size_and_downscale_cli_parity(self):
+        """Verify stop/wait auto-gate source.requested and start/record parity for source-size, monitor, timeout, and downscale."""
+        with tempfile.TemporaryDirectory() as td:
+            out_mp4 = Path(td) / "parity_4k.mp4"
+            out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+            def _make_done(out_w: int, out_h: int, verified: bool = True, mm: int = 0) -> dict:
+                return {
+                    "ok": True,
+                    "pid": 5120,
+                    "recording": False,
+                    "state": "completed",
+                    "session_id": 33,
+                    "request_id": "req-parity",
+                    "stop_reason": "max_frames_reached",
+                    "encoded_frames": 15,
+                    "expected_frames": 15,
+                    "output_path": str(out_mp4),
+                    "output_width": out_w,
+                    "output_height": out_h,
+                    "source": {
+                        "requested": [3840, 2160],
+                        "actual": [3840, 2160],
+                        "route": "oversized_windowed",
+                        "source_size_verified": verified,
+                        "source_size_mismatch_count": mm,
+                        "first_source_width": 3840,
+                        "first_source_height": 2160,
+                        "last_source_width": 3840,
+                        "last_source_height": 2160,
+                        "restore_pending": False,
+                    },
+                }
+
+            # 1. `stop` and `wait` both enforce source.requested verification and ffprobe parity (including downscale).
+            for subcmd in ("stop", "wait"):
+                with mock.patch.object(host, "pipe_rpc", return_value=_make_done(3840, 2160, verified=True)), \
+                     mock.patch.object(host, "probe_video_file", return_value={"streams": [{"width": 3840, "height": 2160, "nb_read_frames": "15"}]}):
+                    rc_ok, out_ok, err_ok = self._run_cli(["--pipe", r"\\.\pipe\ue4ss_capture_5120", subcmd])
+                    self.assertEqual(rc_ok, 0, (subcmd, err_ok))
+                    self.assertEqual(json.loads(out_ok)["state"], "completed")
+
+                with mock.patch.object(host, "pipe_rpc", return_value=_make_done(1920, 1080, verified=True)), \
+                     mock.patch.object(host, "probe_video_file", return_value={"streams": [{"width": 1920, "height": 1080, "nb_read_frames": "15"}]}):
+                    rc_ds, _, err_ds = self._run_cli(["--pipe", r"\\.\pipe\ue4ss_capture_5120", subcmd])
+                    self.assertEqual(rc_ds, 0, (subcmd, err_ds))
+
+                with mock.patch.object(host, "pipe_rpc", return_value=_make_done(3840, 2160, verified=False)), \
+                     mock.patch.object(host, "probe_video_file", return_value={"streams": [{"width": 3840, "height": 2160, "nb_read_frames": "15"}]}):
+                    rc_bad_v, _, err_bad_v = self._run_cli(["--pipe", r"\\.\pipe\ue4ss_capture_5120", subcmd])
+                    self.assertEqual(rc_bad_v, 2, (subcmd, err_bad_v))
+                    self.assertIn("not verified", json.loads(err_bad_v)["verification_error"])
+
+                with mock.patch.object(host, "pipe_rpc", return_value=_make_done(3840, 2160, verified=True)), \
+                     mock.patch.object(host, "probe_video_file", return_value={"streams": [{"width": 2560, "height": 1600, "nb_read_frames": "15"}]}):
+                    rc_bad_p, _, err_bad_p = self._run_cli(["--pipe", r"\\.\pipe\ue4ss_capture_5120", subcmd])
+                    self.assertEqual(rc_bad_p, 2, (subcmd, err_bad_p))
+                    self.assertIn("2560x1600", json.loads(err_bad_p)["verification_error"])
+
+            # 2. `start` and `record` forward identical source_size / monitor / engine_ack_timeout_ms payloads,
+            # and `record --source-size 3840x2160 --downscale 2` validates downscaled 1920x1080 output strictly.
+            sent_by_cmd: dict[str, dict] = {}
+            for subcmd in ("start", "record"):
+                def _rpc(_pipe, payload, timeout_s=None, _sub=subcmd):
+                    op = payload.get("op")
+                    if op == "status":
+                        return {
+                            "ok": True, "pid": 5120, "state": "idle", "recording": False,
+                            "capabilities": {"source_size": True, "monitor_routing": True},
+                        }
+                    if op == "start":
+                        sent_by_cmd[_sub] = dict(payload)
+                        return {
+                            "ok": True, "pid": 5120, "state": "recording", "recording": True,
+                            "session_id": 33, "request_id": payload["request_id"],
+                        }
+                    if op == "wait":
+                        done = _make_done(1920, 1080, verified=True)
+                        done["request_id"] = sent_by_cmd[_sub]["request_id"]
+                        return done
+                    return {"ok": True}
+
+                with mock.patch.object(host, "pipe_rpc", side_effect=_rpc), \
+                     mock.patch.object(host, "probe_video_file", return_value={"streams": [{"width": 1920, "height": 1080, "nb_read_frames": "15"}]}):
+                    rc, _, err = self._run_cli([
+                        "--pipe", r"\\.\pipe\ue4ss_capture_5120",
+                        subcmd, "-o", str(out_mp4),
+                        "--source-size", "3840x2160", "--downscale", "2",
+                        "--monitor", "m2", "--engine-ack-timeout-ms", "20000",
+                    ])
+                self.assertEqual(rc, 0, (subcmd, err))
+
+            for key in ("source_size", "monitor", "engine_ack_timeout_ms", "downscale_factor"):
+                self.assertEqual(sent_by_cmd["start"][key], sent_by_cmd["record"][key], key)
+            self.assertEqual(sent_by_cmd["start"]["source_size"], "3840x2160")
+            self.assertEqual(sent_by_cmd["start"]["monitor"], "m2")
+            self.assertEqual(sent_by_cmd["start"]["engine_ack_timeout_ms"], 20000)
+            self.assertEqual(sent_by_cmd["start"]["downscale_factor"], 2)
+
+            # `record --source-size 3840x2160 --downscale 2` rejects non-downscaled or wrong ffprobe dimensions.
+            def _rpc_rec_bad(_pipe, payload, timeout_s=None):
+                op = payload.get("op")
+                if op == "status":
+                    return {"ok": True, "pid": 5120, "state": "idle", "recording": False, "capabilities": {"source_size": True}}
+                if op == "start":
+                    return {"ok": True, "pid": 5120, "state": "recording", "recording": True, "session_id": 33, "request_id": payload["request_id"]}
+                if op == "wait":
+                    return _make_done(1920, 1080, verified=True)
+                return {"ok": True}
+
+            with mock.patch.object(host, "pipe_rpc", side_effect=_rpc_rec_bad), \
+                 mock.patch.object(host, "probe_video_file", return_value={"streams": [{"width": 3840, "height": 2160, "nb_read_frames": "15"}]}):
+                rc_bad_ds, _, err_bad_ds = self._run_cli([
+                    "--pipe", r"\\.\pipe\ue4ss_capture_5120",
+                    "record", "-o", str(out_mp4), "--source-size", "3840x2160", "--downscale", "2",
+                ])
+            self.assertEqual(rc_bad_ds, 2, err_bad_ds)
+            self.assertIn("1920x1080", json.loads(err_bad_ds)["verification_error"])
+
+    def test_unmute_vanished_session_snapshot_and_empty_source_size_monitor_rejected(self):
+        """Verify vanished originally-muted session after unmute preserves snapshot, and empty --source-size=/--monitor= fail closed."""
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Three-way vanished-session restore matrix:
+            #    (a) orig=False + mute -> vanished -> Exit 1, snapshot preserved
+            #    (b) orig=True  + mute -> vanished -> Exit 0, snapshot consumed
+            #    (c) orig=True  + unmute -> vanished -> Exit 1, snapshot preserved; reappearing session restores True!
+            def _run_matrix(pid: int, orig_muted: bool, mode: str) -> tuple[int, str, Path, dict[tuple[str, str, int], bool]]:
+                state = {("dev0", "inst0", pid): orig_muted}
+                visible = {"on": True}
+                snap_path = Path(td) / f"uecap_mute_state_{pid}.json"
+
+                def _set_mute(root_pid: int, mute: bool, snapshot=None):
+                    changed = []
+                    for k, cur in list(state.items()):
+                        if snapshot is not None and k not in snapshot:
+                            snapshot[k] = cur
+                        state[k] = mute
+                        changed.append({
+                            "device_id": k[0], "session_instance_id": k[1], "pid": k[2],
+                            "orig_muted": cur, "muted": mute,
+                        })
+                    return (snapshot if snapshot is not None else {}), changed
+
+                def _restore_mute(snap, root_pid=None):
+                    if not visible["on"]:
+                        return {"restored": 0, "preserved_muted": 0, "skipped_untracked": 0, "sessions": []}
+                    rows = []
+                    restored_n = 0
+                    preserved_n = 0
+                    for k, want in snap.items():
+                        if k in state:
+                            state[k] = bool(want)
+                            if want:
+                                preserved_n += 1
+                            else:
+                                restored_n += 1
+                            rows.append({
+                                "device_id": k[0], "session_instance_id": k[1], "pid": k[2],
+                                "restored_muted": bool(want),
+                            })
+                    return {"restored": restored_n, "preserved_muted": preserved_n, "skipped_untracked": 0, "sessions": rows}
+
+                with mock.patch.object(host, "_mute_state_file", return_value=snap_path), \
+                     mock.patch.object(host, "set_process_audio_mute", side_effect=_set_mute), \
+                     mock.patch.object(host, "restore_process_audio_mute", side_effect=_restore_mute), \
+                     mock.patch.object(host, "_live_pauses_locked", return_value={}):
+                    rc1, _, err1 = self._run_cli(["--pid", str(pid), "mute-process", "--mode", mode])
+                    self.assertEqual(rc1, 0, err1)
+                    visible["on"] = False
+                    rc2, out2, err2 = self._run_cli(["--pid", str(pid), "mute-process", "--mode", "restore"])
+                    if mode == "unmute" and orig_muted:
+                        self.assertEqual(rc2, 1, (out2, err2))
+                        self.assertTrue(snap_path.exists(), "Snapshot must stay preserved when unmuted session vanishes")
+                        # Once endpoint/session returns, retry restore recovers orig_muted=True and clears snapshot.
+                        visible["on"] = True
+                        rc3, out3, err3 = self._run_cli(["--pid", str(pid), "mute-process", "--mode", "restore"])
+                        self.assertEqual(rc3, 0, (out3, err3))
+                        self.assertTrue(state[("dev0", "inst0", pid)])
+                        self.assertFalse(snap_path.exists())
+                return rc2, (out2 or err2), snap_path, state
+
+            rc_a, _, sp_a, _ = _run_matrix(6101, False, "mute")
+            self.assertEqual(rc_a, 1)
+            self.assertTrue(sp_a.exists())
+
+            rc_b, _, sp_b, _ = _run_matrix(6102, True, "mute")
+            self.assertEqual(rc_b, 0)
+            self.assertFalse(sp_b.exists())
+
+            rc_c, _, _, _ = _run_matrix(6103, True, "unmute")
+            self.assertEqual(rc_c, 1)
+
+            # 2. Legacy snapshot lacking applied_muted with orig_muted=True fails closed when vanished.
+            leg_pid = 6104
+            leg_snap = Path(td) / f"uecap_mute_state_{leg_pid}.json"
+            leg_snap.write_text(json.dumps([
+                {"device_id": "dev0", "session_instance_id": "legacy0", "pid": leg_pid, "orig_muted": True}
+            ]), encoding="utf-8")
+            with mock.patch.object(host, "_mute_state_file", return_value=leg_snap), \
+                 mock.patch.object(host, "restore_process_audio_mute",
+                                   return_value={"restored": 0, "preserved_muted": 0, "skipped_untracked": 0, "sessions": []}):
+                rc_leg, _, err_leg = self._run_cli(["--pid", str(leg_pid), "mute-process", "--mode", "restore"])
+            self.assertEqual(rc_leg, 1, err_leg)
+            self.assertTrue(leg_snap.exists())
+
+            # 3. WasapiMuteWatcher.restore_and_stop(owned_only=False) preserves vanished unmuted snapshot entry
+            #    (applied_muted=False) and consumes vanished muted-only orig_muted=True entry (applied_muted=True).
+            wpid = 6105
+            wsnap = Path(td) / f"uecap_mute_state_{wpid}.json"
+            wsnap.write_text(json.dumps([
+                {"device_id": "__nonexistent_dev0__", "session_instance_id": "unmuted0", "pid": wpid, "orig_muted": True, "applied_muted": False}
+            ]), encoding="utf-8")
+            w = host.WasapiMuteWatcher(root_pid=wpid, snapshot_pid=wpid, persist_snapshot_file=True, sweep_interval_s=5.0)
+            with mock.patch.object(host, "_mute_state_file", return_value=wsnap):
+                w.start(timeout_s=5.0)
+                with self.assertRaises(host.CaptureError) as cm_w:
+                    w.restore_and_stop(owned_only=False, timeout_s=5.0)
+            self.assertIn("session_unheld_or_expired_not_restored", str(cm_w.exception))
+            self.assertTrue(wsnap.exists())
+            saved_rows = json.loads(wsnap.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved_rows), 1)
+            self.assertIs(saved_rows[0].get("applied_muted"), False)
+
+            wsnap_ok = Path(td) / f"uecap_mute_state_{wpid}_ok.json"
+            wsnap_ok.write_text(json.dumps([
+                {"device_id": "__nonexistent_dev0__", "session_instance_id": "muted0", "pid": wpid, "orig_muted": True, "applied_muted": True}
+            ]), encoding="utf-8")
+            w2 = host.WasapiMuteWatcher(root_pid=wpid, snapshot_pid=wpid, persist_snapshot_file=True, sweep_interval_s=5.0)
+            with mock.patch.object(host, "_mute_state_file", return_value=wsnap_ok):
+                w2.start(timeout_s=5.0)
+                w2_res = w2.restore_and_stop(owned_only=False, timeout_s=5.0)
+            self.assertTrue(w2_res.get("ok"), w2_res)
+            self.assertEqual(w2_res.get("unverified_orig_muted"), 1, w2_res)
+            self.assertFalse(wsnap_ok.exists())
+
+            # 4. Explicit empty --source-size= and --monitor= fail closed on both record and start.
+            out_mp4 = Path(td) / "empty_opt.mp4"
+            for subcmd in ("record", "start"):
+                rc_ss, _, err_ss = self._run_cli([
+                    "--pipe", r"\\.\pipe\ue4ss_capture_6106",
+                    subcmd, "-o", str(out_mp4), "--source-size=",
+                ])
+                self.assertEqual(rc_ss, 1, (subcmd, err_ss))
+                self.assertIn("invalid_source_size", err_ss)
+
+                rc_mon, _, err_mon = self._run_cli([
+                    "--pipe", r"\\.\pipe\ue4ss_capture_6106",
+                    subcmd, "-o", str(out_mp4), "--monitor=",
+                ])
+                self.assertEqual(rc_mon, 1, (subcmd, err_mon))
+                self.assertIn("invalid_monitor", err_mon)
+
+            # 5. Legacy snapshot (no applied_muted, orig_muted=True) loaded into attach `--mute-boot record`
+            #    must NOT be promoted to applied_muted=True when the session is vanished; restore fails closed
+            #    and preserves the legacy entry until the session reappears.
+            mig_pid = 6107
+            mig_snap = Path(td) / f"uecap_mute_state_{mig_pid}.json"
+            mig_snap.write_text(json.dumps([
+                {
+                    "device_id": "__nonexistent_dev_mig__",
+                    "session_instance_id": "legacy_unmuted",
+                    "pid": mig_pid,
+                    "orig_muted": True,
+                    "version": "legacy-ver-1",
+                }
+            ]), encoding="utf-8")
+            mig_mp4 = Path(td) / "mig_record.mp4"
+            mig_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+            def _mig_rpc(_pipe, payload, timeout_s=None):
+                op = payload.get("op")
+                if op == "status":
+                    return {"ok": True, "pid": mig_pid, "state": "idle", "recording": False}
+                if op == "audio_status":
+                    return {"ok": True, "active": False}
+                if op == "start":
+                    return {
+                        "ok": True, "pid": mig_pid, "state": "recording", "recording": True,
+                        "session_id": 77, "request_id": payload["request_id"],
+                    }
+                if op == "wait":
+                    return {
+                        "ok": True, "pid": mig_pid, "state": "completed", "recording": False,
+                        "session_id": 77, "output_path": str(mig_mp4),
+                        "encoded_frames": 5, "expected_frames": 5, "stop_reason": "max_frames_reached",
+                    }
+                return {"ok": True}
+
+            with mock.patch.object(host, "_mute_state_file", return_value=mig_snap), \
+                 mock.patch.object(host, "set_process_audio_mute", return_value=({}, [])), \
+                 mock.patch.object(host, "pipe_rpc", side_effect=_mig_rpc), \
+                 mock.patch.object(host, "probe_video_file", return_value={"streams": [{"width": 1920, "height": 1080, "nb_read_frames": "5"}]}):
+                rc_mig, _, err_mig = self._run_cli([
+                    "--pid", str(mig_pid), "--pipe", rf"\\.\pipe\ue4ss_capture_{mig_pid}",
+                    "--mute-boot", "record", "-o", str(mig_mp4),
+                ])
+            self.assertEqual(rc_mig, 1, err_mig)
+            self.assertTrue(mig_snap.exists(), "Legacy snapshot must remain preserved when session is vanished")
+            mig_rows = json.loads(mig_snap.read_text(encoding="utf-8"))
+            self.assertEqual(len(mig_rows), 1)
+            self.assertNotIn("applied_muted", mig_rows[0])
+
+            # Post-stop fallback branch on WasapiMuteWatcher must also not assume applied_muted=True for unconfirmed keys.
+            fb_pid = 6108
+            fb_key = ("__nonexistent_dev_fb__", "legacy_fb", fb_pid)
+            w_fb = host.WasapiMuteWatcher(
+                root_pid=fb_pid,
+                snapshot_pid=fb_pid,
+                in_memory_snapshot={fb_key: True},
+                persist_snapshot_file=False,
+                sweep_interval_s=60.0,
+            )
+            w_fb.start(timeout_s=5.0)
+            w_fb.stop(timeout_s=5.0)
+            with mock.patch.object(
+                host, "restore_process_audio_mute",
+                return_value={"restored": 0, "preserved_muted": 0, "skipped_untracked": 0, "sessions": []},
+            ):
+                with self.assertRaises(host.CaptureError):
+                    w_fb.restore_and_stop(owned_only=True, timeout_s=5.0)
+
+            # 6. Failed re-mute (AUDCLNT_E_DEVICE_INVALIDATED) + failed rollback must preserve prior applied_muted=False
+            #    instead of writing applied_muted=True, so restore stays fail-closed until the session returns.
+            dev_pid = 6109
+            dev_snap = Path(td) / f"uecap_mute_state_{dev_pid}.json"
+            dev_state = {("dev_inv", "inst_inv", dev_pid): True}
+            dev_mode = {"phase": "ok"}
+
+            class _DevInvalidBackend(host._ComWasapiBackend):
+                def _visit_render_sessions(self, target_pids, callback, *, include_cross_proc_ancestors=False):
+                    if dev_mode["phase"] == "vanished":
+                        return
+                    for (d_id, i_id, p_id), cur_val in list(dev_state.items()):
+                        if p_id not in target_pids:
+                            continue
+                        def _get(_k=(d_id, i_id, p_id)):
+                            return dev_state[_k]
+                        def _set(val, _k=(d_id, i_id, p_id)):
+                            if dev_mode["phase"] == "fail_mute" and val is True:
+                                dev_mode["phase"] = "vanished"
+                                raise host.CaptureError("ISimpleAudioVolume::SetMute failed: 0x88890004")
+                            dev_state[_k] = bool(val)
+                        callback(d_id, i_id, p_id, _get, _set, False, False)
+
+            inv_be = _DevInvalidBackend()
+            with mock.patch.object(host, "_mute_state_file", return_value=dev_snap), \
+                 mock.patch.object(host, "_DEFAULT_WASAPI_BACKEND", inv_be), \
+                 mock.patch.object(host, "_process_tree", return_value=[dev_pid]), \
+                 mock.patch.object(host, "_live_pauses_locked", return_value={}):
+                rc_u, _, err_u = self._run_cli(["--pid", str(dev_pid), "mute-process", "--mode", "unmute"])
+                self.assertEqual(rc_u, 0, err_u)
+                self.assertFalse(dev_state[("dev_inv", "inst_inv", dev_pid)])
+
+                dev_mode["phase"] = "fail_mute"
+                rc_m, _, err_m = self._run_cli(["--pid", str(dev_pid), "mute-process", "--mode", "mute"])
+                self.assertEqual(rc_m, 1, err_m)
+                self.assertTrue(dev_snap.exists())
+                saved_inv = json.loads(dev_snap.read_text(encoding="utf-8"))
+                self.assertEqual(len(saved_inv), 1)
+                self.assertIs(saved_inv[0]["orig_muted"], True)
+                self.assertIs(saved_inv[0].get("applied_muted"), False)
+
+                # While device remains unavailable, restore fails closed and retains snapshot.
+                rc_r1, _, err_r1 = self._run_cli(["--pid", str(dev_pid), "mute-process", "--mode", "restore"])
+                self.assertEqual(rc_r1, 1, err_r1)
+                self.assertTrue(dev_snap.exists())
+
+                # Once endpoint returns, restore recovers orig_muted=True and clears snapshot.
+                dev_mode["phase"] = "ok"
+                rc_r2, _, err_r2 = self._run_cli(["--pid", str(dev_pid), "mute-process", "--mode", "restore"])
+                self.assertEqual(rc_r2, 0, err_r2)
+                self.assertTrue(dev_state[("dev_inv", "inst_inv", dev_pid)])
+                self.assertFalse(dev_snap.exists())
+
+            # 7. Multi-session partial rollback: session A succeeds mute then rolls back to False, while
+            #    session B fails mute with 0x88890004 (both when B vanishes on rollback AND when rollback throws on B).
+            #    Snapshot MUST record applied_muted=False for A (not stale True) so vanishing A stays protected!
+            for rb_b_behavior in ("vanish_b", "throw_b"):
+                ms_pid = 6110 if rb_b_behavior == "vanish_b" else 6111
+                ms_snap = Path(td) / f"uecap_mute_state_{ms_pid}.json"
+                key_a = ("dev_a", "inst_a", ms_pid)
+                key_b = ("dev_b", "inst_b", ms_pid)
+                ms_state = {key_a: True, key_b: True}
+                ms_phase = {"mode": "ok"}
+
+                class _MultiDevBackend(host._ComWasapiBackend):
+                    def _visit_render_sessions(self, target_pids, callback, *, include_cross_proc_ancestors=False):
+                        for k in (key_a, key_b):
+                            if k[2] not in target_pids:
+                                continue
+                            if ms_phase["mode"] == "vanish_b" and k == key_b:
+                                continue
+                            if ms_phase["mode"] == "vanish_a" and k == key_a:
+                                continue
+                            if ms_phase["mode"] == "vanish_both":
+                                continue
+                            def _get(_k=k):
+                                return ms_state[_k]
+                            def _set(val, _k=k):
+                                if ms_phase["mode"] == "fail_mute_b" and _k == key_b and val is True:
+                                    ms_phase["mode"] = rb_b_behavior
+                                    raise host.CaptureError("ISimpleAudioVolume::SetMute failed: 0x88890004")
+                                if ms_phase["mode"] == "throw_b" and _k == key_b:
+                                    raise host.CaptureError("ISimpleAudioVolume::SetMute rollback failed: 0x88890004")
+                                ms_state[_k] = bool(val)
+                            callback(k[0], k[1], k[2], _get, _set, False, False)
+
+                ms_be = _MultiDevBackend()
+                with mock.patch.object(host, "_mute_state_file", return_value=ms_snap), \
+                     mock.patch.object(host, "_DEFAULT_WASAPI_BACKEND", ms_be), \
+                     mock.patch.object(host, "_process_tree", return_value=[ms_pid]), \
+                     mock.patch.object(host, "_live_pauses_locked", return_value={}):
+                    rc_mu, _, err_mu = self._run_cli(["--pid", str(ms_pid), "mute-process", "--mode", "unmute"])
+                    self.assertEqual(rc_mu, 0, (rb_b_behavior, err_mu))
+                    self.assertFalse(ms_state[key_a])
+                    self.assertFalse(ms_state[key_b])
+
+                    ms_phase["mode"] = "fail_mute_b"
+                    rc_mm, _, err_mm = self._run_cli(["--pid", str(ms_pid), "mute-process", "--mode", "mute"])
+                    self.assertEqual(rc_mm, 1, (rb_b_behavior, err_mm))
+                    self.assertFalse(ms_state[key_a], f"A must have rolled back to False ({rb_b_behavior})")
+                    self.assertFalse(ms_state[key_b])
+                    self.assertTrue(ms_snap.exists())
+                    rows_ms = {(r["device_id"], r["session_instance_id"], r["pid"]): r for r in json.loads(ms_snap.read_text(encoding="utf-8"))}
+                    self.assertIs(rows_ms[key_a].get("orig_muted"), True, (rb_b_behavior, rows_ms))
+                    self.assertIs(rows_ms[key_a].get("applied_muted"), False, (rb_b_behavior, rows_ms))
+                    self.assertIs(rows_ms[key_b].get("orig_muted"), True, (rb_b_behavior, rows_ms))
+                    self.assertIs(rows_ms[key_b].get("applied_muted"), False, (rb_b_behavior, rows_ms))
+
+                    # If A vanishes before next restore while B is restored, A's snapshot entry MUST stay preserved!
+                    ms_phase["mode"] = "vanish_a"
+                    rc_mr1, _, err_mr1 = self._run_cli(["--pid", str(ms_pid), "mute-process", "--mode", "restore"])
+                    self.assertEqual(rc_mr1, 1, (rb_b_behavior, err_mr1))
+                    self.assertTrue(ms_state[key_b], "B should be restored to True")
+                    self.assertTrue(ms_snap.exists())
+                    rem_rows = json.loads(ms_snap.read_text(encoding="utf-8"))
+                    self.assertEqual(len(rem_rows), 1, rem_rows)
+                    self.assertEqual(rem_rows[0]["device_id"], "dev_a")
+                    self.assertIs(rem_rows[0].get("applied_muted"), False)
+
+                    # Once A returns, retry restore sets A back to True and clears snapshot.
+                    ms_phase["mode"] = "ok"
+                    rc_mr2, _, err_mr2 = self._run_cli(["--pid", str(ms_pid), "mute-process", "--mode", "restore"])
+                    self.assertEqual(rc_mr2, 0, (rb_b_behavior, err_mr2))
+                    self.assertTrue(ms_state[key_a])
+                    self.assertFalse(ms_snap.exists())
 
 
 if __name__ == "__main__":

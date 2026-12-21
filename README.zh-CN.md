@@ -147,12 +147,12 @@ python -X utf8 .\host\uecap_agent.py status
 
 - **后台静默运行**：通过 `--launch-mode background --exe <path>` 启动游戏后，插件利用 DWM 隐藏游戏与调试窗口并抑制任务栏按钮，同时维持正常渲染提交；需交还前台交互时可执行 `window-ctl --mode restore` 还原。对已运行的进程附加时，若主窗口正处于前台，`--window-mode unocclude_bottom` 会默认保护前台不将其压底（可用 `window-ctl --force-if-foreground` 覆盖）。
 - **失焦输入与焦点保护（`--unfocused-guard`）**：启动时传 `--unfocused-guard`（或设置 `UECAP_UNFOCUSED_GUARD=1`），或在运行期通过 `window-ctl --unfocused-guard` / `--no-unfocused-guard` 切换。在游戏未聚焦期间拦截前台焦点抢占、光标限制与强制移位（`ClipCursor` / `SetCursorPos`）；用户主动切入游戏前台时完全透明放行。
-- **按需进程静音**：默认不修改游戏音量。单次命令可传 `--mute-boot`（全程静音并退出还原）或 `--mute-until-record`（启动期静音、开录前取消）；多步会话可配合 `--keep-boot-mute` 或 `mute-process`，纯视频场景也可直接传 `--no-sound`。
+- **按需进程静音**：默认不修改游戏音量。单次命令可传 `--mute-boot`（全程静音并退出还原）或 `--mute-until-record`（启动期静音、开录前取消）。多步工作流推荐优先使用 [examples/standard_capture.py](examples/standard_capture.py)（`--mute-mode wasapi --close-on-exit`）或长期持有的 `WasapiMuteWatcher`，通过 Windows 事件回调拦截晚建/重建音频会话，并跨 `WM_CLOSE` 持有 COM 句柄、在确认进程退出后再还原音量合成器（避免关闭瞬间漏音）；独立短进程 CLI 支持 `--mute-boot --keep-boot-mute` 配合关闭前 `mute-process --mode restore`，纯视频场景也可直接传 `--no-sound`。
 
 ### 5. 超桌面分辨率与多显示器路由
 
-- 使用 `monitors` 查询当前显示器拓扑；在 `start` / `record` 中通过 `--monitor auto|current|<id>|\\.\DISPLAYx` 指定目标显示器，并通过 `--source-size WxH` 请求高于当前桌面的原生渲染尺寸（如 2K 桌面录 4K、4K 桌面录 5K）。
-- 录制启动时插件自动调整窗口尺寸上限并严格校验实际 SwapChain 后缓冲尺寸（`source_size_verified`），停录或异常退出时无条件恢复原窗口样式与位置；若录制中途用户手动切换到其他分辨率，则保留用户设定。
+- 使用 `monitors` 查询当前显示器拓扑；在 `start` / `record` 或 `examples/standard_capture.py` 中通过 `--monitor auto|current|<id>|\\.\DISPLAYx` 指定目标显示器，并通过 `--source-size WxH` 请求高于当前桌面的原生渲染尺寸（如 2K 桌面录 4K、4K 桌面录 5K）。
+- 录制启动时插件在不修改 Windows 系统桌面分辨率的前提下调整窗口尺寸上限（传 `--source-size` 时默认将握手等待 `--engine-ack-timeout-ms` 提升至 `15000` ms），在 `record`、`stop`、`wait` 与 `examples/standard_capture.py` 中按 fail-closed 口径核验 `source.source_size_verified == true`、`source.source_size_mismatch_count == 0`、`first/last_source_width/height` 与 `ffprobe` 实际视频流尺寸，并在停录或异常回滚时自动恢复原窗口样式与位置；若录制中途用户手动切换到其他分辨率，则保留用户设定。
 
 ### 6. 镜头与 Sequencer 控制及可逆还原（`Level 2`）
 
@@ -205,7 +205,7 @@ sequenceDiagram
 ## 使用方式与命令示例
 
 > [!TIP]
-> **标准示例脚本与参数文档**：编写自动化或 Agent 集成脚本时，推荐优先参考或复用 [examples/standard_capture.py](examples/standard_capture.py)（仅依赖 Python 标准库，内置静默子进程启动、JSON 文件传参、进程保活与自动清理）。全部子命令与参数说明见 [docs/CLI_REFERENCE.zh-CN.md](docs/CLI_REFERENCE.zh-CN.md)（[English](docs/CLI_REFERENCE.md)）。
+> **标准示例脚本与参数文档**：编写自动化或 Agent 集成脚本时，推荐优先参考或复用 [examples/standard_capture.py](examples/standard_capture.py)（仅依赖 Python 标准库，内置静默子进程启动、JSON 文件传参、进程保活、事件驱动 WASAPI 静音与退出后还原、`--source-size` 核验及自动清理）。全部子命令与参数说明见 [docs/CLI_REFERENCE.zh-CN.md](docs/CLI_REFERENCE.zh-CN.md)（[English](docs/CLI_REFERENCE.md)）。
 
 > [!NOTE]
 > **命令行传参提示**：
@@ -227,6 +227,7 @@ python -X utf8 .\host\uecap_agent.py `
 ```
 
 - 建议直接启动 `Shipping` 主程序可执行文件（外层启动器可能会忽略隐藏窗口参数或在插件加载前弹窗）。使用 Steam 客户端时可传 `--steam-app-id <AppId>` 或依赖自动检测。
+- **不要仅靠 `-ResX/-ResY` 保证 4K 或超桌面分辨率录制**：启动参数仅作为初始窗口提示，许多游戏在进菜单或切图后会重新应用无边框设置并将窗口钳制回当前桌面尺寸（如 `2560×1600`）。需要不受桌面尺寸限制的原生 4K 录制时，请在 `record` / `start`（或 `examples/standard_capture.py`）中显式传入 `--source-size 3840x2160`。
 - 如需为单次启动设置或清除环境变量，可在子命令前重复传 `--launch-env "KEY=VALUE"` 与 `--launch-unset-env KEY`。
 - 后台多步录制时，保持窗口隐藏直至退出（退出前无需调用 `window-ctl --mode restore`，避免窗口短暂闪现）；仅在需要人工接管窗口时调用 `restore`。
 
@@ -243,13 +244,14 @@ python -X utf8 .\host\uecap_agent.py `
   ```powershell
   python -X utf8 .\host\uecap_agent.py --pid <PID> record `
     -o ".\captures\bg_slowrender_4k60.mp4" `
+    --source-size 3840x2160 `
     --pacing game_tick --fps 60 --duration 15 `
     --codec hevc --qp 20 --faststart `
     --window-mode unocclude_bottom `
     --capture-audio --audio-mode deterministic --audio-delivery mux --audio-codec aac `
     --engine-opts-json '{"fixed_fps":60,"max_fps":0,"vsync":0,"unfocused_fps_limit":0,"optional_cvars":{"t.IdleWhenNotForeground":0}}'
   ```
-  *纯视频录制省略 `--capture-audio` 与 `--audio-*`；仅运行单个目标游戏时可省略 `--pid <PID>`。也可将启动参数直接写在 `record` 之前合并为单条命令。*
+  *需要不受桌面分辨率限制的严格原生 4K 时显式传 `--source-size 3840x2160`，若按当前 SwapChain 尺寸录制则省略；纯视频录制省略 `--capture-audio` 与 `--audio-*`；仅运行单个目标游戏时可省略 `--pid <PID>`。也可将启动参数直接写在 `record` 之前合并为单条命令。*
 
 ### 2. 环境检查、显示器查询与编码器探测
 
@@ -267,6 +269,7 @@ python -X utf8 .\host\uecap_agent.py probe
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\cinematic_4k60.mp4" `
+  --source-size 3840x2160 `
   --pacing game_tick --fps 60 --duration 20 `
   --codec av1 --quality-mode master_uhq --cq 18 `
   --capture-audio --audio-mode deterministic --audio-delivery mux --audio-codec aac `
@@ -283,16 +286,22 @@ python -X utf8 .\host\uecap_agent.py record `
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\oversized_4k60.mp4" `
-  --source-size 3840x2160 --monitor auto `
+  --source-size 3840x2160 --monitor auto --engine-ack-timeout-ms 15000 `
   --pacing realtime --fps 60 --duration 15 `
   --codec hevc --qp 20 --faststart
+
+# 通过标准示例脚本录制原生 4K（开录前桌面为 2560x1600 时不误报，录完后 fail-closed 核验 3840x2160）
+python -X utf8 .\examples\standard_capture.py `
+  --pid <PID> --recipe slow-render --duration 10 `
+  --source-size 3840x2160 --expect-width 3840 --expect-height 2160 `
+  -o ".\captures\oversized_4k60.mp4"
 ```
 
 常用分辨率控制对照：
 
 | 使用目标 | 参数配置与核对方式 |
 |---|---|
-| 严格超桌面 / 指定源尺寸 | 在 `start` / `record` 传 `--source-size 3840x2160`（可选 `--monitor auto\|current\|m2\|\\.\DISPLAY2`），核对 `source.source_size_verified == true`。 |
+| 严格超桌面 / 指定源尺寸 | 在 `start` / `record` 或 `examples/standard_capture.py` 传 `--source-size 3840x2160`（可选 `--monitor auto\|current\|m2\|\\.\DISPLAY2`、`--engine-ack-timeout-ms 15000`），核对 `source.source_size_verified == true`、`source.source_size_mismatch_count == 0` 与 `ffprobe` 实际流宽高（`record`、`stop`、`wait` 均会自动执行核验）。 |
 | 通过引擎指定窗口分辨率 | 在 `--engine-opts-json` 传 `"res_cmd":"r.SetRes 1920x1080w"`（`w` 窗口、`wf` 无边框、`f` 全屏）。 |
 | 使用 4K 预设但保持当前尺寸 | 传 `{"profile":"master_4k_native","set_res_4k":false,"fixed_fps":60}`。 |
 | 放宽非必需 CVar 钳制 | 传 `"strict_cvars":false` 允许调用方 `cvars` 映射中的可选调优项被引擎钳制（专用必需项仍严格核验）。 |
@@ -361,10 +370,13 @@ PIPE = r"\\.\pipe\ue4ss_capture_12345"  # 替换为目标游戏 PID
 
 st = pipe_rpc(PIPE, {"op": "status"})
 assert st.get("capture_ready"), f"插件未就绪: {st}"
+assert (st.get("capabilities") or {}).get("source_size") is True, f"DLL 不支持 source_size 能力: {st}"
 
 start = pipe_rpc(PIPE, {
     "op": "start",
     "output_path": str(Path("rpc_4k60.mp4").resolve()),
+    "source_size": "3840x2160",
+    "engine_ack_timeout_ms": 15000,
     "fps": 60.0,
     "codec": "hevc",
     "pacing": "game_tick",
@@ -388,7 +400,14 @@ while time.monotonic() < deadline:
         raise RuntimeError(f"会话 {sid} 已被 {cur.get('session_id')} 替换: {cur}")
     state = cur.get("state")
     if state == "completed" and cur.get("ok"):
-        print(cur)
+        src = cur.get("source") or {}
+        if (
+            src.get("source_size_verified") is not True
+            or src.get("source_size_mismatch_count") != 0
+            or (cur.get("output_width"), cur.get("output_height")) != (3840, 2160)
+        ):
+            raise RuntimeError(f"原生 4K 源尺寸或输出尺寸校验未通过: {cur}")
+        print(cur)  # 归档验收时另用 ffprobe 核对成片视频流实际宽高。
         break
     if state in ("failed", "idle") or (state == "completed" and not cur.get("ok")):
         raise RuntimeError(f"录制会话 {sid} 未成功完成: {cur}")
@@ -416,11 +435,12 @@ else:
 | 现象 / 错误码 | 原因说明 | 处理建议 |
 |---|---|---|
 | `source_size_timeout` / `source_size_mismatch` / `swapchain_res_pending` | 目标游戏或显示模式强制钳制了窗口或 SwapChain 尺寸，未能达到 `--source-size` 请求值。 | 确认游戏处于窗口模式、物理显存充足，或降低目标分辨率后重试；无需修改系统桌面分辨率。 |
+| 4K 录制悄然降为桌面分辨率（如 `2560×1600`） | 仅依赖 `-ResX/-ResY` 启动参数，游戏在进菜单或切图后将窗口或无边框 SwapChain 钳制回桌面尺寸。 | 在 `record` / `start`（或 `examples/standard_capture.py`）中显式传入 `--source-size 3840x2160`，并核验 `source.source_size_verified == true` 与 `ffprobe` 视频流宽高。 |
 | `cvar_mismatch` 或分辨率命令行不生效 | 部分 Shipping 构建限制了控制台命令或锁定了部分 CVar（如 `t.MaxFPS`）。 | 先在游戏菜单设置基础分辨率与帧率，从精简参数 `{"fixed_fps":60,"strict_cvars":false}` 开始逐项添加覆盖；省略被锁定的 `max_fps` 与画质预设。另避免在启用 `-SaveWinPos` 时做窗口缩放以免引擎写回配置。 |
 | 录制期间画面意外重建或中断 | 桌面或显示分辨率在录制中途发生变化（例如远程桌面自动缩放或切屏）。 | 录制全程固定系统桌面分辨率与缩放设置。 |
 | `total_presents` 停滞但游戏仍在渲染 | 第三方图形 Hook 或性能叠加层（Overlay）拦截了呈现链。 | 关闭第三方叠加层或禁用其对目标进程的注入后重新启动游戏。 |
 | 后台录制退出前闪窗或 `occluded_presents` 增长 | 退出前调用了 `window-ctl --mode restore`，或在非活动 Windows 桌面上运行导致 `DXGI_STATUS_OCCLUDED`。 | 后台进程退出前保持 DWM 隐藏、不调用 `restore`；始终在当前活动桌面下运行后台录制。 |
-| 进程退出后系统音量合成器保持静音，或 `silent_due_to_session_mute` 报错 | 使用了 WASAPI 静音但未在退出前还原，或游戏延迟创建了新的 WASAPI 音频会话。 | 多步会话退出前调用 `mute-process --mode restore`；录音会话禁止传入 `--no-sound` / `-nosound`；需要录声音时使用 `--mute-until-record`。 |
+| 进程退出后音量合成器残留静音、关闭瞬间短暂漏音，或 `silent_due_to_session_mute` 报错 | 使用了 WASAPI 静音但未还原、在 `WM_CLOSE` 前过早还原，或游戏延迟创建了新的 WASAPI 音频会话。 | 优先使用 `examples/standard_capture.py --mute-mode wasapi --close-on-exit`（跨 `WM_CLOSE` 持有 COM 句柄并在退出后还原）；独立短进程 CLI 在退出前调用 `mute-process --mode restore`；录音会话禁止传入 `--no-sound` / `-nosound`，需录声音时使用 `--mute-until-record`。 |
 | 开启 `--clear-camera-fade` 启动失败 | 部分 Shipping 构建缺失 `PlayerCameraManager` 淡出字段的 `UPROPERTY` 反射元数据。 | 默认省略 `--clear-camera-fade`；仅在过场淡入淡出实际遮挡画面时按需传入 `--clear-camera-fade force_clear`。 |
 | `ambiguous_multi_active_direct_queues` | DLSS 帧生成 / FSR3 等注入了多个活跃 `DIRECT` 队列，无法安全确认呈现队列归属。 | 关闭帧生成（或在 `Level 2` 下传 `"disable_frame_gen":true`）后重试。 |
 | 超长慢渲染返回 `host_deadline_reached` | `record` 默认按目标片长约 `15×` 墙钟时间等待，极低实时帧率录制长片段可能超时截断。 | 改用 `start` + 循环调用 `wait` 替代单次 `record`。 |
